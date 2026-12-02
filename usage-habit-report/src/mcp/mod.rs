@@ -214,8 +214,12 @@ impl<'a> Server<'a> {
                     "instructions": "Local token-usage statistics for Claude Code, Codex and Antigravity. Read-only; no prompt text is ever returned."
                 })
             }
+            // `ttlMs` and `cacheScope` are optional per the spec's field list but appear in
+            // its example, and Codex's client rejects a reply without them.
             "server/discover" => json!({
                 "resultType": "complete",
+                "ttlMs": 3_600_000,
+                "cacheScope": "public",
                 "supportedVersions": SUPPORTED_VERSIONS,
                 "capabilities": {"tools": {}},
                 "_meta": {"io.modelcontextprotocol/serverInfo": server_info()},
