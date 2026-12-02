@@ -354,6 +354,7 @@ fn modern_requests_get_result_type_and_structured_content() {
     let meta = json!({"io.modelcontextprotocol/protocolVersion": "2026-07-28"});
     let r = c.request("server/discover", json!({"_meta": meta}));
     assert_eq!(r["result"]["supportedVersions"][0], "2026-07-28");
+    assert!(r["result"]["ttlMs"].is_u64() && r["result"]["cacheScope"] == "public");
     let r = c.request(
         "tools/call",
         json!({"_meta": meta, "name": "usage_models", "arguments": {}}),
