@@ -8,14 +8,15 @@
 //! - Claude: Claude Code's OAuth token in the macOS keychain or `~/.claude/.credentials.json`
 //! - Codex: `$CODEX_HOME/auth.json`, else `~/.codex/auth.json` (ChatGPT
 //!   login), plus any homes named in `codex-accounts.json`
-//! - Antigravity: T3's `acp_token.json` (Google OAuth refresh token)
+//! - Antigravity: `agy usage --json` via T3's managed CLI (or `agy` on `PATH`),
+//!   reading T3's `antigravity-oauth-token` or the macOS Keychain sign-in
 //! - ChatLLM (Abacus): T3's stored `ABACUS_API_KEY`, or the env var
 //! - Zed: T3's stored dashboard session cookie, or `ZED_DASHBOARD_SESSION`
 //!
 //! Claude and Codex tokens are never refreshed here: their refresh tokens
 //! rotate, so refreshing would sign the real CLI out. Run the CLI once if
-//! its token has expired. Antigravity's short-lived access token is cached
-//! in the user cache directory (`~/Library/Caches/ai-usage` on macOS,
+//! its token has expired. Claude usage responses are briefly cached in the
+//! user cache directory (`~/Library/Caches/ai-usage` on macOS,
 //! `$XDG_CACHE_HOME/ai-usage` or `~/.cache/ai-usage` on Linux).
 //!
 //! Other machines are listed in `$XDG_CONFIG_HOME/ai-usage/hosts.json`

@@ -3,12 +3,16 @@
 //! Every report carries a fingerprint of the signed-in account, so readings
 //! from several machines can be matched up without revealing who it is.
 
-use std::collections::BTreeMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, Months, TimeZone, Utc};
 use serde::Deserialize;
@@ -137,6 +141,25 @@ fn cache_dir_for(is_macos: bool, xdg_cache_home: Option<&str>, home: &Path) -> P
             .unwrap_or_else(|| home.join(".cache"))
             .join("ai-usage")
     }
+}
+
+/// T3 Code's base directory (`$T3CODE_HOME`, parent of `$T3_USERDATA`, else `~/.t3-personal` or `~/.t3`).
+fn t3_base_dir() -> Option<PathBuf> {
+    t3_base_dir_from(
+        std::env::var("T3_USERDATA").ok().as_deref(),
+        std::env::var("T3CODE_HOME").ok().as_deref(),
+        &home(),
+    )
+}
+
+fn t3_base_dir_from(t3_userdata: Option<&str>, t3code_home: Option<&str>, home: &Path) -> Option<PathBuf> {
+    if let Some(dir) = non_empty(t3code_home) {
+        return Some(PathBuf::from(dir));
+    }
+    if let Some(dir) = non_empty(t3_userdata) {
+        return Path::new(dir).parent().map(Path::to_path_buf);
+    }
+    [".t3-personal", ".t3"].iter().map(|p| home.join(p)).find(|p| p.is_dir())
 }
 
 /// T3 Code's userdata directory: `$T3_USERDATA`, `$T3CODE_HOME/userdata`, else the personal or stock build.
@@ -756,21 +779,203 @@ fn codex_usage(dir: &Path) -> Result<Report, Failure> {
     Ok(report)
 }
 
-// ---------- Antigravity (antigravityUsageLimits.ts) ----------
+// ---------- Antigravity (antigravityUsageLimits.ts, AntigravityInstallation.ts) ----------
 
-const ANTIGRAVITY_ENDPOINTS: [&str; 2] = [
-    "https://daily-cloudcode-pa.googleapis.com",
-    "https://cloudcode-pa.googleapis.com",
+/// First Antigravity CLI release with `usage --json`.
+const ANTIGRAVITY_USAGE_MIN_VERSION: (u64, u64, u64) = (1, 5, 22);
+const ANTIGRAVITY_USAGE_TIMEOUT: Duration = Duration::from_secs(20);
+const ANTIGRAVITY_KEYCHAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const ANTIGRAVITY_MAX_STDOUT_BYTES: u64 = 256 * 1024;
+const ANTIGRAVITY_MAX_STDERR_BYTES: u64 = 16 * 1024;
+
+const ANTIGRAVITY_REMOVED_ENV_KEYS: &[&str] = &[
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_CLOUD_QUOTA_PROJECT",
+    "GOOGLE_GENAI_USE_VERTEXAI",
+    "GCLOUD_PROJECT",
+    "CLOUDSDK_CORE_PROJECT",
+    "AGY_ACP_CCPA_PROJECT",
+    "AGY_ACP_ENABLE_OAUTH",
+    "GEMINI_HOME",
+    "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "BROWSER",
+    "PYTHONUNBUFFERED",
+    "ELECTRON_RUN_AS_NODE",
+    "CHROME_CRASHPAD_PIPE_NAME",
 ];
 
-fn find_antigravity_token() -> Res<Option<PathBuf>> {
-    match t3_userdata() {
-        Some(userdata) => find_antigravity_token_in(&userdata),
-        None => Ok(None),
+#[derive(Debug, PartialEq, Eq)]
+struct AntigravityExecutable {
+    path: PathBuf,
+    version: Option<String>,
+}
+
+enum AntigravityAuth {
+    FileToken(PathBuf),
+    MacOsKeychain(PathBuf),
+}
+
+struct TempUsageHome(PathBuf);
+
+impl TempUsageHome {
+    fn new() -> Res<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ai-usage-agy-{}-{}-{seq}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
     }
 }
 
-/// `None` when T3 has no Antigravity provider directory or no token in it.
+impl Drop for TempUsageHome {
+    fn drop(&mut self) {
+        // Remove the Keychains symlink explicitly before removing the tree.
+        let keychains = self.0.join("Library/Keychains");
+        if keychains.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(&keychains);
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+}
+
+fn absolutize(path: PathBuf) -> PathBuf {
+    if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().map(|cwd| cwd.join(&path)).unwrap_or(path)
+    }
+}
+
+fn find_on_path(command: &str, path_env: Option<&str>) -> Option<PathBuf> {
+    if command.contains('/') {
+        let p = PathBuf::from(command);
+        return is_executable_file(&p).then(|| absolutize(p));
+    }
+    for dir in std::env::split_paths(path_env?) {
+        let candidate = dir.join(command);
+        if is_executable_file(&candidate) {
+            return Some(absolutize(candidate));
+        }
+    }
+    None
+}
+
+fn expand_home(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+fn antigravity_platform_target() -> String {
+    let os = match std::env::consts::OS {
+        "macos" => "darwin",
+        "windows" => "win32",
+        other => other,
+    };
+    let arch = match std::env::consts::ARCH {
+        "aarch64" => "arm64",
+        "x86_64" => "x64",
+        other => other,
+    };
+    format!("{os}-{arch}")
+}
+
+fn antigravity_settings_binary_path(userdata: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(userdata.join("settings.json")).ok()?;
+    let settings: Value = serde_json::from_str(&text).ok()?;
+    let instances = settings["providerInstances"].as_object()?;
+    let mut keys: Vec<&String> = instances.keys().collect();
+    keys.sort();
+    for key in keys {
+        let inst = &instances[key];
+        if inst["driver"].as_str() == Some("antigravity")
+            && let Some(bin) = non_empty(inst["config"]["binaryPath"].as_str())
+        {
+            return Some(bin.to_string());
+        }
+    }
+    None
+}
+
+fn find_managed_antigravity_executable(t3_base: &Path, target: &str) -> Option<AntigravityExecutable> {
+    let managed = t3_base.join("tools/antigravity-acp").join(target);
+    let active: Value = serde_json::from_str(&std::fs::read_to_string(managed.join("active.json")).ok()?).ok()?;
+    let release_id = non_empty(active["releaseId"].as_str())?;
+    if release_id.len() != 64 || !release_id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    let version_dir = managed.join("versions").join(release_id);
+    let record: Value =
+        serde_json::from_str(&std::fs::read_to_string(version_dir.join(".install-complete.json")).ok()?).ok()?;
+    let name = non_empty(record["executable"]["name"].as_str()).unwrap_or("antigravity");
+    if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+        return None;
+    }
+    let path = version_dir.join(name);
+    if !is_executable_file(&path) {
+        return None;
+    }
+    let version = non_empty(record["version"].as_str()).map(str::to_string);
+    Some(AntigravityExecutable { path, version })
+}
+
+fn find_antigravity_executable_in(
+    t3_base: Option<&Path>,
+    userdata: Option<&Path>,
+    home: &Path,
+    path_env: Option<&str>,
+    target: &str,
+) -> Option<AntigravityExecutable> {
+    if let Some(override_bin) = userdata.and_then(antigravity_settings_binary_path) {
+        let expanded = expand_home(&override_bin, home);
+        if let Some(path) = find_on_path(&expanded.to_string_lossy(), path_env) {
+            return Some(AntigravityExecutable { path, version: None });
+        }
+    }
+    if let Some(exe) = t3_base.and_then(|base| find_managed_antigravity_executable(base, target)) {
+        return Some(exe);
+    }
+    find_on_path("agy", path_env).map(|path| AntigravityExecutable { path, version: None })
+}
+
+fn antigravity_version_supported(version: &str) -> bool {
+    let mut parts = version.trim().trim_start_matches('v').split('.');
+    let parse = |s: Option<&str>| -> Option<u64> {
+        let s = s?;
+        let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
+    };
+    let (Some(maj), Some(min), Some(pat)) = (parse(parts.next()), parse(parts.next()), parse(parts.next())) else {
+        return true;
+    };
+    (maj, min, pat) >= ANTIGRAVITY_USAGE_MIN_VERSION
+}
+
+/// `None` when T3 has no Antigravity provider directory or no `antigravity-oauth-token` in it.
 fn find_antigravity_token_in(userdata: &Path) -> Res<Option<PathBuf>> {
     let root = userdata.join("providers/antigravity");
     let entries = match std::fs::read_dir(&root) {
@@ -778,117 +983,354 @@ fn find_antigravity_token_in(userdata: &Path) -> Res<Option<PathBuf>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("could not read {}: {e}", root.display())),
     };
-    Ok(entries
+    let mut paths: Vec<PathBuf> = entries
         .flatten()
-        .map(|e| e.path().join("antigravity-acp/acp_token.json"))
-        .find(|p| p.is_file()))
+        .map(|e| e.path().join("antigravity-acp/antigravity-oauth-token"))
+        .filter(|p| p.is_file())
+        .collect();
+    paths.sort();
+    Ok(paths.into_iter().next())
+}
+
+fn find_antigravity_file_token(userdata: Option<&Path>, home: &Path, is_macos: bool) -> Res<Option<PathBuf>> {
+    if let Some(ud) = userdata
+        && let Some(path) = find_antigravity_token_in(ud)?
+    {
+        return Ok(Some(path));
+    }
+    if is_macos {
+        // On macOS, agy 1.5.x uses the login Keychain; avoid letting a stale standalone file shadow it.
+        return Ok(None);
+    }
+    let standalone = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    Ok(standalone.is_file().then_some(standalone))
+}
+
+/// Checks macOS Keychain metadata for agy 1.5.x's Google sign-in without reading the secret (`-w`).
+/// Mirrors T3's `hasMacOsKeychainCredential`: times out after 5s and treats any failure as absent.
+fn antigravity_macos_keychain_has_credential(user_home: &Path, path_env: Option<&str>) -> bool {
+    if !user_home.join("Library/Keychains").exists() {
+        return false;
+    }
+    let mut child = match Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", "gemini", "-a", "antigravity"])
+        .env_clear()
+        .env("HOME", user_home)
+        .env("PATH", non_empty(path_env).unwrap_or("/usr/bin:/bin"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let deadline = Instant::now() + ANTIGRAVITY_KEYCHAIN_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.code() == Some(0),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(25)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+fn resolve_antigravity_ca_bundle() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let nix = std::env::var("NIX_SSL_CERT_FILE").ok();
+    [
+        nix.as_deref(),
+        Some("/etc/ssl/certs/ca-bundle.crt"),
+        Some("/etc/ssl/certs/ca-certificates.crt"),
+        Some("/etc/pki/tls/certs/ca-bundle.crt"),
+        Some("/etc/ssl/cert.pem"),
+    ]
+    .into_iter()
+    .flatten()
+    .map(Path::new)
+    .find(|p| p.is_absolute() && p.is_file())
+    .map(Path::to_path_buf)
+}
+
+fn antigravity_account_from_email(email: &str) -> Option<String> {
+    non_empty(Some(email)).map(|e| fingerprint("antigravity", &e.to_ascii_lowercase()))
+}
+
+fn antigravity_email_from_token_file(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    non_empty(v["id_token_email"].as_str()).map(str::to_string)
+}
+
+fn antigravity_email_from_cli_log(log_text: &str) -> Option<String> {
+    const MARKER: &str = "applyAuthResult: email=";
+    let (_, rest) = log_text.rsplit_once(MARKER)?;
+    let email = rest.split(|c: char| c == ',' || c.is_whitespace()).next()?;
+    non_empty(Some(email)).map(str::to_string)
 }
 
 fn antigravity() -> Result<Report, Failure> {
-    let path = find_antigravity_token()?.ok_or_else(|| Failure::signed_out("no Antigravity sign-in found in T3 Code"))?;
-    let token: Value = serde_json::from_str(&std::fs::read_to_string(&path).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let body = match token["project_id"].as_str() {
-        Some(p) if !p.is_empty() => json!({ "project": p }),
-        _ => json!({}),
+    let user_home = home();
+    let userdata = t3_userdata();
+    let t3_base = t3_base_dir();
+    let path_env = std::env::var("PATH").ok();
+
+    let auth = match find_antigravity_file_token(userdata.as_deref(), &user_home, cfg!(target_os = "macos"))? {
+        Some(path) => AntigravityAuth::FileToken(path),
+        None if cfg!(target_os = "macos")
+            && antigravity_macos_keychain_has_credential(&user_home, path_env.as_deref()) =>
+        {
+            AntigravityAuth::MacOsKeychain(user_home.join("Library/Keychains"))
+        }
+        None => return Err(Failure::signed_out("no Antigravity sign-in found")),
     };
 
-    let (mut access, cached) = antigravity_access_token(&token, &path, false)?;
-    let mut windows = antigravity_windows(&access, &body);
-    // A cached token Google has revoked early: get a fresh one and retry once.
-    if windows.is_empty() && cached {
-        access = antigravity_access_token(&token, &path, true)?.0;
-        windows = antigravity_windows(&access, &body);
+    let exe = find_antigravity_executable_in(
+        t3_base.as_deref(),
+        userdata.as_deref(),
+        &user_home,
+        path_env.as_deref(),
+        &antigravity_platform_target(),
+    )
+    .ok_or("Antigravity CLI not found (install it in T3 Code or put `agy` on PATH)")?;
+
+    antigravity_probe(&exe, &auth)
+}
+
+fn antigravity_probe(exe: &AntigravityExecutable, auth: &AntigravityAuth) -> Result<Report, Failure> {
+    antigravity_probe_with_timeout(exe, auth, ANTIGRAVITY_USAGE_TIMEOUT)
+}
+
+fn antigravity_probe_with_timeout(
+    exe: &AntigravityExecutable,
+    auth: &AntigravityAuth,
+    timeout: Duration,
+) -> Result<Report, Failure> {
+    if let Some(version) = &exe.version
+        && !antigravity_version_supported(version)
+    {
+        return Err(format!("Antigravity {version} is too old; update to 1.5.22 or newer to see limits").into());
+    }
+
+    let usage_home = TempUsageHome::new()?;
+    let mut email = match auth {
+        AntigravityAuth::FileToken(token_path) => {
+            let dest = usage_home.path().join(".gemini/antigravity-cli/antigravity-oauth-token");
+            let parent = dest.parent().unwrap();
+            std::fs::create_dir_all(parent).map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("could not protect {}: {e}", parent.display()))?;
+            std::fs::copy(token_path, &dest).map_err(|e| format!("could not copy Antigravity token: {e}"))?;
+            std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("could not protect copied Antigravity token: {e}"))?;
+            antigravity_email_from_token_file(token_path)
+        }
+        AntigravityAuth::MacOsKeychain(user_keychains) => {
+            let lib = usage_home.path().join("Library");
+            std::fs::create_dir_all(&lib).map_err(|e| format!("could not create {}: {e}", lib.display()))?;
+            std::fs::set_permissions(&lib, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("could not protect {}: {e}", lib.display()))?;
+            std::os::unix::fs::symlink(user_keychains, lib.join("Keychains"))
+                .map_err(|e| format!("could not link Keychains: {e}"))?;
+            None
+        }
+    };
+
+    let (code, stdout, stderr) = run_antigravity_usage(&exe.path, usage_home.path(), timeout)?;
+    if email.is_none()
+        && let Ok(log) = std::fs::read_to_string(usage_home.path().join(".gemini/antigravity-cli/cli.log"))
+    {
+        email = antigravity_email_from_cli_log(&log);
+    }
+
+    if code != Some(0) {
+        if stderr.to_ascii_lowercase().contains("please sign in") {
+            return Err(Failure::signed_out("Antigravity is not signed in"));
+        }
+        if stderr.contains("unexpected argument \"usage\"") {
+            return Err("Antigravity CLI is too old; update to 1.5.22 or newer to see limits".into());
+        }
+        let detail = stderr
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| match code {
+                Some(c) => format!("`agy usage` exited with status {c}"),
+                None => "`agy usage` was killed".into(),
+            });
+        return Err(detail.into());
+    }
+
+    let payload: Value =
+        serde_json::from_str(stdout.trim()).map_err(|e| format!("bad JSON from `agy usage`: {e}"))?;
+    let windows = antigravity_usage_windows(&payload)?;
+    let account = email.as_deref().and_then(antigravity_account_from_email);
+    Ok(Report { provider: "Antigravity".into(), windows, account, ..Default::default() })
+}
+
+fn kill_process_group(pid: u32) {
+    let _ = Command::new("/bin/kill")
+        .args(["-9", &format!("-{pid}")])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn run_antigravity_usage(executable: &Path, usage_home: &Path, timeout: Duration) -> Res<(Option<i32>, String, String)> {
+    let executable = absolutize(executable.to_path_buf());
+    let mut cmd = Command::new(&executable);
+    cmd.args(["usage", "--json"])
+        .current_dir(usage_home)
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut has_ssl_cert = false;
+    let mut ssh_conn: Option<String> = None;
+    for (k, v) in std::env::vars_os() {
+        let upper = k.to_string_lossy().to_ascii_uppercase();
+        if ANTIGRAVITY_REMOVED_ENV_KEYS.contains(&upper.as_str()) {
+            continue;
+        }
+        if upper == "SSL_CERT_FILE" || upper == "SSL_CERT_DIR" {
+            has_ssl_cert = true;
+        }
+        if upper == "SSH_CONNECTION" {
+            let s = v.to_string_lossy();
+            if !s.trim().is_empty() {
+                ssh_conn = Some(s.into_owned());
+            }
+            continue;
+        }
+        cmd.env(k, v);
+    }
+    if !has_ssl_cert
+        && let Some(ca) = resolve_antigravity_ca_bundle()
+    {
+        cmd.env("SSL_CERT_FILE", ca);
+    }
+    cmd.env("HOME", usage_home)
+        .env("USERPROFILE", usage_home)
+        .env("SSH_CONNECTION", ssh_conn.as_deref().unwrap_or("127.0.0.1 0 127.0.0.1 0"))
+        .env("AGY_ACP_FORCE_FILE_STORAGE", "1")
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+
+    let mut child = cmd.spawn().map_err(|e| format!("could not run {}: {e}", executable.display()))?;
+    let pid = child.id();
+    let drain = |pipe: Option<Box<dyn Read + Send>>, cap: u64| {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = (&mut p).take(cap).read_to_end(&mut buf);
+                // Keep draining past the capture cap so the child never hits SIGPIPE/EPIPE.
+                let _ = std::io::copy(&mut p, &mut std::io::sink());
+            }
+            let _ = tx.send(buf);
+        });
+        rx
+    };
+    let out_rx = drain(child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>), ANTIGRAVITY_MAX_STDOUT_BYTES);
+    let err_rx = drain(child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>), ANTIGRAVITY_MAX_STDERR_BYTES);
+
+    let deadline = Instant::now() + timeout;
+    let code = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status.code(),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
+            Ok(None) => {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("`agy usage` timed out after {}s", timeout.as_secs()));
+            }
+            Err(e) => {
+                kill_process_group(pid);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for `agy usage`: {e}"));
+            }
+        }
+    };
+    // Reap any stray helpers still holding stdout/stderr after the CLI exited.
+    let grace = Duration::from_millis(250);
+    let out = match out_rx.recv_timeout(grace) {
+        Ok(b) => b,
+        Err(_) => {
+            kill_process_group(pid);
+            out_rx.recv_timeout(grace).unwrap_or_default()
+        }
+    };
+    let err = match err_rx.recv_timeout(grace) {
+        Ok(b) => b,
+        Err(_) => {
+            kill_process_group(pid);
+            err_rx.recv_timeout(grace).unwrap_or_default()
+        }
+    };
+    Ok((code, String::from_utf8_lossy(&out).into_owned(), String::from_utf8_lossy(&err).into_owned()))
+}
+
+/// Parses `agy usage --json` output into `Window`s.
+fn antigravity_usage_windows(payload: &Value) -> Res<Vec<Window>> {
+    if payload["status"].as_str() != Some("SUCCESS") || payload["command"]["name"].as_str() != Some("usage") {
+        return Err("Antigravity returned an unexpected usage payload".into());
+    }
+    let groups = payload["command"]["data"]["groups"]
+        .as_array()
+        .ok_or("Antigravity returned an unexpected usage payload")?;
+    let mut windows = Vec::new();
+    for group in groups {
+        let group_name = non_empty(group["name"].as_str());
+        for bucket in group["buckets"].as_array().into_iter().flatten() {
+            let Some(id) = bucket["id"].as_str() else { continue };
+            let Some(remaining) = bucket["remaining_fraction"].as_f64().filter(|f| f.is_finite()) else {
+                continue;
+            };
+            let family = if id.starts_with("gemini-argon-") {
+                "Argon"
+            } else if id.starts_with("gemini-") {
+                "Gemini"
+            } else if id.starts_with("3p-") {
+                "Claude & GPT"
+            } else {
+                group_name.unwrap_or(id)
+            };
+            let (span, secs) = match bucket["window"].as_str() {
+                Some("weekly") => ("Weekly", Some(WEEK)),
+                Some("5h") => ("Session (5h)", Some(5 * HOUR)),
+                _ => (non_empty(bucket["name"].as_str()).unwrap_or("Quota"), None),
+            };
+            let used = (1.0 - remaining.clamp(0.0, 1.0)) * 100.0;
+            // Untouched buckets report the Unix epoch or a synthetic now + window length.
+            let resets_at = if used > 0.0 {
+                parse_time(&bucket["reset_time"]).filter(|t| t.timestamp() > 0)
+            } else {
+                None
+            };
+            windows.push(Window::new(format!("{family} · {span}"), used, resets_at, secs).pool(family));
+        }
     }
     if windows.is_empty() {
         return Err("Antigravity returned no quota information".into());
     }
     windows.sort_by(|a, b| a.label.cmp(&b.label));
-    let account = antigravity_account(&access, &antigravity_key(&token, &path)?);
-    Ok(Report { provider: "Antigravity".into(), windows, account, ..Default::default() })
-}
-
-/// Cache key for one sign-in: a hash of its client id and refresh token.
-fn antigravity_key(token: &Value, path: &Path) -> Res<String> {
-    let field = |k: &str| token[k].as_str().ok_or(format!("{} is missing {k}", path.display()));
-    let mut hasher = DefaultHasher::new();
-    (field("client_id")?, field("refresh_token")?).hash(&mut hasher);
-    Ok(format!("{:016x}", hasher.finish()))
-}
-
-/// The Google account's fingerprint, from Google's user id. The project id in
-/// the token file is shared between accounts, so it cannot tell them apart.
-/// Asked once per sign-in and cached as the fingerprint only; `None` if Google
-/// does not answer.
-fn antigravity_account(access: &str, key: &str) -> Option<String> {
-    let cache_file = cache_dir().join("antigravity-account.json");
-    let cached = std::fs::read_to_string(&cache_file)
-        .ok()
-        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-        .filter(|c| c["key"].as_str() == Some(key))
-        .and_then(|c| c["account"].as_str().map(str::to_string));
-    if cached.is_some() {
-        return cached;
-    }
-    let info = get_json(
-        "https://www.googleapis.com/oauth2/v2/userinfo",
-        &[("Authorization", &format!("Bearer {access}"))],
-    )
-    .ok()?;
-    let account = antigravity_account_from(&info)?;
-    write_private(&cache_file, &json!({ "key": key, "account": account }).to_string());
-    Some(account)
-}
-
-fn antigravity_account_from(userinfo: &Value) -> Option<String> {
-    non_empty(userinfo["id"].as_str()).map(|id| fingerprint("antigravity", id))
-}
-
-/// An access token, from the cache while it has over a minute left, else
-/// from Google. Google refresh tokens do not rotate, so refreshing is safe.
-/// Returns whether the token came from the cache.
-fn antigravity_access_token(token: &Value, path: &Path, force_refresh: bool) -> Res<(String, bool)> {
-    let field = |k: &str| token[k].as_str().ok_or(format!("{} is missing {k}", path.display()));
-    let (client_id, client_secret, refresh_token) =
-        (field("client_id")?, field("client_secret")?, field("refresh_token")?);
-
-    let key = antigravity_key(token, path)?;
-    let cache_file = cache_dir().join("antigravity-token.json");
-    let now = Utc::now().timestamp();
-
-    if !force_refresh {
-        let cached = std::fs::read_to_string(&cache_file)
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok());
-        if let Some(c) = cached {
-            if c["key"].as_str() == Some(&key) && c["expires_at"].as_i64().is_some_and(|e| e > now + 60) {
-                if let Some(access) = c["access_token"].as_str() {
-                    return Ok((access.to_string(), true));
-                }
-            }
-        }
-    }
-
-    let refreshed = read_json(agent().post("https://oauth2.googleapis.com/token").send_form([
-        ("client_id", client_id),
-        ("client_secret", client_secret),
-        ("refresh_token", refresh_token),
-        ("grant_type", "refresh_token"),
-    ]))
-    .map_err(|e| format!("token refresh failed: {e}"))?;
-    let access = refreshed["access_token"].as_str().ok_or("token refresh returned no access token")?;
-    let expires_at = now + refreshed["expires_in"].as_i64().unwrap_or(0);
-    write_private(
-        &cache_file,
-        &json!({ "key": key, "access_token": access, "expires_at": expires_at }).to_string(),
-    );
-    Ok((access.to_string(), false))
+    Ok(windows)
 }
 
 /// Best-effort write readable only by the user; a failed cache write is not an error.
 fn write_private(path: &Path, contents: &str) {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let Some(dir) = path.parent() else { return };
     if std::fs::create_dir_all(dir).is_err() {
         return;
@@ -902,130 +1344,6 @@ fn write_private(path: &Path, contents: &str) {
     if let Ok(mut f) = file {
         let _ = f.write_all(contents.as_bytes());
     }
-}
-
-fn antigravity_windows(access: &str, body: &Value) -> Vec<Window> {
-    let windows = antigravity_fetch(access, body, "retrieveUserQuotaSummary", antigravity_summary_windows);
-    if !windows.is_empty() {
-        return windows;
-    }
-    antigravity_fetch(access, body, "fetchAvailableModels", antigravity_model_windows)
-}
-
-/// Queries both endpoints at once. They can report different quota groups,
-/// so keep the most-used reading of each bucket, as T3 does.
-fn antigravity_fetch(
-    access: &str,
-    body: &Value,
-    op: &str,
-    parse: fn(&Value) -> Vec<(String, Window)>,
-) -> Vec<Window> {
-    let arch = match std::env::consts::ARCH {
-        "aarch64" => "arm64",
-        "x86_64" => "x64",
-        other => other,
-    };
-    let user_agent = format!(
-        "antigravity/hub/2.24.0 (aidev_client; os_type={}; arch={arch}; cl=963137146)",
-        std::env::consts::OS
-    );
-    let bearer = format!("Bearer {access}");
-
-    let responses: Vec<Vec<(String, Window)>> = std::thread::scope(|s| {
-        let handles: Vec<_> = ANTIGRAVITY_ENDPOINTS
-            .iter()
-            .map(|endpoint| {
-                let (bearer, user_agent) = (&bearer, &user_agent);
-                s.spawn(move || {
-                    let resp = agent()
-                        .post(&format!("{endpoint}/v1internal:{op}"))
-                        .header("Authorization", bearer)
-                        .header("User-Agent", user_agent)
-                        .send_json(body);
-                    read_json(resp).map(|v| parse(&v)).unwrap_or_default()
-                })
-            })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
-    });
-
-    let mut merged: BTreeMap<String, Window> = BTreeMap::new();
-    for (id, w) in responses.into_iter().flatten() {
-        if merged.get(&id).is_none_or(|prev| w.used_percent > prev.used_percent) {
-            merged.insert(id, w);
-        }
-    }
-    merged.into_values().collect()
-}
-
-fn quota_window(family: &str, span: &str, quota: &Value, secs: Option<i64>) -> Option<Window> {
-    let remaining = quota["remainingFraction"].as_f64()?;
-    let used = (1.0 - remaining.clamp(0.0, 1.0)) * 100.0;
-    // An unspent window reports a synthetic reset of now + window length.
-    let resets_at = if used > 0.0 { parse_time(&quota["resetTime"]) } else { None };
-    Some(Window::new(format!("{family} · {span}"), used, resets_at, secs).pool(family))
-}
-
-fn antigravity_summary_windows(summary: &Value) -> Vec<(String, Window)> {
-    let groups: Vec<Value> = match summary["groups"].as_array() {
-        Some(g) if g.iter().any(|g| g["buckets"].as_array().is_some_and(|b| !b.is_empty())) => g.clone(),
-        _ => vec![json!({ "buckets": summary["buckets"] })],
-    };
-    let mut out = Vec::new();
-    for group in &groups {
-        for bucket in group["buckets"].as_array().into_iter().flatten() {
-            let Some(id) = bucket["bucketId"].as_str() else { continue };
-            if bucket["disabled"].as_bool() == Some(true) {
-                continue;
-            }
-            let family = if id.starts_with("gemini-argon-") {
-                "Argon"
-            } else if id.starts_with("gemini-") {
-                "Gemini"
-            } else if id.starts_with("3p-") {
-                "Claude & GPT"
-            } else {
-                group["displayName"].as_str().unwrap_or(id).trim()
-            };
-            let (span, secs) = match bucket["window"].as_str() {
-                Some("weekly") => ("Weekly", Some(WEEK)),
-                Some("5h") => ("Session (5h)", Some(5 * HOUR)),
-                _ => (bucket["displayName"].as_str().unwrap_or("Quota").trim(), None),
-            };
-            if let Some(w) = quota_window(family, span, bucket, secs) {
-                out.push((id.to_string(), w));
-            }
-        }
-    }
-    out
-}
-
-/// Older accounts report per-model quotas without a window length.
-fn antigravity_model_windows(models: &Value) -> Vec<(String, Window)> {
-    let mut out: BTreeMap<String, Window> = BTreeMap::new();
-    for (id, model) in models["models"].as_object().into_iter().flatten() {
-        let provider = model["modelProvider"].as_str().unwrap_or("");
-        let family = if provider == "MODEL_PROVIDER_GOOGLE" || id.starts_with("gemini-") {
-            "Gemini"
-        } else if provider == "MODEL_PROVIDER_ANTHROPIC" || id.starts_with("claude-") {
-            "Claude"
-        } else if provider == "MODEL_PROVIDER_OPENAI" || id.starts_with("gpt-") {
-            "GPT"
-        } else {
-            continue;
-        };
-        for (suffix, key, span, secs) in [
-            ("quota", "quotaInfo", "Quota", None),
-            ("weekly", "weeklyQuotaInfo", "Weekly", Some(WEEK)),
-        ] {
-            let Some(w) = quota_window(family, span, &model[key], secs) else { continue };
-            let wid = format!("{family}-{suffix}");
-            if out.get(&wid).is_none_or(|prev| w.used_percent > prev.used_percent) {
-                out.insert(wid, w);
-            }
-        }
-    }
-    out.into_iter().collect()
 }
 
 // ---------- ChatLLM / Abacus (abacusUsageLimits.ts) ----------
@@ -1381,8 +1699,20 @@ mod tests {
         );
         assert_eq!(claude_account_file(None, Path::new("/home/u")), PathBuf::from("/home/u/.claude.json"));
 
-        assert_eq!(antigravity_account_from(&json!({"id": "123"})), Some(fingerprint("antigravity", "123")));
-        assert_eq!(antigravity_account_from(&json!({})), None);
+        assert_eq!(
+            antigravity_account_from_email("User@Example.COM "),
+            Some(fingerprint("antigravity", "user@example.com"))
+        );
+        assert_eq!(antigravity_account_from_email("  "), None);
+        assert_eq!(
+            antigravity_email_from_cli_log(
+                "I1205 23:15:36.041679 1 server_oauth.go:221] applyAuthResult: email=first@example.com, authMethod=consumer\n\
+                 I1205 23:15:37.041679 1 server_oauth.go:221] applyAuthResult: email=second@example.com, authMethod=consumer, quotaProject=\n"
+            )
+            .as_deref(),
+            Some("second@example.com")
+        );
+        assert_eq!(antigravity_email_from_cli_log("no auth line here"), None);
 
         let billing = json!({"result": {"subscriptionStartTime": "2026-01-02T03:04:05+00:00"}});
         let by_start = fingerprint("chatllm", "subscription:2026-01-02T03:04:05+00:00");
@@ -1420,11 +1750,27 @@ mod tests {
             Some(explicit_ud.as_path())
         );
 
-        let ag_file = expected_ud.join("providers/antigravity/inst-1/antigravity-acp/acp_token.json");
+        let ag_file = expected_ud.join("providers/antigravity/inst-1/antigravity-acp/antigravity-oauth-token");
         std::fs::create_dir_all(ag_file.parent().unwrap()).unwrap();
-        write_private(&ag_file, r#"{"client_id":"cid"}"#);
+        write_private(&ag_file, r#"{"id_token_email":"user@example.com"}"#);
         assert_eq!(find_antigravity_token_in(&expected_ud).unwrap().as_deref(), Some(ag_file.as_path()));
         assert_eq!(find_antigravity_token_in(tmp.path()), Ok(None), "no provider dir: not signed in");
+        assert_eq!(
+            antigravity_email_from_token_file(&ag_file).as_deref(),
+            Some("user@example.com")
+        );
+        assert_eq!(
+            t3_base_dir_from(None, Some(t3_home.to_str().unwrap()), tmp.path()).as_deref(),
+            Some(t3_home.as_path())
+        );
+        assert_eq!(
+            t3_base_dir_from(Some(expected_ud.to_str().unwrap()), None, tmp.path()).as_deref(),
+            Some(t3_home.as_path())
+        );
+        assert_eq!(
+            t3_base_dir_from(None, None, tmp.path()).as_deref(),
+            Some(tmp.path().join(".t3-personal").as_path())
+        );
 
         let secret_file = expected_ud.join("secrets/test.bin");
         std::fs::create_dir_all(secret_file.parent().unwrap()).unwrap();
@@ -1472,5 +1818,304 @@ mod tests {
             cache_dir_for(false, Some("/custom/cache"), home),
             PathBuf::from("/custom/cache/ai-usage")
         );
+    }
+
+    fn write_executable(path: &Path, script: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    fn sample_agy_usage_json() -> Value {
+        json!({
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.43278864,
+                                    "reset_time": "2026-12-08T06:54:52Z"
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.0,
+                                    "reset_time": "2026-12-02T20:37:12Z"
+                                }
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {
+                                    "id": "3p-weekly",
+                                    "name": "Weekly Limit Remaining",
+                                    "window": "weekly",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "2026-12-13T01:42:03Z"
+                                },
+                                {
+                                    "id": "3p-5h",
+                                    "name": "Five Hour Limit Remaining",
+                                    "window": "5h",
+                                    "remaining_fraction": 1.0,
+                                    "reset_time": "1970-01-01T00:00:00Z"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn antigravity_usage_windows_parses_buckets_and_filters_untouched_resets() {
+        let windows = antigravity_usage_windows(&sample_agy_usage_json()).unwrap();
+        let summary: Vec<(&str, &str, i64, bool, Option<i64>)> = windows
+            .iter()
+            .map(|w| (w.label.as_str(), w.pool.as_deref().unwrap_or(""), w.used_percent.round() as i64, w.resets_at.is_some(), w.window_secs))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("Claude & GPT · Session (5h)", "Claude & GPT", 0, false, Some(5 * HOUR)),
+                ("Claude & GPT · Weekly", "Claude & GPT", 0, false, Some(WEEK)),
+                ("Gemini · Session (5h)", "Gemini", 100, true, Some(5 * HOUR)),
+                ("Gemini · Weekly", "Gemini", 57, true, Some(WEEK)),
+            ]
+        );
+        // A used bucket with Unix epoch reset_time drops resets_at.
+        let epoch_used = json!({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{
+                "name": "Custom Pool",
+                "buckets": [{"id": "custom-1", "name": "Daily", "remaining_fraction": 0.5, "reset_time": "1970-01-01T00:00:00Z"}]
+            }]}}
+        });
+        let w = antigravity_usage_windows(&epoch_used).unwrap();
+        assert_eq!(w[0].label, "Custom Pool · Daily");
+        assert_eq!(w[0].pool.as_deref(), Some("Custom Pool"));
+        assert!(w[0].resets_at.is_none());
+
+        assert!(antigravity_usage_windows(&json!({"status": "ERROR"})).is_err());
+        assert!(antigravity_usage_windows(&json!({"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": []}}})).is_err());
+    }
+
+    #[test]
+    fn antigravity_executable_resolution_and_version_check() {
+        assert!(!antigravity_version_supported("1.5.21"));
+        assert!(antigravity_version_supported("1.5.22"));
+        assert!(antigravity_version_supported("1.5.25"));
+        assert!(antigravity_version_supported("1.10.0-beta.1"));
+        assert!(antigravity_version_supported("2.0.0"));
+
+        let tmp = TempDir::new("agy-resolve");
+        let base = tmp.path().join(".t3-personal");
+        let ud = base.join("userdata");
+        let release_id = "e007426b67a3fbff14bd954c1061cb839b3229562731a5a4968448bddcf4a68c";
+        let managed = base.join("tools/antigravity-acp/darwin-arm64");
+        let vdir = managed.join("versions").join(release_id);
+        let managed_bin = vdir.join("antigravity");
+        write_executable(&managed_bin, "#!/bin/sh\nexit 0\n");
+        write_private(&managed.join("active.json"), &json!({"releaseId": release_id}).to_string());
+        write_private(
+            &vdir.join(".install-complete.json"),
+            &json!({"releaseId": release_id, "version": "1.5.25", "executable": {"name": "antigravity"}}).to_string(),
+        );
+
+        let path_dir = tmp.path().join("bin");
+        let path_agy = path_dir.join("agy");
+        write_executable(&path_agy, "#!/bin/sh\nexit 0\n");
+        let path_env = path_dir.to_str().unwrap();
+
+        let found = find_antigravity_executable_in(Some(&base), Some(&ud), tmp.path(), Some(path_env), "darwin-arm64").unwrap();
+        assert_eq!(found, AntigravityExecutable { path: managed_bin.clone(), version: Some("1.5.25".into()) });
+
+        // Without managed install, falls back to `agy` on PATH.
+        let found_path = find_antigravity_executable_in(None, None, tmp.path(), Some(path_env), "darwin-arm64").unwrap();
+        assert_eq!(found_path, AntigravityExecutable { path: path_agy, version: None });
+
+        // Custom binaryPath in settings.json takes precedence.
+        let custom_bin = tmp.path().join("custom/agy");
+        write_executable(&custom_bin, "#!/bin/sh\nexit 0\n");
+        write_private(
+            &ud.join("settings.json"),
+            &json!({"providerInstances": {"antigravity": {"driver": "antigravity", "config": {"binaryPath": "~/custom/agy"}}}}).to_string(),
+        );
+        let found_custom = find_antigravity_executable_in(Some(&base), Some(&ud), tmp.path(), Some(path_env), "darwin-arm64").unwrap();
+        assert_eq!(found_custom, AntigravityExecutable { path: custom_bin, version: None });
+    }
+
+    #[test]
+    fn antigravity_probe_handles_file_token_keychain_and_errors() {
+        let tmp = TempDir::new("agy-probe");
+        let payload = sample_agy_usage_json().to_string();
+
+        // File token: copied into isolated HOME, Keychains not linked, email read from token file.
+        let token_path = tmp.path().join("antigravity-oauth-token");
+        write_private(&token_path, r#"{"token":"x","id_token_email":"file-user@example.com"}"#);
+        let fake_agy = tmp.path().join("agy");
+        write_executable(
+            &fake_agy,
+            &format!(
+                "#!/bin/sh\n\
+                 [ \"$1 $2\" = \"usage --json\" ] || exit 9\n\
+                 [ -f \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ] || exit 8\n\
+                 [ ! -e \"$HOME/Library/Keychains\" ] || exit 7\n\
+                 [ -n \"$SSH_CONNECTION\" ] || exit 6\n\
+                 [ \"$AGY_CLI_DISABLE_AUTO_UPDATE\" = \"true\" ] || exit 5\n\
+                 printf '%s' '{}'\n",
+                payload.replace('\'', "'\\''")
+            ),
+        );
+        let exe = AntigravityExecutable { path: fake_agy.clone(), version: Some("1.5.25".into()) };
+        let report = antigravity_probe(&exe, &AntigravityAuth::FileToken(token_path.clone())).unwrap();
+        assert_eq!(report.windows.len(), 4);
+        assert_eq!(report.account, Some(fingerprint("antigravity", "file-user@example.com")));
+
+        // Keychain mode: symlinks Keychains, reads email from cli.log, and cleanup never deletes target dir.
+        let fake_keychains = tmp.path().join("real-keychains");
+        std::fs::create_dir_all(&fake_keychains).unwrap();
+        write_private(&fake_keychains.join("marker"), "keep-me");
+        let kc_agy = tmp.path().join("agy-kc");
+        write_executable(
+            &kc_agy,
+            &format!(
+                "#!/bin/sh\n\
+                 [ ! -e \"$HOME/.gemini/antigravity-cli/antigravity-oauth-token\" ] || exit 8\n\
+                 [ \"$(cat \"$HOME/Library/Keychains/marker\")\" = \"keep-me\" ] || exit 7\n\
+                 mkdir -p \"$HOME/.gemini/antigravity-cli\"\n\
+                 printf 'I1205 applyAuthResult: email=kc-user@example.com, authMethod=consumer\\n' > \"$HOME/.gemini/antigravity-cli/cli.log\"\n\
+                 printf '%s' '{}'\n",
+                payload.replace('\'', "'\\''")
+            ),
+        );
+        let kc_report = antigravity_probe(
+            &AntigravityExecutable { path: kc_agy, version: Some("1.5.25".into()) },
+            &AntigravityAuth::MacOsKeychain(fake_keychains.clone()),
+        )
+        .unwrap();
+        assert_eq!(kc_report.account, Some(fingerprint("antigravity", "kc-user@example.com")));
+        assert!(fake_keychains.join("marker").is_file(), "cleanup must unlink symlink, never touch real keychains");
+
+        // Old version refused without running binary.
+        let old_err = antigravity_probe(
+            &AntigravityExecutable { path: fake_agy.clone(), version: Some("1.5.21".into()) },
+            &AntigravityAuth::FileToken(token_path.clone()),
+        )
+        .unwrap_err();
+        assert!(old_err.signed_in && old_err.message.contains("1.5.22"), "{old_err:?}");
+
+        // Signed-out CLI error maps to signed_in = false.
+        let signed_out_agy = tmp.path().join("agy-signed-out");
+        write_executable(&signed_out_agy, "#!/bin/sh\necho 'Error: Please sign in to view account usage.' >&2\nexit 1\n");
+        let err = antigravity_probe(
+            &AntigravityExecutable { path: signed_out_agy, version: None },
+            &AntigravityAuth::FileToken(token_path.clone()),
+        )
+        .unwrap_err();
+        assert!(!err.signed_in, "{err:?}");
+
+        // Unversioned old CLI rejecting `usage` subcommand.
+        let no_usage_agy = tmp.path().join("agy-no-usage");
+        write_executable(&no_usage_agy, "#!/bin/sh\necho 'Error: unexpected argument \"usage\".' >&2\nexit 1\n");
+        let err = antigravity_probe(
+            &AntigravityExecutable { path: no_usage_agy, version: None },
+            &AntigravityAuth::FileToken(token_path.clone()),
+        )
+        .unwrap_err();
+        assert!(err.signed_in && err.message.contains("1.5.22"), "{err:?}");
+
+        // Timeout kills the whole process group so background helpers cannot stall pipe draining.
+        let hanging_agy = tmp.path().join("agy-hang");
+        write_executable(&hanging_agy, "#!/bin/sh\nsleep 30 &\nsleep 30\n");
+        let start = Instant::now();
+        let err = antigravity_probe_with_timeout(
+            &AntigravityExecutable { path: hanging_agy, version: Some("1.5.25".into()) },
+            &AntigravityAuth::FileToken(token_path.clone()),
+            Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert!(err.message.contains("timed out"), "{err:?}");
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
+
+        // Success path also does not hang if a background child keeps stdout/stderr open.
+        let leaky_agy = tmp.path().join("agy-leaky");
+        write_executable(
+            &leaky_agy,
+            &format!(
+                "#!/bin/sh\nsleep 30 &\nprintf '%s' '{}'\n",
+                payload.replace('\'', "'\\''")
+            ),
+        );
+        let start = Instant::now();
+        let leaky_report = antigravity_probe_with_timeout(
+            &AntigravityExecutable { path: leaky_agy, version: Some("1.5.25".into()) },
+            &AntigravityAuth::FileToken(token_path.clone()),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(leaky_report.windows.len(), 4);
+        assert!(start.elapsed() < Duration::from_secs(3), "took {:?}", start.elapsed());
+
+        // Writing >16 KiB to stderr from the CLI process itself does not hit SIGPIPE/EPIPE.
+        let noisy_agy = tmp.path().join("agy-noisy");
+        write_executable(
+            &noisy_agy,
+            &format!(
+                "#!/bin/sh\n\
+                 i=0\n\
+                 while [ \"$i\" -lt 500 ]; do\n\
+                   printf 'W1205 noisy warning line padding padding padding %d\\n' \"$i\" >&2 || exit 42\n\
+                   i=$((i + 1))\n\
+                 done\n\
+                 printf '%s' '{}'\n",
+                payload.replace('\'', "'\\''")
+            ),
+        );
+        let noisy_report = antigravity_probe(
+            &AntigravityExecutable { path: noisy_agy, version: Some("1.5.25".into()) },
+            &AntigravityAuth::FileToken(token_path.clone()),
+        )
+        .unwrap();
+        assert_eq!(noisy_report.windows.len(), 4);
+
+        // Relative executable paths (without climbing to `/`) are absolutized before spawning under usage_home.
+        let rel_dir = PathBuf::from(format!(
+            "target/ai-usage-rel-test-{}-{}",
+            std::process::id(),
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let _rel_guard = TempDir(std::env::current_dir().unwrap().join(&rel_dir));
+        let rel_exe = rel_dir.join("agy");
+        write_executable(
+            &_rel_guard.path().join("agy"),
+            &format!("#!/bin/sh\nprintf '%s' '{}'\n", payload.replace('\'', "'\\''")),
+        );
+        assert!(!rel_exe.is_absolute());
+        assert!(find_on_path(&rel_exe.to_string_lossy(), None).unwrap().is_absolute());
+        let rel_report = antigravity_probe(
+            &AntigravityExecutable { path: rel_exe, version: Some("1.5.25".into()) },
+            &AntigravityAuth::FileToken(token_path),
+        )
+        .unwrap();
+        assert_eq!(rel_report.windows.len(), 4);
+
+        // Standalone ~/.gemini token is ignored on macOS (Keychain wins) but found on Linux.
+        let fake_home = tmp.path().join("home");
+        let standalone = fake_home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(standalone.parent().unwrap()).unwrap();
+        write_private(&standalone, r#"{"token":"x"}"#);
+        assert_eq!(find_antigravity_file_token(None, &fake_home, true).unwrap(), None);
+        assert_eq!(find_antigravity_file_token(None, &fake_home, false).unwrap(), Some(standalone));
     }
 }
