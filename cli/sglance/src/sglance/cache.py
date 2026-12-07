@@ -45,8 +45,9 @@ def cached_cluster_fetch(
     now: datetime,
     refresh: bool = False,
     options: Mapping[str, str | int | float | bool | None] | None = None,
+    ttl_seconds: int = CACHE_TTL_SECONDS,
 ) -> T:
-    """Fetch a per-cluster result through the 5-minute XDG response cache."""
+    """Fetch a per-cluster result through the XDG response cache."""
     cache_dir = xdg_dir(env, "XDG_CACHE_HOME", ".cache")
     if cache_dir is None:
         return fetch(entry)
@@ -60,14 +61,18 @@ def cached_cluster_fetch(
     cache_path = cache_dir / f"{digest}.json"
 
     if not refresh:
-        cached = _read_valid_snapshot(cache_path, entry=entry, result_type=result_type, now=now)
+        cached = _read_valid_snapshot(
+            cache_path, entry=entry, result_type=result_type, now=now, ttl_seconds=ttl_seconds
+        )
         if cached is not None:
             return cached
 
     lock_fd = _acquire_cache_lock(cache_dir / f"{digest}.lock")
     try:
         if lock_fd is not None and not refresh:
-            cached = _read_valid_snapshot(cache_path, entry=entry, result_type=result_type, now=now)
+            cached = _read_valid_snapshot(
+                cache_path, entry=entry, result_type=result_type, now=now, ttl_seconds=ttl_seconds
+            )
             if cached is not None:
                 return cached
 
@@ -189,6 +194,7 @@ def _read_valid_snapshot(
     entry: ClusterEntry,
     result_type: type[T],
     now: datetime,
+    ttl_seconds: int = CACHE_TTL_SECONDS,
 ) -> T | None:
     try:
         loaded = _decode_value(result_type, _load_json(cache_path))
@@ -197,7 +203,7 @@ def _read_valid_snapshot(
             loaded.cluster != entry.name
             or loaded.error is not None
             or age is None
-            or not (0 <= age < CACHE_TTL_SECONDS)
+            or not (0 <= age < ttl_seconds)
         ):
             return None
         return dataclasses.replace(loaded, stale=True)

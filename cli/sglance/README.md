@@ -2,7 +2,7 @@
 
 ## What it does
 
-`sglance` is a Python 3.11+ command-line tool that inspects partition capacity, job queues, historical wait times, and active jobs across one or more Slurm clusters. It uses only the Python standard library, queries remote clusters in parallel over non-interactive OpenSSH or runs directly on a local login node, and caches successful per-cluster responses for five minutes under `$XDG_CACHE_HOME/sglance` or `~/.cache/sglance`. After each successful cache write, `sglance` deletes its own snapshot files older than one day from its cache directory; caching is off when both `XDG_CACHE_HOME` and `HOME` are unset.
+`sglance` is a Python 3.11+ command-line tool that inspects partition capacity, job queues, historical wait times, and active jobs across one or more Slurm clusters. It uses only the Python standard library, queries remote clusters in parallel over non-interactive OpenSSH or runs directly on a local login node, and caches successful per-cluster responses under `$XDG_CACHE_HOME/sglance` or `~/.cache/sglance` (150 seconds for `mine`; five minutes for `status`, `queue`, and `wait`). After each successful cache write, `sglance` deletes its own snapshot files older than one day from its cache directory; caching is off when both `XDG_CACHE_HOME` and `HOME` are unset.
 
 `sglance` is strictly read-only. Every command passes through an internal allowlist that enforces the `env SLURM_TIME_FORMAT=%s` prefix, the four binaries `sinfo`, `squeue`, `sacct`, and `scontrol`, and that `scontrol` may only run `show config`; the listed command lines are what `sglance` actually sends:
 
@@ -72,11 +72,11 @@ Every subcommand queries all configured cluster entries in parallel unless filte
 Common options work before or after the subcommand:
 
 - **`--cluster NAME`**. Query only the named cluster entry from `config.toml`. Accepted before or after the subcommand. Passing an unconfigured name writes `sglance: error: unknown cluster 'NAME' (configured: ...)` to `stderr` and exits with code `2`.
-- **`--refresh`**. Bypass the five-minute response cache and fetch fresh Slurm data. Accepted before or after the subcommand.
+- **`--refresh`**. Bypass the response cache (150 seconds for `mine`, five minutes for other subcommands) and fetch fresh Slurm data. Accepted before or after the subcommand.
 - **`--compact`**. Print a narrow plain-text table with fewer columns and one line per row. Accepted before or after the subcommand, and `--json` ignores it. `status` shows `PARTITION`, `FREE CPUS` and `FREE GPUS` as `free/total` (`-` when a partition has no GPUs), and `IDLE NODES` as `idle/total`. `queue` shows `PARTITION`, `wait` shows `PARTITION`, `P50`, and `P90` without the `history unavailable` note, and `mine` shows `JOBID`, `PARTITION`, `STATE`, and `ESTIMATED START`.
 - **`--json`**. Emit structured JSON with `"schema_version": 1` instead of plain-text tables. Accepted before or after the subcommand.
 
-When a response comes from the five-minute cache, plain-text headers append `[cached <N>s ago]` and JSON cluster objects set `"stale": true`. CLI flag errors and `config.toml` errors exit with code `2`. Per-cluster transport, Slurm, or parse failures still exit with code `0` and report the failure inline in table mode and in the cluster object's `"error"` field in JSON mode. Unreachable hosts show `<cluster>: unreachable (...)` in table mode and `unreachable (...)` in JSON, while non-zero Slurm command exits show `<cluster>: <tool> exited <code>: <last non-empty stderr line, with a leading "<tool>: " removed>`, or `<cluster>: <tool> exited <code>` when `stderr` is empty.
+When a response comes from the cache, plain-text headers append `[cached <N>s ago]` and JSON cluster objects set `"stale": true`. CLI flag errors and `config.toml` errors exit with code `2`. Per-cluster transport, Slurm, or parse failures still exit with code `0` and report the failure inline in table mode and in the cluster object's `"error"` field in JSON mode. Unreachable hosts show `<cluster>: unreachable (...)` in table mode and `unreachable (...)` in JSON, while non-zero Slurm command exits show `<cluster>: <tool> exited <code>: <last non-empty stderr line, with a leading "<tool>: " removed>`, or `<cluster>: <tool> exited <code>` when `stderr` is empty.
 
 ### `status`
 
@@ -158,7 +158,7 @@ When `sacct` fails on a cluster, such as when Slurm accounting storage is disabl
 
 ### `mine`
 
-Shows active and pending jobs from `squeue` with scheduler backfill estimated start times. By default `mine` passes `squeue --me`, which matches your Slurm user on each cluster and requires Slurm 20.11 or newer; older clusters report `squeue does not support --me (needs Slurm 20.11 or newer)`.
+Shows active and pending jobs from `squeue` with scheduler backfill estimated start times (cached for 150 seconds). By default `mine` passes `squeue --me`, which matches your Slurm user on each cluster and requires Slurm 20.11 or newer; older clusters report `squeue does not support --me (needs Slurm 20.11 or newer)`.
 
 Option:
 

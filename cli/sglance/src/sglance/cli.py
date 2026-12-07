@@ -9,7 +9,7 @@ import re
 import sys
 from typing import NoReturn, TextIO
 
-from sglance.cache import cached_cluster_fetch
+from sglance.cache import CACHE_TTL_SECONDS, cached_cluster_fetch
 from sglance.config import ConfigError, load_config, validate_safe_token
 from sglance.formatters import format_json, format_table
 from sglance.models import (
@@ -30,6 +30,7 @@ _COMMAND_SUMMARIES = {
     "wait": "Show wait-time percentiles and oldest pending job age.",
     "mine": "Show your jobs or an account's jobs and start estimates.",
 }
+_MINE_CACHE_TTL_SECONDS = 150
 
 
 class _ParserExit(Exception):
@@ -63,7 +64,13 @@ def _add_options(p: argparse.ArgumentParser, command: str | None = None) -> None
         "--refresh",
         action="store_true",
         default=False if command is None else sup,
-        help="Bypass the 5-minute cache and fetch fresh data.",
+        help=(
+            f"Bypass the {_MINE_CACHE_TTL_SECONDS}-second cache and fetch fresh data."
+            if command == "mine"
+            else "Bypass the response cache and fetch fresh data."
+            if command is None
+            else "Bypass the 5-minute cache and fetch fresh data."
+        ),
     )
     if command == "wait":
         p.add_argument(
@@ -173,6 +180,8 @@ def main(
     )
     err_extra = {"account_filter": parsed.account} if command == "mine" else {}
 
+    cache_ttl_seconds = _MINE_CACHE_TTL_SECONDS if command == "mine" else CACHE_TTL_SECONDS
+
     def query_one(entry: ClusterEntry) -> ClusterResult:
         try:
             return cached_cluster_fetch(
@@ -185,6 +194,7 @@ def main(
                 now=now,
                 refresh=parsed.refresh,
                 options=extra,
+                ttl_seconds=cache_ttl_seconds,
             )
         except AllowlistError:
             raise

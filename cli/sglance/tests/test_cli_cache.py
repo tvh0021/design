@@ -273,6 +273,105 @@ class CacheCliTests(unittest.TestCase):
             self.assertFalse(queue_json.exists())
             self.assertTrue(queue_lock.is_file())
 
+    def test_mine_cache_ttl_is_150s_while_status_stays_300s(self) -> None:
+        mine_initial = (
+            "10|alice|proj-1|cpu|R|10:00|01:00:00|1|16|1|cpu=16|N/A|N/A|N/A|1794513000|None|j1|\n"
+        )
+        mine_updated = (
+            "10|alice|proj-1|cpu|R|12:30|01:00:00|1|16|1|cpu=16|N/A|N/A|N/A|1794513000|None|j1|\n"
+            "12|alice|proj-1|cpu|PD|0:00|01:00:00|1|8|1|cpu=8|N/A|N/A|N/A|N/A|Priority|j2|\n"
+        )
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            write_config(root)
+            env = make_test_env(root)
+            runner = FakeRunner(
+                {
+                    ("cluster-a", "sinfo"): SINFO_INITIAL,
+                    ("cluster-a", *MINE_ME_ARGV): mine_initial,
+                    ("cluster-a", *MINE_ACCT_ARGV): mine_initial,
+                    ("cluster-a", "scontrol"): "PrivateData = none\n",
+                }
+            )
+
+            # Seed status, mine, and mine --account at t = 0s.
+            for argv in (["status", "--json"], ["mine", "--json"], ["mine", "--account", "proj-1", "--json"]):
+                rc, out, err = run_cli(argv, root=root, env=env, runner=runner, now=FIXED_NOW)
+                self.assertEqual((rc, err), (0, ""))
+                self.assertFalse(json.loads(out)["clusters"][0]["stale"])
+            calls_after_seed = len(runner.calls)
+
+            runner.set_response(("cluster-a", "sinfo"), SINFO_UPDATED)
+            runner.set_response(("cluster-a", *MINE_ME_ARGV), mine_updated)
+            runner.set_response(("cluster-a", *MINE_ACCT_ARGV), mine_updated)
+
+            # At t = 149s, mine (both --me and --account) still hits cache.
+            rc, out, _ = run_cli(
+                ["mine"],
+                root=root,
+                env=env,
+                runner=runner,
+                now=FIXED_NOW + timedelta(seconds=149),
+            )
+            self.assertEqual(rc, 0)
+            self.assertIn("cluster-a [cached 149s ago]\n", out)
+            rc_acct, out_acct, _ = run_cli(
+                ["mine", "--account", "proj-1", "--json"],
+                root=root,
+                env=env,
+                runner=runner,
+                now=FIXED_NOW + timedelta(seconds=149),
+            )
+            self.assertEqual(rc_acct, 0)
+            self.assertTrue(json.loads(out_acct)["clusters"][0]["stale"])
+            self.assertEqual(len(runner.calls), calls_after_seed)
+
+            # At t = 150s, mine expires and refetches live, while status still hits cache.
+            rc_mine, out_mine, _ = run_cli(
+                ["mine", "--json"],
+                root=root,
+                env=env,
+                runner=runner,
+                now=FIXED_NOW + timedelta(seconds=150),
+            )
+            self.assertEqual(rc_mine, 0)
+            mine_cluster = json.loads(out_mine)["clusters"][0]
+            self.assertFalse(mine_cluster["stale"])
+            self.assertEqual(len(mine_cluster["jobs"]), 2)
+
+            rc_acct2, out_acct2, _ = run_cli(
+                ["mine", "--account", "proj-1", "--json"],
+                root=root,
+                env=env,
+                runner=runner,
+                now=FIXED_NOW + timedelta(seconds=150),
+            )
+            self.assertEqual(rc_acct2, 0)
+            acct_cluster = json.loads(out_acct2)["clusters"][0]
+            self.assertFalse(acct_cluster["stale"])
+            self.assertEqual(len(acct_cluster["jobs"]), 2)
+
+            calls_before_status = len(runner.calls)
+            rc_status, out_status, _ = run_cli(
+                ["status", "--json"],
+                root=root,
+                env=env,
+                runner=runner,
+                now=FIXED_NOW + timedelta(seconds=150),
+            )
+            self.assertEqual(rc_status, 0)
+            status_cluster = json.loads(out_status)["clusters"][0]
+            self.assertTrue(status_cluster["stale"])
+            self.assertEqual(status_cluster["partitions"][0]["cpus_alloc"], 64)
+            self.assertEqual(len(runner.calls), calls_before_status)
+
+            # Help text reports 150-second cache for mine and 5-minute cache for status.
+            rc_mh, out_mh, _ = run_cli(["mine", "--help"], root=root, runner=FakeRunner())
+            rc_sh, out_sh, _ = run_cli(["status", "--help"], root=root, runner=FakeRunner())
+            self.assertEqual((rc_mh, rc_sh), (0, 0))
+            self.assertIn("150-second cache", out_mh)
+            self.assertIn("5-minute cache", out_sh)
+
 
 if __name__ == "__main__":
     unittest.main()
