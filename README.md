@@ -92,6 +92,17 @@ The default home comes first; listing it only adds its label. Repeated homes
 are read once. Accounts show as `Codex · RIT`; JSON keeps `"provider":"Codex"`
 and adds `"account_label":"RIT"`. Without this file, output is unchanged.
 
+Claude works the same way with `claude-accounts.json`, where `home` is a
+Claude Code config dir (`CLAUDE_CONFIG_DIR`, default `~/.claude`):
+
+```json
+{"accounts":[{"label":"Team","home":"~/.claude"},{"label":"Personal","home":"~/.claude_personal"}]}
+```
+
+On macOS a custom dir's login is read from the keychain entry
+`Claude Code-credentials-<first 8 hex of sha256(dir)>`, and each dir keeps its
+own usage cache file.
+
 ## cli/scix_arxiv_radar
 
 Python MCP server that triages new arXiv and ADS/SciX papers against a few

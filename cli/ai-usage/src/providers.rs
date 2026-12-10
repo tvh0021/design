@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Local, Months, TimeZone, Utc};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::report::{Report, Window, ago, fingerprint, until};
 
@@ -62,7 +63,7 @@ const HOUR: i64 = 3600;
 const WEEK: i64 = 7 * 24 * HOUR;
 
 pub const PROVIDERS: [(&str, Probe); 5] = [
-    ("Claude", || single("Claude", claude())),
+    ("Claude", claude),
     ("Codex", codex),
     ("Antigravity", || single("Antigravity", antigravity())),
     ("ChatLLM", || single("ChatLLM", abacus())),
@@ -269,16 +270,35 @@ fn claude_config_dir_from(claude_config_dir: Option<&str>, home: &Path) -> PathB
 }
 
 fn claude_credentials_file(config_dir: &Path) -> Result<Value, Failure> {
-    let text = read_credential(
-        &config_dir.join(".credentials.json"),
-        "no Claude Code login (~/.claude/.credentials.json)",
-    )?;
+    let path = config_dir.join(".credentials.json");
+    let shown = match path.strip_prefix(home()) {
+        Ok(rest) => Path::new("~").join(rest),
+        Err(_) => path.clone(),
+    };
+    let text = read_credential(&path, &format!("no Claude Code login ({})", shown.display()))?;
     Ok(serde_json::from_str(&text).map_err(|e| e.to_string())?)
 }
 
-fn claude_keychain_credentials() -> Result<Value, Failure> {
+/// First 8 hex digits of the sha256 of a config directory path.
+fn dir_hash(dir: &str) -> String {
+    Sha256::digest(dir.as_bytes()).iter().take(4).map(|b| format!("{b:02x}")).collect()
+}
+
+/// The keychain service Claude Code stores a login under: a custom
+/// `CLAUDE_CONFIG_DIR` gets its own, suffixed with the first 8 hex digits of
+/// the sha256 of the directory path.
+fn claude_keychain_service(claude_config_dir: Option<&str>) -> String {
+    match non_empty(claude_config_dir) {
+        Some(dir) => {
+            format!("Claude Code-credentials-{}", dir_hash(dir))
+        }
+        None => "Claude Code-credentials".into(),
+    }
+}
+
+fn claude_keychain_credentials(service: &str) -> Result<Value, Failure> {
     let out = Command::new("security")
-        .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+        .args(["find-generic-password", "-s", service, "-w"])
         .output()
         .map_err(|e| format!("could not run `security`: {e}"))?;
     if !out.status.success() {
@@ -291,13 +311,13 @@ fn claude_credentials_with(
     is_macos: bool,
     claude_config_dir: Option<&str>,
     home: &Path,
-    keychain: impl FnOnce() -> Result<Value, Failure>,
+    keychain: impl FnOnce(&str) -> Result<Value, Failure>,
 ) -> Result<(Value, &'static str), Failure> {
     let dir = claude_config_dir_from(claude_config_dir, home);
     if !is_macos || (non_empty(claude_config_dir).is_some() && dir.join(".credentials.json").is_file()) {
         claude_credentials_file(&dir).map(|v| (v, "credentials file"))
     } else {
-        keychain().map(|v| (v, "keychain entry"))
+        keychain(&claude_keychain_service(claude_config_dir)).map(|v| (v, "keychain entry"))
     }
 }
 
@@ -341,22 +361,58 @@ fn claude_account(claude_config_dir: Option<&str>) -> Option<String> {
     claude_account_from(&serde_json::from_str(&text).ok()?)
 }
 
-fn claude() -> Result<Report, Failure> {
-    let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
+/// The default login first (`CLAUDE_CONFIG_DIR`, else `~/.claude`), then every
+/// other home named in `claude-accounts.json`.
+fn claude() -> Vec<Report> {
+    let home = home();
+    let env_dir = std::env::var("CLAUDE_CONFIG_DIR").ok();
+    let default = claude_config_dir_from(env_dir.as_deref(), &home);
+    let (configured, error) = match load_accounts(&crate::hosts::config_dir(), "claude-accounts.json") {
+        Ok(c) => (c, None),
+        Err(e) => (vec![], Some(e)),
+    };
+    let usual = home.join(".claude");
+    let mut reports: Vec<_> = account_homes(default, configured, &home)
+        .into_iter()
+        .enumerate()
+        .map(|(i, h)| {
+            // The default keeps its environment value; another home is a
+            // custom config dir, except `~/.claude`, which has no suffix.
+            let dir = if i == 0 {
+                env_dir.clone()
+            } else if h.dir == usual {
+                None
+            } else {
+                Some(h.dir.to_string_lossy().into_owned())
+            };
+            let mut r = claude_report(dir.as_deref()).unwrap_or_else(|f| failed("Claude", f));
+            r.account_label = h.label;
+            r
+        })
+        .collect();
+    if let Some(error) = error {
+        let mut r = failed("Claude", error.into());
+        r.account_label = Some("claude-accounts.json".into());
+        reports.push(r);
+    }
+    reports
+}
+
+fn claude_report(config_dir: Option<&str>) -> Result<Report, Failure> {
     let (creds, source) = claude_credentials_with(
         cfg!(target_os = "macos"),
-        config_dir.as_deref(),
+        config_dir,
         &home(),
         claude_keychain_credentials,
     )?;
     let (token, plan) = claude_oauth_from_creds(&creds, Utc::now().timestamp_millis(), source)?;
 
-    let (usage, stale_note) = claude_usage(&token)?;
+    let (usage, stale_note) = claude_usage(&token, config_dir)?;
 
     let mut report = Report {
         provider: "Claude".into(),
         plan,
-        account: claude_account(config_dir.as_deref()),
+        account: claude_account(config_dir),
         ..Default::default()
     };
     report.stale = stale_note.is_some();
@@ -443,8 +499,15 @@ const CLAUDE_FRESH_SECS: i64 = 120;
 /// endpoint tightly (Claude Code and T3 poll it too), so a reading under two
 /// minutes old is reused, and while rate-limited the last reading is shown
 /// with a note giving its age. Returns the response and that note, if any.
-fn claude_usage(token: &str) -> Res<(Value, Option<String>)> {
-    let cache_file = cache_dir().join("claude-usage.json");
+fn claude_usage(token: &str, config_dir: Option<&str>) -> Res<(Value, Option<String>)> {
+    // One cache file per config dir, so two logins do not overwrite each other.
+    let cache_name = match non_empty(config_dir) {
+        Some(dir) => {
+            format!("claude-usage-{}.json", dir_hash(dir))
+        }
+        None => "claude-usage.json".into(),
+    };
+    let cache_file = cache_dir().join(cache_name);
     let mut hasher = DefaultHasher::new();
     token.hash(&mut hasher);
     let key = format!("{:016x}", hasher.finish());
@@ -591,20 +654,20 @@ fn codex_home_from(codex_home: Option<&str>, home: &Path) -> PathBuf {
 }
 
 #[derive(Deserialize)]
-struct CodexAccounts {
-    accounts: Vec<CodexHome>,
+struct AccountsFile {
+    accounts: Vec<AccountHome>,
 }
 
 #[derive(Deserialize)]
-struct CodexHome {
+struct AccountHome {
     label: Option<String>,
     #[serde(rename = "home")]
     dir: PathBuf,
 }
 
-fn load_codex_accounts(config_dir: &Path) -> Res<Vec<CodexHome>> {
-    match std::fs::read_to_string(config_dir.join("codex-accounts.json")) {
-        Ok(text) => serde_json::from_str::<CodexAccounts>(&text)
+fn load_accounts(config_dir: &Path, file: &str) -> Res<Vec<AccountHome>> {
+    match std::fs::read_to_string(config_dir.join(file)) {
+        Ok(text) => serde_json::from_str::<AccountsFile>(&text)
             .map(|c| c.accounts)
             .map_err(|e| e.to_string()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
@@ -612,10 +675,14 @@ fn load_codex_accounts(config_dir: &Path) -> Res<Vec<CodexHome>> {
     }
 }
 
+fn load_codex_accounts(config_dir: &Path) -> Res<Vec<AccountHome>> {
+    load_accounts(config_dir, "codex-accounts.json")
+}
+
 // Default first; a repeated home only supplies its first label.
-fn codex_homes(default: PathBuf, configured: Vec<CodexHome>, home: &Path) -> Vec<CodexHome> {
+fn account_homes(default: PathBuf, configured: Vec<AccountHome>, home: &Path) -> Vec<AccountHome> {
     let canonical = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.components().collect());
-    let mut homes = vec![CodexHome { label: None, dir: default }];
+    let mut homes = vec![AccountHome { label: None, dir: default }];
     for mut c in configured {
         if let Ok(rest) = c.dir.strip_prefix("~") {
             c.dir = home.join(rest);
@@ -637,7 +704,7 @@ fn codex() -> Vec<Report> {
         Ok(c) => (c, None),
         Err(e) => (vec![], Some(e)),
     };
-    let mut reports: Vec<_> = codex_homes(default, configured, &home)
+    let mut reports: Vec<_> = account_homes(default, configured, &home)
         .into_iter()
         .map(|h| {
             let mut r = codex_usage(&h.dir).unwrap_or_else(|f| failed("Codex", f));
@@ -1539,7 +1606,7 @@ mod tests {
             r#"{"claudeAiOauth":{"accessToken":"linux-default-tok","expiresAt":4102444800000,"subscriptionType":"max"}}"#,
         );
 
-        let (creds, source) = claude_credentials_with(false, None, tmp.path(), || {
+        let (creds, source) = claude_credentials_with(false, None, tmp.path(), |_| {
             Err("keychain should not run on Linux".into())
         })
         .unwrap();
@@ -1558,7 +1625,7 @@ mod tests {
             false,
             Some(custom_dir.to_str().unwrap()),
             tmp.path(),
-            || Err("keychain should not run on Linux".into()),
+            |_| Err("keychain should not run on Linux".into()),
         )
         .unwrap();
         let (tok, plan) = claude_oauth_from_creds(&creds, 1_700_000_000_000, source).unwrap();
@@ -1569,7 +1636,8 @@ mod tests {
     #[test]
     fn claude_macos_uses_keychain_by_default_and_honors_config_dir_file() {
         let tmp = TempDir::new("claude-macos");
-        let (creds, source) = claude_credentials_with(true, None, tmp.path(), || {
+        let (creds, source) = claude_credentials_with(true, None, tmp.path(), |service| {
+            assert_eq!(service, "Claude Code-credentials");
             Ok(json!({"claudeAiOauth":{"accessToken":"mac-kc-tok","subscriptionType":"max"}}))
         })
         .unwrap();
@@ -1588,7 +1656,7 @@ mod tests {
             true,
             Some(custom_dir.to_str().unwrap()),
             tmp.path(),
-            || Err("keychain should not be called when CLAUDE_CONFIG_DIR has credentials".into()),
+            |_| Err("keychain should not be called when CLAUDE_CONFIG_DIR has credentials".into()),
         )
         .unwrap();
         assert_eq!(source, "credentials file");
@@ -1597,10 +1665,31 @@ mod tests {
     }
 
     #[test]
+    fn claude_custom_config_dir_has_its_own_keychain_service() {
+        assert_eq!(claude_keychain_service(None), "Claude Code-credentials");
+        assert_eq!(claude_keychain_service(Some(" ")), "Claude Code-credentials");
+        // sha256("/Users/tvh0021/.claude_personal") starts with a5cb048f.
+        assert_eq!(
+            claude_keychain_service(Some("/Users/tvh0021/.claude_personal")),
+            "Claude Code-credentials-a5cb048f"
+        );
+        let tmp = TempDir::new("claude-service");
+        let (creds, _) = claude_credentials_with(true, Some("/custom"), tmp.path(), |service| {
+            assert_eq!(service, claude_keychain_service(Some("/custom")));
+            Ok(json!({"claudeAiOauth":{"accessToken":"custom-kc-tok"}}))
+        })
+        .unwrap();
+        assert_eq!(creds["claudeAiOauth"]["accessToken"], "custom-kc-tok");
+    }
+
+    #[test]
     fn claude_credentials_error_cases() {
         let tmp = TempDir::new("claude-errors");
-        let missing = claude_credentials_with(false, None, tmp.path(), || unreachable!()).unwrap_err();
-        assert_eq!(missing.message, "no Claude Code login (~/.claude/.credentials.json)");
+        let missing = claude_credentials_with(false, None, tmp.path(), |_| unreachable!()).unwrap_err();
+        assert_eq!(
+            missing.message,
+            format!("no Claude Code login ({})", tmp.path().join(".claude/.credentials.json").display())
+        );
         assert!(!missing.signed_in);
 
         let no_token = claude_oauth_from_creds(&json!({"claudeAiOauth":{}}), 1000, "keychain entry").unwrap_err();
@@ -1637,11 +1726,11 @@ mod tests {
             {"label":"RIT","home":"~/custom-codex"},
             {"label":"Personal","home":"~/.codex"},
             {"label":"Again","home":"~/custom-codex/."}]}"#);
-        let homes = codex_homes(usual.clone(), load_codex_accounts(tmp.path()).unwrap(), tmp.path());
+        let homes = account_homes(usual.clone(), load_codex_accounts(tmp.path()).unwrap(), tmp.path());
         assert_eq!(homes.len(), 2);
         assert_eq!((&homes[0].dir, homes[0].label.as_deref()), (&usual, Some("Personal")));
         assert_eq!((&homes[1].dir, homes[1].label.as_deref()), (&custom, Some("RIT")));
-        let homes = codex_homes(custom.clone(), load_codex_accounts(tmp.path()).unwrap(), tmp.path());
+        let homes = account_homes(custom.clone(), load_codex_accounts(tmp.path()).unwrap(), tmp.path());
         assert_eq!(homes.len(), 2);
         assert_eq!((&homes[0].dir, homes[0].label.as_deref()), (&custom, Some("RIT")));
     }

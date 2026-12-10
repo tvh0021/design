@@ -6,6 +6,7 @@
 //! credentials each tool already stores locally:
 //!
 //! - Claude: Claude Code's OAuth token in the macOS keychain or `~/.claude/.credentials.json`
+//!   (`$CLAUDE_CONFIG_DIR` if set), plus any homes named in `claude-accounts.json`
 //! - Codex: `$CODEX_HOME/auth.json`, else `~/.codex/auth.json` (ChatGPT
 //!   login), plus any homes named in `codex-accounts.json`
 //! - Antigravity: `agy usage --json` via T3's managed CLI (or `agy` on `PATH`),
@@ -66,7 +67,9 @@ several hosts shows once; one that is not on every host is tagged with its
 hosts, as `Antigravity @rpi5`.
 
 Codex: add {\"accounts\": [{\"label\": \"RIT\", \"home\": \"~/.codex-rit\"}]}
-to codex-accounts.json beside hosts.json to read more logins.";
+to codex-accounts.json beside hosts.json to read more logins. Claude takes the
+same file, claude-accounts.json, with the config dir as `home` (a login under
+~/.claude_personal is the one that `CLAUDE_CONFIG_DIR=~/.claude_personal` uses).";
 
 struct Options {
     json: bool,
