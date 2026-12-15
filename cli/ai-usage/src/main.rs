@@ -157,6 +157,16 @@ fn collect(wanted: &[String], config: &Config) -> (Vec<Report>, Vec<String>) {
     (hosts::merge(local, remotes), reachable)
 }
 
+/// Omit unlabelled signed-out providers from human-readable default output so
+/// unused built-in providers do not clutter the summary. Explicitly requested
+/// providers, configured named accounts, and `--json` output keep them.
+fn filter_display(reports: Vec<Report>, wanted: &[String], json: bool) -> Vec<Report> {
+    if json || !wanted.is_empty() {
+        return reports;
+    }
+    reports.into_iter().filter(|r| r.signed_in || r.account_label.is_some()).collect()
+}
+
 fn render(reports: &[Report], reachable: &[String], opts: &Options, painter: &Painter) {
     if opts.json {
         println!("{}", serde_json::to_string_pretty(reports).unwrap());
@@ -203,6 +213,7 @@ fn main() -> ExitCode {
     if let Some(secs) = opts.watch {
         loop {
             let (reports, reachable) = collect(&opts.providers, &config);
+            let reports = filter_display(reports, &opts.providers, opts.json);
             if !opts.json {
                 print!("\x1b[2J\x1b[H");
             }
@@ -217,9 +228,58 @@ fn main() -> ExitCode {
     }
 
     let (reports, reachable) = collect(&opts.providers, &config);
+    let reports = filter_display(reports, &opts.providers, opts.json);
     render(&reports, &reachable, &opts, &painter);
     match opts.fail_above {
         Some(limit) if reports.iter().flat_map(|r| &r.windows).any(|w| w.used_percent > limit) => ExitCode::from(1),
         _ => ExitCode::SUCCESS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_reports() -> Vec<Report> {
+        vec![
+            Report { provider: "Claude".into(), signed_in: true, ..Default::default() },
+            Report {
+                provider: "ChatLLM".into(),
+                error: Some("no ABACUS_API_KEY".into()),
+                signed_in: false,
+                ..Default::default()
+            },
+            Report {
+                provider: "Codex".into(),
+                account_label: Some("RIT".into()),
+                error: Some("no login".into()),
+                signed_in: false,
+                ..Default::default()
+            },
+            Report {
+                provider: "Zed".into(),
+                error: Some("HTTP 500".into()),
+                signed_in: true,
+                ..Default::default()
+            },
+        ]
+    }
+
+    #[test]
+    fn filter_display_omits_unlabelled_signed_out_only_in_default_text_mode() {
+        let names = |rs: Vec<Report>| rs.into_iter().map(|r| r.provider).collect::<Vec<_>>();
+
+        // Default text output hides unlabelled signed-out providers (ChatLLM),
+        // but keeps signed-in errors (Zed) and configured named accounts (Codex · RIT).
+        assert_eq!(names(filter_display(sample_reports(), &[], false)), ["Claude", "Codex", "Zed"]);
+
+        // Explicit provider selection keeps signed-out reports.
+        assert_eq!(
+            names(filter_display(sample_reports(), &["chatllm".into()], false)),
+            ["Claude", "ChatLLM", "Codex", "Zed"]
+        );
+
+        // JSON output keeps all reports (including `--local --json` for remote hosts).
+        assert_eq!(names(filter_display(sample_reports(), &[], true)), ["Claude", "ChatLLM", "Codex", "Zed"]);
     }
 }
