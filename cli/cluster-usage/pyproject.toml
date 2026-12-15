@@ -1,0 +1,16 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "cluster-usage"
+version = "0.1.0"
+description = "Daily Slurm accounting tracker with an offline HTML dashboard for daily, 1-week, 1-month, and YTD usage."
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+cluster-usage = "cluster_usage.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cluster_usage"]
