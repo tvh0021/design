@@ -34,9 +34,10 @@ struct Cli {
 /// Where `scan` and `rebuild` read from; each default is the harness's usual folder.
 #[derive(clap::Args, Default)]
 struct ScanArgs {
-    /// Claude Code projects folder [default: ~/.claude/projects]
-    #[arg(long)]
-    claude_dir: Option<PathBuf>,
+    /// Claude Code projects folder; repeatable
+    /// [default: ~/.claude/projects and any homes listed in ai-usage/claude-accounts.json]
+    #[arg(long = "claude-dir")]
+    claude_dirs: Vec<PathBuf>,
     /// Codex home; reads its sessions/ and archived_sessions/ [default: $CODEX_HOME or ~/.codex]
     #[arg(long)]
     codex_dir: Option<PathBuf>,
@@ -304,12 +305,22 @@ struct Ingest {
 /// Read every harness log from its stored offset, then run the enrich step.
 fn ingest(store: &mut Store, args: ScanArgs) -> Result<Ingest> {
     let mut lines = Vec::new();
-    let root = match args.claude_dir {
-        Some(p) => p,
-        None => paths::claude_projects()?,
+    let claude_roots = if args.claude_dirs.is_empty() {
+        paths::claude_projects_dirs()?
+    } else {
+        args.claude_dirs
     };
-    let r = scan::scan_claude(store, &root)?;
-    let s = &r.stats;
+    let mut s = scan::ScanStats::default();
+    for root in &claude_roots {
+        let r = scan::scan_claude(store, root)?;
+        s.files_seen += r.stats.files_seen;
+        s.files_read += r.stats.files_read;
+        s.bytes_read += r.stats.bytes_read;
+        s.rows_added += r.stats.rows_added;
+        s.sessions_added += r.stats.sessions_added;
+        s.files_reset += r.stats.files_reset;
+        s.bad_lines += r.stats.bad_lines;
+    }
     let (mut files_read, mut rows_added, mut sessions_added) =
         (s.files_read, s.rows_added, s.sessions_added);
     lines.push(format!(

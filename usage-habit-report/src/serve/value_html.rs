@@ -1,10 +1,10 @@
-//! The secondary page: what each subscription buys. Same frame, tokens and
-//! helpers as the main dashboard (`html`), with the figures of `value`.
-//! Findings and a summary ledger first, one section per tool, then what the
-//! figures rest on; see docs/design.md, "Subscription value page".
+//! The secondary page: what each subscription buys. Uses the same masthead,
+//! color tokens, and zero-JS pure-CSS tabs as the main dashboard (`html`),
+//! populated with the historical figures of `value`.
 
 use super::data::StoreFacts;
-use super::html::{Audience, CSS, esc, fmt_int, section, units};
+pub(super) use super::html::display_tool;
+use super::html::{Audience, CSS, esc, fmt_int, masthead, section};
 use crate::value::{
     self, Capacity, Finding, MonthValue, Run, ToolValue, ValueReport, WindowEstimate,
 };
@@ -109,14 +109,14 @@ const NO_DATA: &str = "*";
 
 /// `tables` with a "not enough data" note when any cell holds [`NO_DATA`].
 fn noted(mut tables: String) -> String {
-    if tables.contains("*</td>") {
+    if tables.contains(">*</td>") {
         tables.push_str("<p class=\"note\">* Not enough data.</p>");
     }
     tables
 }
 
 fn fmt_x(x: Option<f64>) -> String {
-    x.map_or(NO_DATA.into(), |x| format!("{x:.1}x"))
+    x.map_or(NO_DATA.into(), |x| format!("{x:.1}&times;"))
 }
 
 fn tool_name(tool: &str) -> String {
@@ -126,15 +126,12 @@ fn tool_name(tool: &str) -> String {
     )
 }
 
-/// A count bar: up to 20 filled units scaled to `max`, in the tool's hue.
-fn bar(v: Option<f64>, max: f64, tool: &str) -> String {
-    match v {
-        Some(v) if v > 0.0 && max > 0.0 => {
-            let n = ((v / max) * 20.0).round().clamp(1.0, 20.0) as usize;
-            units(n, 20, false, Some(tool))
-        }
-        _ => String::new(),
-    }
+fn tool_display_span(tool: &str) -> String {
+    format!(
+        "<span class=\"tool\" data-tool=\"{}\">{}</span>",
+        esc(tool),
+        esc(display_tool(tool))
+    )
 }
 
 fn token_total(u: &crate::query::Tokens) -> f64 {
@@ -146,11 +143,11 @@ fn price(t: &ToolValue, p: &ValuePage) -> String {
     let sub = &t.subscription;
     match (sub.monthly_usd, sub.paid_monthly_usd) {
         (Some(c), Some(paid)) if (c - paid).abs() >= 0.005 => format!(
-            "{} a month at list prices; you pay {}",
+            "{} list &middot; {} paid per month",
             p.usd(Some(c)),
             p.usd(Some(paid))
         ),
-        (Some(c), _) => format!("{} a month", p.usd(Some(c))),
+        (Some(c), _) => format!("{} per month", p.usd(Some(c))),
         (None, _) => "no price set".into(),
     }
 }
@@ -170,6 +167,72 @@ fn plan_name(p: &ValuePage, plan: &value::PlanValue) -> String {
     s
 }
 
+/// Format "2026-12-09T14:14" as "9 Dec 2026" for public pages; keep ISO locally.
+fn fmt_plan_when(p: &ValuePage, raw: &str) -> String {
+    if !p.audience.is_public() {
+        return raw.replace('T', " ");
+    }
+    let date = value::date_of(raw);
+    let mut parts = date.split('-');
+    if let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next())
+        && let (Ok(m_num), Ok(d_num)) = (m.parse::<usize>(), d.parse::<u32>())
+    {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        if let Some(mon) = MONTHS.get(m_num.wrapping_sub(1)) {
+            return format!("{d_num} {mon} {y}");
+        }
+    }
+    date.to_owned()
+}
+
+/// "Oct 2026" from "2026-10"; unchanged if it does not parse.
+pub(super) fn fmt_month_year(raw: &str) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = raw.split('-');
+    if let (Some(y), Some(m), None) = (parts.next(), parts.next(), parts.next())
+        && y.len() == 4
+        && y.chars().all(|c| c.is_ascii_digit())
+        && m.len() == 2
+        && let Ok(m_num) = m.parse::<usize>()
+        && let Some(mon) = MONTHS.get(m_num.wrapping_sub(1))
+    {
+        return format!("{mon} {y}");
+    }
+    raw.to_owned()
+}
+
+/// Replaces standalone YYYY-MM tokens in prose ("2026-10 to 2026-12" -> "Oct 2026 to Dec 2026").
+pub(super) fn format_iso_months_in_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let b = text.as_bytes();
+    while i < b.len() {
+        if i + 7 <= b.len()
+            && b[i..i + 4].iter().all(|c| c.is_ascii_digit())
+            && b[i + 4] == b'-'
+            && b[i + 5..i + 7].iter().all(|c| c.is_ascii_digit())
+            && (i == 0 || !b[i - 1].is_ascii_alphanumeric())
+            && (i + 7 == b.len() || (!b[i + 7].is_ascii_alphanumeric() && b[i + 7] != b'-'))
+        {
+            let tok = &text[i..i + 7];
+            let pretty = fmt_month_year(tok);
+            if pretty != tok {
+                out.push_str(&pretty);
+                i += 7;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// Each plan line with its prices and dates, when a tool has more than one
 /// or any line is dated or remote.
 fn plans_note(p: &ValuePage, t: &ToolValue) -> String {
@@ -178,28 +241,113 @@ fn plans_note(p: &ValuePage, t: &ToolValue) -> String {
     if plans.len() < 2 && plans.iter().all(plain) {
         return String::new();
     }
-    let when = |t: &str| t.replace('T', " ");
+    let public = p.audience.is_public();
+    let paid_label = if public { "paid" } else { "you pay" };
+    if public && plans.len() >= 2 {
+        let mut list = String::from("<ul class=\"plan-list\">");
+        let mut i = 0;
+        while i < plans.len() {
+            let l = &plans[i];
+            let mut details = p.usd(l.monthly_usd);
+            if l.paid_monthly_usd != l.monthly_usd {
+                let _ = write!(details, " list, {paid_label} {}", p.usd(l.paid_monthly_usd));
+            }
+            // Merge contiguous local/remote spans of the exact same account and price
+            // so moving one account to another machine reads as one plan.
+            if let Some(next) = plans.get(i + 1)
+                && l.name == next.name
+                && l.seat == next.seat
+                && l.account.is_some()
+                && l.account == next.account
+                && l.monthly_usd == next.monthly_usd
+                && l.paid_monthly_usd == next.paid_monthly_usd
+                && l.remote != next.remote
+                && let (Some(a_until), Some(b_from)) = (&l.until, &next.from)
+                && a_until == b_from
+            {
+                let first_where = if l.remote {
+                    "on another machine"
+                } else {
+                    "on this machine"
+                };
+                let second_where = if next.remote {
+                    "on another machine"
+                } else {
+                    "on this machine"
+                };
+                let cut = fmt_plan_when(p, a_until);
+                if let Some(a_from) = &l.from {
+                    let _ = write!(
+                        details,
+                        " &middot; {first_where} {} to {cut}",
+                        fmt_plan_when(p, a_from)
+                    );
+                } else {
+                    let _ = write!(details, " &middot; {first_where} until {cut}");
+                }
+                let _ = write!(details, ", then {second_where}");
+                if let Some(b_until) = &next.until {
+                    let _ = write!(details, " until {}", fmt_plan_when(p, b_until));
+                }
+                details.push_str(" (price counted here; remote use not in this store)");
+                let _ = write!(
+                    list,
+                    "<li><strong>{}</strong> &middot; {}</li>",
+                    esc(&plan_name(p, l)),
+                    details
+                );
+                i += 2;
+                continue;
+            }
+            match (&l.from, &l.until) {
+                (Some(a), Some(b)) => {
+                    let _ = write!(details, " &middot; {} to {}", fmt_plan_when(p, a), fmt_plan_when(p, b));
+                }
+                (Some(a), None) => {
+                    let _ = write!(details, " &middot; from {}", fmt_plan_when(p, a));
+                }
+                (None, Some(b)) => {
+                    let _ = write!(details, " &middot; until {}", fmt_plan_when(p, b));
+                }
+                (None, None) => {}
+            }
+            if l.remote {
+                details.push_str(" &middot; used on another machine (price counted here; use not in this store)");
+            }
+            let _ = write!(
+                list,
+                "<li><strong>{}</strong> &middot; {}</li>",
+                esc(&plan_name(p, l)),
+                details
+            );
+            i += 1;
+        }
+        list.push_str("</ul>");
+        return list;
+    }
     let lines: Vec<String> = plans
         .iter()
         .map(|l| {
             let mut s = format!("{}: {}", plan_name(p, l), p.usd(l.monthly_usd));
             if l.paid_monthly_usd != l.monthly_usd {
-                let _ = write!(s, " list, you pay {}", p.usd(l.paid_monthly_usd));
+                let _ = write!(s, " list, {paid_label} {}", p.usd(l.paid_monthly_usd));
             }
             match (&l.from, &l.until) {
                 (Some(a), Some(b)) => {
-                    let _ = write!(s, ", {} to {}", when(a), when(b));
+                    let _ = write!(s, ", {} to {}", fmt_plan_when(p, a), fmt_plan_when(p, b));
                 }
                 (Some(a), None) => {
-                    let _ = write!(s, ", from {}", when(a));
+                    let _ = write!(s, ", from {}", fmt_plan_when(p, a));
                 }
                 (None, Some(b)) => {
-                    let _ = write!(s, ", until {}", when(b));
+                    let _ = write!(s, ", until {}", fmt_plan_when(p, b));
                 }
                 (None, None) => {}
             }
             if l.remote {
-                s.push_str(", used on another machine: its price counts here, its use is not in this store");
+                s.push_str(
+                    ", used on another machine: its price counts here, its use is not in this store",
+                );
             }
             s
         })
@@ -319,31 +467,97 @@ fn finding(text: &str, tools: &[ToolValue]) -> String {
     format!("<p>{}</p>", esc(text))
 }
 
+fn value_hero(p: &ValuePage) -> String {
+    let r = &p.report;
+    let c = &r.combined;
+    let list_price = c.pace_price_usd.unwrap_or(c.monthly_usd);
+    let paid_price = c.pace_paid_usd.unwrap_or(c.paid_monthly_usd);
+    let paid_mult_sub = c
+        .pace_paid_multiple
+        .filter(|m| c.pace_multiple.is_none_or(|lm| (m - lm).abs() >= 0.05))
+        .map(|m| format!("{m:.1}&times; the amount paid"))
+        .unwrap_or_else(|| "At list price".into());
+    let price_sub = if (paid_price - list_price).abs() >= 0.005 {
+        format!("{} paid, weighted by days active", p.usd(Some(paid_price)))
+    } else if c.pace_price_usd.is_some_and(|w| (w - c.monthly_usd).abs() >= 0.005) {
+        format!("Weighted by days active ({} now)", p.usd(Some(c.monthly_usd)))
+    } else {
+        "Combined monthly price".into()
+    };
+    format!(
+        "<div class=\"hero\">\
+        <div><small>API value relative to list price</small><b class=\"big\">{}</b><small>{paid_mult_sub}</small></div>\
+        <div><small>Estimated monthly API cost</small><b>{}</b><small>At the last {} days' pace</small></div>\
+        <div><small>Monthly list price &middot; {} plan{}</small><b>{}</b><small>{price_sub}</small></div>\
+        </div>",
+        fmt_x(c.pace_multiple),
+        p.usd(c.pace_monthly_cost_usd),
+        r.pace_days,
+        c.plans,
+        if c.plans == 1 { "" } else { "s" },
+        p.usd(Some(list_price)),
+    )
+}
+
 fn summary(p: &ValuePage) -> String {
     let r = &p.report;
     let mut s = String::new();
-    let alerts: Vec<String> = value::tagged_findings(r)
-        .into_iter()
-        .filter(|(kind, _)| {
-            // Live-limit alerts lead; the accounts finding names accounts, so
-            // it stays local. Pool figures appear in the ledger below.
-            *kind == Finding::Now || (*kind == Finding::Accounts && !p.audience.is_public())
-        })
-        .map(|(_, f)| finding(&f, &r.tools))
-        .collect();
-    if !alerts.is_empty() {
-        s.push_str("<div class=\"facts\">");
-        for a in alerts {
-            s.push_str(&a);
+    // Live-limit and unplanned-account alerts stay on the local dashboard only;
+    // the public GitHub Page stays strictly historical.
+    if !p.audience.is_public() {
+        let alerts: Vec<String> = value::tagged_findings(r)
+            .into_iter()
+            .filter(|(kind, _)| *kind == Finding::Now || *kind == Finding::Accounts)
+            .map(|(_, f)| finding(&f, &r.tools))
+            .collect();
+        if !alerts.is_empty() {
+            s.push_str("<div class=\"facts\">");
+            for a in alerts {
+                s.push_str(&a);
+            }
+            s.push_str("</div>");
         }
-        s.push_str("</div>");
     }
+
+    s.push_str(&value_hero(p));
     s.push_str(&super::value_svg::value_squares(p));
+    if r.tools.iter().flat_map(|t| &t.windows).any(lower_bound) {
+        s.push_str(LOWER_BOUND_NOTE);
+    }
+
+    let changed: Vec<String> = r
+        .tools
+        .iter()
+        .filter_map(|t| {
+            let (_, dates) = repriced(r, t)?;
+            let now_list = p.usd(t.subscription.monthly_usd);
+            let mut line = format!("{} currently {now_list}", display_tool(&t.tool));
+            if !dates.is_empty() {
+                let pretty: Vec<String> = dates.iter().map(|d| fmt_plan_when(p, d)).collect();
+                let _ = write!(line, ", changed {}", pretty.join(", "));
+            }
+            Some(line)
+        })
+        .collect();
+
+    let public = p.audience.is_public();
     let mut table = String::new();
     let _ = write!(
         table,
-        "<div class=\"table-wrap\"><table class=\"ledger\"><caption>Last {} days</caption><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\" class=\"l\">Plan</th><th scope=\"col\">Price</th><th scope=\"col\">You pay</th><th scope=\"col\">Est. cost a month</th><th scope=\"col\">Times the price</th><th scope=\"col\">Full 5 hr</th><th scope=\"col\">Full week</th><th scope=\"col\">Days</th></tr></thead><tbody>",
-        r.pace_days
+        "<div class=\"summary-block\"><h3>Last {} days</h3><div class=\"table-wrap\"><table class=\"ledger summary-public\"><thead><tr>\
+        <th scope=\"col\" class=\"c-tool\">Tool</th>\
+        <th scope=\"col\" class=\"l c-plan\">Plan</th>\
+        <th scope=\"col\" class=\"c-price\">{}</th>\
+        <th scope=\"col\" class=\"c-paid\">You pay</th>\
+        <th scope=\"col\" class=\"c-cost\">Est. cost/mo</th>\
+        <th scope=\"col\" class=\"c-val\">Value</th>{}</tr></thead><tbody>",
+        r.pace_days,
+        if public { "List (28d)" } else { "Price" },
+        if public {
+            ""
+        } else {
+            "<th scope=\"col\">Full 5 hr</th><th scope=\"col\">Full week</th><th scope=\"col\">Days</th>"
+        }
     );
     for t in &r.tools {
         let cell = |w: Option<&WindowEstimate>| match w {
@@ -356,58 +570,99 @@ fn summary(p: &ValuePage) -> String {
         };
         let pace = t.pace.as_ref();
         let multiple = pace.and_then(|p| p.multiple);
-        let mark = if repriced(r, t).is_some() { "*" } else { "" };
+        let mark = if repriced(r, t).is_some() {
+            "<sup class=\"fn-mark\">*</sup>"
+        } else {
+            ""
+        };
+        let list_price = if public {
+            pace.and_then(|x| x.price_usd)
+                .or(t.subscription.monthly_usd)
+        } else {
+            t.subscription.monthly_usd
+        };
+        let paid_price = if public {
+            pace.and_then(|x| x.paid_usd)
+                .or(t.subscription.paid_monthly_usd)
+        } else {
+            t.subscription.paid_monthly_usd
+        };
+        let extra_cols = if public {
+            String::new()
+        } else {
+            format!(
+                "<td>{}</td><td>{}</td><td>{}</td>",
+                cell(value::main_window(t, "session")),
+                cell(value::main_window(t, "weekly")),
+                pace.map_or(NO_DATA.into(), |p| format!("{:.0}", p.days))
+            )
+        };
         let _ = write!(
             table,
-            "<tr><th scope=\"row\">{}</th><td class=\"l\">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{mark}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
-            tool_name(&t.tool),
+            "<tr><th scope=\"row\" class=\"c-tool\">{}</th><td class=\"l c-plan\">{}</td><td class=\"c-price\">{}{mark}</td><td class=\"c-paid\">{}</td><td class=\"c-cost\">{}</td><td class=\"c-val\">{}{mark}</td>{extra_cols}</tr>",
+            if public {
+                tool_display_span(&t.tool)
+            } else {
+                tool_name(&t.tool)
+            },
             esc(&t.subscription.name),
-            p.usd(t.subscription.monthly_usd),
-            p.usd(t.subscription.paid_monthly_usd),
+            p.usd(list_price),
+            p.usd(paid_price),
             p.usd(pace.and_then(|p| p.monthly_cost_usd)),
             fmt_x(multiple),
-            cell(value::main_window(t, "session")),
-            cell(value::main_window(t, "weekly")),
-            pace.map_or(NO_DATA.into(), |p| format!("{:.0}", p.days)),
         );
     }
     let c = &r.combined;
+    let total_list = if public {
+        c.pace_price_usd.unwrap_or(c.monthly_usd)
+    } else {
+        c.monthly_usd
+    };
+    let total_paid = if public {
+        c.pace_paid_usd.unwrap_or(c.paid_monthly_usd)
+    } else {
+        c.paid_monthly_usd
+    };
+    let total_mark = if !changed.is_empty() {
+        "<sup class=\"fn-mark\">*</sup>"
+    } else {
+        ""
+    };
     let _ = write!(
         table,
-        "<tr class=\"total\"><th scope=\"row\">All plans</th><td class=\"l\">{} plans</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td></td><td></td><td></td></tr>",
+        "<tr class=\"total\"><th scope=\"row\" class=\"c-tool\">All plans</th><td class=\"l c-plan\">{} plan{}</td><td class=\"c-price\">{}{total_mark}</td><td class=\"c-paid\">{}</td><td class=\"c-cost\">{}</td><td class=\"c-val\">{}{total_mark}</td>{}</tr>",
         c.plans,
-        p.usd(Some(c.monthly_usd)),
-        p.usd(Some(c.paid_monthly_usd)),
+        if c.plans == 1 { "" } else { "s" },
+        p.usd(Some(total_list)),
+        p.usd(Some(total_paid)),
         p.usd(c.pace_monthly_cost_usd),
-        fmt_x(c.pace_multiple)
+        fmt_x(c.pace_multiple),
+        if public { "" } else { "<td></td><td></td><td></td>" }
     );
-    table.push_str("</tbody></table></div>");
+    table.push_str("</tbody></table></div></div>");
     s.push_str(&noted(table));
-    let changed: Vec<String> = r
-        .tools
-        .iter()
-        .filter_map(|t| {
-            let (then, dates) = repriced(r, t)?;
-            let mut s = format!("{} {}", t.tool, p.usd(Some(then)));
-            if !dates.is_empty() {
-                let _ = write!(s, ", plans changed {}", dates.join(", "));
-            }
-            Some(s)
-        })
-        .collect();
     if !changed.is_empty() {
         let _ = write!(
             s,
-            "<p class=\"note\">* Times the price uses the list price over the last {} days, each plan weighted by the days it ran: {}.</p>",
+            "<p class=\"note\"><sup class=\"fn-mark\">*</sup> Weighted by active days over the last {} days: {}; all plans currently {} list, {} paid.</p>",
             r.pace_days,
-            esc(&changed.join("; "))
+            esc(&changed.join("; ")),
+            p.usd(Some(c.monthly_usd)),
+            p.usd(Some(c.paid_monthly_usd)),
         );
     }
-    if r.tools.iter().flat_map(|t| &t.windows).any(lower_bound) {
-        s.push_str(LOWER_BOUND_NOTE);
+
+    let pools = model_pools(p);
+    if !pools.is_empty() {
+        let _ = write!(s, "<details><summary>Model pools</summary>{pools}</details>");
     }
-    s.push_str(&model_pools(p));
-    s.push_str(&session_shares(&r.tools));
+    let shares = session_shares(p, &r.tools);
+    if !shares.is_empty() {
+        let _ = write!(
+            s,
+            "<details><summary>Weekly and session limits</summary>{shares}</details>"
+        );
+    }
     s
 }
 
@@ -462,7 +717,11 @@ fn model_pools(p: &ValuePage) -> String {
         let _ = write!(
             table,
             "<tr><th scope=\"row\">{}</th><td class=\"l\">{}</td><td class=\"l\">{}</td>{}{}</tr>",
-            tool_name(tool),
+            if p.audience.is_public() {
+                tool_display_span(tool)
+            } else {
+                tool_name(tool)
+            },
             esc(plan),
             esc(pool),
             cell(session),
@@ -474,7 +733,8 @@ fn model_pools(p: &ValuePage) -> String {
 }
 
 /// Weekly limit over session limit: how many full sessions one week holds.
-fn session_shares(tools: &[value::ToolValue]) -> String {
+fn session_shares(p: &ValuePage, tools: &[value::ToolValue]) -> String {
+    let public = p.audience.is_public();
     let rows: Vec<_> = tools
         .iter()
         .flat_map(|t| {
@@ -507,13 +767,24 @@ fn session_shares(tools: &[value::ToolValue]) -> String {
             base
         };
         let (ratio, share) = match sh.weekly_percent.filter(|v| *v > 0.0) {
-            Some(v) => (format!("{:.1}", 100.0 / v), format!("{v:.0} % of the week")),
+            Some(v) => (
+                format!("{:.1}", 100.0 / v),
+                if public {
+                    format!("{v:.0}% of the week")
+                } else {
+                    format!("{v:.0} % of the week")
+                },
+            ),
             None => (NO_DATA.into(), NO_DATA.into()),
         };
         let _ = write!(
             s,
             "<tr><th scope=\"row\">{}</th><td class=\"l\">{}</td><td>{ratio}</td><td>{share}</td><td>{}</td></tr>",
-            tool_name(&t.tool),
+            if public {
+                tool_display_span(&t.tool)
+            } else {
+                tool_name(&t.tool)
+            },
             esc(&limit),
             sh.windows
         );
@@ -522,10 +793,10 @@ fn session_shares(tools: &[value::ToolValue]) -> String {
     let mut s = noted(s);
     let _ = write!(
         s,
-        "<p class=\"note\">Measured from session and weekly readings taken together, over 5-hour sessions that used at least {:.0} % of their limit. {}</p>",
+        "<p class=\"note\">Measured from session and weekly readings taken together, over 5-hour sessions that used at least {:.0}% of their limit. {}</p>",
         value::MIN_RISE_PERCENT,
         if pool_only {
-            " A pool with only a weekly limit shares the plan's session limit with other models, so each session counts only the pool's share of its cost."
+            "A pool with only a weekly limit shares the plan's session limit with other models, so each session counts only the pool's share of its cost."
         } else {
             ""
         }
@@ -537,7 +808,8 @@ fn lower_bound(w: &WindowEstimate) -> bool {
     w.per_window.is_none() && w.lower_bound.is_some()
 }
 
-const LOWER_BOUND_NOTE: &str = "<p class=\"note\">&ge; marks a window never seen full: the busiest window of that length, a lower bound.</p>";
+const LOWER_BOUND_NOTE: &str =
+    "<p class=\"note\">&ge; marks the busiest observed window when none reached the limit.</p>";
 
 fn runs_table(
     p: &ValuePage,
@@ -549,16 +821,17 @@ fn runs_table(
         return String::new();
     }
     let mut s = format!(
-        "<div class=\"table-wrap\"><table class=\"ledger quiet\"><caption>{} window</caption><thead><tr><th scope=\"col\">Start</th><th scope=\"col\">End</th><th scope=\"col\">From</th><th scope=\"col\">To</th><th scope=\"col\">Tokens</th><th scope=\"col\">Est. cost</th><th scope=\"col\">Per full window</th></tr></thead><tbody>",
+        "<div class=\"table-wrap\"><table class=\"ledger quiet\"><caption>{} window</caption><thead><tr><th scope=\"col\">Start</th><th scope=\"col\" class=\"l\">End</th><th scope=\"col\">From</th><th scope=\"col\">To</th><th scope=\"col\">Tokens</th><th scope=\"col\">Est. cost</th><th scope=\"col\">Per full window</th></tr></thead><tbody>",
         esc(&capitalised(&tier_window_name(t, w)))
     );
+    let pct_gap = if p.audience.is_public() { "" } else { " " };
     for (r, (start, end)) in w.runs.iter().zip(labels) {
         let Run {
             usage, per_window, ..
         } = r;
         let _ = write!(
             s,
-            "<tr><th scope=\"row\">{}</th><td class=\"l\">{}</td><td>{:.0} %</td><td>{:.0} %</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            "<tr><th scope=\"row\">{}</th><td class=\"l\">{}</td><td>{:.0}{pct_gap}%</td><td>{:.0}{pct_gap}%</td><td>{}</td><td>{}</td><td>{}</td></tr>",
             esc(start),
             esc(end),
             r.from_percent,
@@ -572,9 +845,8 @@ fn runs_table(
     s
 }
 
-/// The drift of every plan window in one figure, then their value by
-/// model in another.
-fn drift_section(t: &ToolValue) -> String {
+/// Side-by-side 2-column chart stage (monthly drift + model window value).
+fn chart_stage(t: &ToolValue) -> String {
     let panels: Vec<_> = t
         .windows
         .iter()
@@ -585,7 +857,20 @@ fn drift_section(t: &ToolValue) -> String {
             sentence: value::drift_sentence(t, w),
         })
         .collect();
-    super::value_svg::drift_chart(t, &panels) + &super::value_svg::model_chart(t, &panels)
+    let drift = super::value_svg::drift_chart(t, &panels);
+    let models = super::value_svg::model_chart(t, &panels);
+    if drift.is_empty() && models.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("<div class=\"stage\">");
+    if !drift.is_empty() {
+        let _ = write!(s, "<div>{drift}</div>");
+    }
+    if !models.is_empty() {
+        let _ = write!(s, "<div>{models}</div>");
+    }
+    s.push_str("</div>");
+    s
 }
 
 fn credits_note(p: &ValuePage, t: &ToolValue) -> String {
@@ -597,7 +882,7 @@ fn credits_note(p: &ValuePage, t: &ToolValue) -> String {
     };
     let value = c.credit_funded.estimated_cost_usd.filter(|v| *v > 0.0);
     format!(
-        "<p>Credits: {} of {} spent, {} at a full window and {} on early resets, {} left.{}</p>",
+        "<p class=\"note\">Credits: {} of {} spent, {} at a full window and {} on early resets, {} left.{}</p>",
         value::grouped(c.spent),
         value::grouped(c.added.max(c.spent)),
         value::grouped(c.spent_at_limit),
@@ -611,10 +896,14 @@ fn credits_note(p: &ValuePage, t: &ToolValue) -> String {
     )
 }
 
-/// "Mean of 4 complete months", or the partial ones when none is complete.
+/// "Mean, 1 complete month", "Mean, 4 complete months", or partial fallback.
 fn mean_label(complete: i64, seen: usize) -> String {
     if complete > 0 {
-        format!("Mean, {} complete months", fmt_int(complete))
+        format!(
+            "Mean, {} complete month{}",
+            fmt_int(complete),
+            if complete == 1 { "" } else { "s" }
+        )
     } else {
         let n = seen as i64;
         format!(
@@ -625,7 +914,7 @@ fn mean_label(complete: i64, seen: usize) -> String {
     }
 }
 
-fn months_table(p: &ValuePage, t: &ToolValue) -> String {
+fn months_table(p: &ValuePage, t: &ToolValue, shared_scale: f64) -> String {
     if t.months.is_empty() {
         return "<p class=\"empty\">No requests recorded for this tool.</p>".into();
     }
@@ -633,25 +922,27 @@ fn months_table(p: &ValuePage, t: &ToolValue) -> String {
         .months
         .iter()
         .any(|m| m.credit_funded_cost_usd.is_some_and(|c| c > 0.0));
-    let max = t
-        .months
-        .iter()
-        .filter_map(|m| m.multiple)
-        .fold(0.0, f64::max);
-    // The month's own price, when any month's differs from the price now.
     let priced = t
         .months
         .iter()
         .any(|m| m.price_usd != t.subscription.monthly_usd || m.paid_usd != m.price_usd);
     let mut s = format!(
-        "<div class=\"table-wrap\"><table class=\"ledger\"><caption>By month</caption><thead><tr><th scope=\"col\">Month</th><th scope=\"col\">Days</th><th scope=\"col\">Tokens</th><th scope=\"col\">Est. cost</th>{}{}<th scope=\"col\">Times the price</th><th scope=\"col\" class=\"l\"><span class=\"sr\">Times the price, as a bar</span></th><th scope=\"col\">Whole-month pace</th></tr></thead><tbody>",
+        "<div class=\"history-block\"><h3>Monthly history</h3>\
+        <div class=\"table-wrap\"><table class=\"ledger history-table\"><thead><tr>\
+        <th scope=\"col\" class=\"c-mo\">Month</th>\
+        <th scope=\"col\" class=\"c-days\">Days</th>\
+        <th scope=\"col\" class=\"c-tok\">Tokens</th>\
+        <th scope=\"col\" class=\"c-cost\">API cost</th>{}{}\
+        <th scope=\"col\" class=\"c-val\">Value</th>\
+        <th scope=\"col\" class=\"l c-bar\">Multiple of list</th>\
+        <th scope=\"col\" class=\"c-pace\">Month pace</th></tr></thead><tbody>",
         if credits {
-            "<th scope=\"col\">Paid with credits</th>"
+            "<th scope=\"col\" class=\"c-cred\">Credits</th>"
         } else {
             ""
         },
         if priced {
-            "<th scope=\"col\">Price</th><th scope=\"col\">You pay</th>"
+            "<th scope=\"col\" class=\"c-list\">List</th><th scope=\"col\" class=\"c-paid\">Paid</th>"
         } else {
             ""
         }
@@ -659,11 +950,11 @@ fn months_table(p: &ValuePage, t: &ToolValue) -> String {
     let price_cells = |m: Option<&MonthValue>| match (priced, m) {
         (false, _) => String::new(),
         (true, Some(m)) => format!(
-            "<td>{}</td><td>{}</td>",
+            "<td class=\"c-list\">{}</td><td class=\"c-paid\">{}</td>",
             p.usd(m.price_usd),
             p.usd(m.paid_usd)
         ),
-        (true, None) => "<td></td><td></td>".into(),
+        (true, None) => "<td class=\"c-list\"></td><td class=\"c-paid\"></td>".into(),
     };
     let credit_cell = |m: Option<&MonthValue>| {
         if !credits {
@@ -673,42 +964,61 @@ fn months_table(p: &ValuePage, t: &ToolValue) -> String {
             .and_then(|m| m.credit_funded_cost_usd)
             .filter(|c| *c > 0.0)
         {
-            Some(c) => format!("<td>{}</td>", p.usd(Some(c))),
-            None => "<td></td>".into(),
+            Some(c) => format!("<td class=\"c-cred\">{}</td>", p.usd(Some(c))),
+            None => "<td class=\"c-cred\"></td>".into(),
         }
     };
     for m in &t.months {
         let u = &m.usage;
+        let bar_html = match m.multiple {
+            Some(v) if v > 0.0 && shared_scale > 0.0 => {
+                let pct = (v / shared_scale * 100.0).clamp(2.0, 100.0);
+                format!(
+                    "<div class=\"rail tiny\"><i data-tool=\"{}\" style=\"width:{pct:.1}%\"></i></div>",
+                    esc(&t.tool)
+                )
+            }
+            _ => String::new(),
+        };
+        let mobile_pace = if !m.complete && m.projected_cost_usd.is_some() {
+            format!(
+                "<span class=\"m-pace\">pace {}</span>",
+                p.usd(m.projected_cost_usd)
+            )
+        } else {
+            String::new()
+        };
+        let month_label = if p.audience.is_public() {
+            fmt_month_year(&m.month)
+        } else {
+            m.month.clone()
+        };
         let _ = write!(
             s,
-            "<tr><th scope=\"row\">{}{}</th><td>{:.0}</td><td>{}</td><td>{}{}</td>{}{}<td>{}</td><td class=\"bar\">{}</td><td>{}</td></tr>",
-            esc(&m.month),
+            "<tr><th scope=\"row\" class=\"c-mo\">{}{}{mobile_pace}</th><td class=\"c-days\">{:.0}</td><td class=\"c-tok\">{}</td><td class=\"c-cost\">{}{}</td>{}{}<td class=\"c-val\">{}</td><td class=\"bar c-bar\">{bar_html}</td><td class=\"c-pace\">{}</td></tr>",
+            esc(&month_label),
             if m.complete { "" } else { " (partial)" },
             m.days_covered,
             fmt_tokens(token_total(u)),
             p.usd(u.estimated_cost_usd),
-            if u.unpriced_requests > 0 {
-                "&dagger;"
-            } else {
-                ""
-            },
+            if u.unpriced_requests > 0 { "<sup class=\"fn-mark\">&dagger;</sup>" } else { "" },
             credit_cell(Some(m)),
             price_cells(Some(m)),
             fmt_x(m.multiple),
-            bar(m.multiple, max, &t.tool),
             if m.complete {
-                String::new()
+                "&mdash;".into()
             } else {
                 p.usd(m.projected_cost_usd)
             }
         );
     }
+    s.push_str("</tbody>");
     if let (Some(c), Some(x)) = (t.mean_monthly_cost_usd, t.mean_multiple)
         && t.months.len() > 1
     {
         let _ = write!(
             s,
-            "<tr class=\"total\"><th scope=\"row\">{}</th><td></td><td></td><td>{}</td>{}{}<td>{}</td><td></td><td></td></tr>",
+            "<tfoot><tr class=\"total\"><th scope=\"row\" class=\"c-mo\">{}</th><td class=\"c-days\"></td><td class=\"c-tok\"></td><td class=\"c-cost\">{}</td>{}{}<td class=\"c-val\">{}</td><td class=\"c-bar\"></td><td class=\"c-pace\"></td></tr></tfoot>",
             mean_label(t.complete_months, t.months.len()),
             p.usd(Some(c)),
             credit_cell(None),
@@ -716,15 +1026,30 @@ fn months_table(p: &ValuePage, t: &ToolValue) -> String {
             fmt_x(Some(x))
         );
     }
-    s.push_str("</tbody></table></div>");
+    s.push_str("</table></div>");
+    let mut foot = format!(
+        "Bars share a {:.0}&times; scale. Partial months show the projected cost at the observed pace.",
+        shared_scale
+    );
     if t.months.iter().any(|m| m.usage.unpriced_requests > 0) {
-        s.push_str("<p class=\"note\">&dagger; leaves out models with no price.</p>");
+        foot.push_str(" <sup class=\"fn-mark\">&dagger;</sup> leaves out models with no price.");
     }
+    if credits {
+        foot.push_str(" The multiple excludes credit purchases.");
+    }
+    let _ = write!(s, "<p class=\"note\">{foot}</p></div>");
     s
 }
 
-/// "$150.00 a month. Requests 2026-10-13 to 2026-10-23; 25 refusals logged, 180 live readings."
+/// "$325 list · $200 paid per month. Requests 2026-10-13 to 2026-12-16; ..."
 fn source_note(p: &ValuePage, t: &ToolValue) -> String {
+    if p.audience.is_public() {
+        return format!(
+            "<strong>{}</strong> &middot; {}",
+            esc(&t.subscription.name),
+            price(t, p)
+        );
+    }
     let logged: i64 = t
         .windows
         .iter()
@@ -746,20 +1071,58 @@ fn source_note(p: &ValuePage, t: &ToolValue) -> String {
         _ => String::new(),
     };
     format!(
-        "{}.{span} {logged}, {} live readings.",
+        "<strong>{}</strong> &middot; {}.{span} {logged}, {} live readings.",
+        esc(&t.subscription.name),
         price(t, p),
         fmt_int(live)
     )
 }
 
-fn tool_section(p: &ValuePage, i: usize, t: &ToolValue) -> String {
-    let mut body = format!("<p class=\"note\">{}</p>", source_note(p, t));
-    body.push_str(&plans_note(p, t));
-    body.push_str(&seats_note(t));
-    body.push_str("<div class=\"stack\">");
-    body.push_str(&drift_section(t));
-    body.push_str(&credits_note(p, t));
-    body.push_str(&noted(months_table(p, t)));
+fn capacity_chips(p: &ValuePage, t: &ToolValue) -> String {
+    let mut chips = String::new();
+    for (label, key) in [("5 hr", "session"), ("Weekly", "weekly")] {
+        if let Some(w) = value::main_window(t, key) {
+            let val = match (&w.per_window, &w.lower_bound) {
+                (Some(c), _) => Some(p.usd(c.estimated_cost_usd)),
+                (None, Some(b)) => Some(format!("&ge; {}", p.usd(b.estimated_cost_usd))),
+                (None, None) => None,
+            };
+            if let Some(v) = val {
+                let _ = write!(chips, "<span class=\"chip\">{label} <b>{v}</b></span>");
+            }
+        }
+    }
+    if chips.is_empty() {
+        chips
+    } else {
+        format!("<div class=\"chips\">{chips}</div>")
+    }
+}
+
+fn tool_section(p: &ValuePage, i: usize, t: &ToolValue, shared_scale: f64) -> String {
+    let id = format!("value-{}", t.tool);
+    let mut s = format!(
+        "<section id=\"{}\" data-tool=\"{}\" aria-labelledby=\"{}-title\">\
+        <div class=\"flex tool-head\"><h2 id=\"{}-title\" class=\"accent\">{}</h2>{}</div>",
+        esc(&id),
+        esc(&t.tool),
+        esc(&id),
+        esc(&id),
+        esc(display_tool(&t.tool)),
+        capacity_chips(p, t)
+    );
+    let _ = write!(s, "<p class=\"note\">{}</p>", source_note(p, t));
+    s.push_str(&plans_note(p, t));
+    s.push_str(&seats_note(t));
+    let stage = chart_stage(t);
+    if stage.is_empty() && !t.months.is_empty() {
+        s.push_str("<p class=\"note\">No full plan window reached its limit yet, so window capacity drift is not charted.</p>");
+    } else {
+        s.push_str(&stage);
+    }
+    s.push_str(&credits_note(p, t));
+    s.push_str(&noted(months_table(p, t, shared_scale)));
+
     let runs: String = t
         .windows
         .iter()
@@ -778,31 +1141,30 @@ fn tool_section(p: &ValuePage, i: usize, t: &ToolValue) -> String {
         .collect();
     if !runs.is_empty() {
         let _ = write!(
-            body,
+            s,
             "<details><summary>Runs averaged, largest rise first</summary>{}</details>",
             noted(runs)
         );
     }
-    body.push_str("</div>");
-    section(
-        &format!("value-{}", t.tool),
-        &format!("{} on {}", t.tool, t.subscription.name),
-        "",
-        &body,
-    )
+    s.push_str("</section>\n");
+    s
 }
 
 /// How the figures are made. Always rendered, so its fixed words reach the
 /// snapshot's template vocabulary.
 fn coverage(p: &ValuePage) -> String {
-    let mut s = String::from("<div class=\"coverage\">");
+    let mut s = String::from("<div class=\"notes coverage\">");
     let _ = write!(
         s,
-        "<p>A run is a stretch of rising readings in one window, ended by a reset or a gap. It stops at its first 100 % reading and is scaled to a whole window. The {} largest rises of at least {:.0} % are averaged.</p>",
+        "<p><strong>Window estimates</strong>A reset or a gap ends a run of rising readings. Each run stops at its first 100% reading, scales to a full window, and averages the {} largest rises of at least {:.0}%.</p>",
         p.report.runs_averaged, p.report.min_rise_percent
     );
-    s.push_str("<p>Codex logs a reading with every request. Claude Code logs only refusals and Antigravity logs nothing, so their figures come from live readings taken by <code>usage-habit-report limits record</code>.</p>");
-    s.push_str("<p>Drift also prices every month at one reference model's rates, to separate a change in work from a change in prices. Means skip the current and first month. Requests paid with credits are left out.</p>");
+    if p.audience.is_public() {
+        s.push_str("<p><strong>Reading coverage</strong>Codex logs a reading with every request. Claude Code logs refusals and Antigravity has no request log; recorded limit samples supply the missing history.</p>");
+    } else {
+        s.push_str("<p><strong>Reading coverage</strong>Codex logs a reading with every request. Claude Code logs only refusals and Antigravity logs nothing, so their figures come from live readings taken by <code>usage-habit-report limits record</code>.</p>");
+    }
+    s.push_str("<p><strong>Price changes</strong>Drift also prices every month at one reference model's rates, to separate a change in work from a change in prices. Means skip partial months; credit purchases do not count toward plan value.</p>");
     s.push_str("</div>");
     s
 }
@@ -813,48 +1175,57 @@ pub fn render(p: &ValuePage) -> String {
     s.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     s.push_str("<meta name=\"color-scheme\" content=\"light dark\">\n");
     s.push_str("<meta name=\"referrer\" content=\"no-referrer\">\n");
+    s.push_str("<meta name=\"description\" content=\"Subscription value compared against estimated API list cost, window capacity drift, and monthly history.\">\n");
     s.push_str("<title>Subscription value</title>\n<style>\n");
     s.push_str(CSS);
-    s.push_str("</style>\n</head>\n<body>\n<header>\n<h1>Subscription value</h1>\n");
+    s.push_str("</style>\n</head>\n<body>\n");
+    s.push_str(&masthead(index_href(p), self_href(p), true));
+
+    s.push_str("<main>\n<div class=\"flex title-block\"><div><h1>Subscription value</h1>");
     let provenance = if p.facts.requests == 0 {
         "The store is empty.".to_string()
     } else {
         format!(
-            "{} sessions and {} requests. Store read {}, local time {}.",
+            "{} sessions and {} requests.",
             fmt_int(p.facts.sessions),
             fmt_int(p.facts.requests),
-            esc(&p.now_label),
-            esc(&p.tz_label)
         )
     };
-    let _ = writeln!(s, "<p class=\"provenance\">{provenance}</p>");
-    if p.audience.is_public() {
-        let _ = writeln!(
-            s,
-            "<p class=\"note\">De-identified export. Generated {}. Window: all time. Dollar figures are rounded to the nearest dollar.</p>",
-            esc(&p.now_label)
-        );
-    }
+    let _ = writeln!(s, "<p class=\"provenance\">{provenance}</p></div>");
     let _ = writeln!(
         s,
-        "<nav class=\"controls\" aria-label=\"Pages\"><p class=\"group\"><span class=\"group-name\">Page</span> <a href=\"{}\">usage habits</a> <a href=\"{}\" aria-current=\"page\">subscription value</a></p></nav>",
-        index_href(p),
-        self_href(p)
+        "<div class=\"meta-right\">{} days ending {}, {}</div></div>",
+        p.report.pace_days,
+        esc(&p.now_label),
+        esc(&p.tz_label)
     );
-    s.push_str("</header>\n<main>\n");
-    let body = if p.facts.requests == 0 {
-        "<p class=\"empty\">No usage recorded yet. Run <code>usage-habit-report scan</code> to read your logs.</p>".to_string()
+
+    if p.facts.requests == 0 {
+        s.push_str(&section(
+            "value",
+            "What each plan buys",
+            "Est. cost prices each request at API list rates.",
+            "<p class=\"empty\">No usage recorded yet. Run <code>usage-habit-report scan</code> to read your logs.</p>",
+        ));
     } else {
-        summary(p)
-    };
-    s.push_str(&section(
-        "value",
-        "What each plan buys",
-        "Est. cost prices each request at API list rates. Times the price is the cost of use while a plan ran, over the plan's price.",
-        &body,
-    ));
+        let _ = write!(
+            s,
+            "<section id=\"value\" class=\"hero-section\" aria-label=\"Subscription value summary\">{}</section>\n",
+            summary(p)
+        );
+    }
+
+    // Common monthly multiple scale across all tools so bars compare directly.
+    let max_mult = p
+        .report
+        .tools
+        .iter()
+        .flat_map(|t| t.months.iter().filter_map(|m| m.multiple))
+        .fold(0.0, f64::max);
+    let shared_scale = ((max_mult / 10.0).ceil() * 10.0).max(40.0);
+
     for (i, t) in p.report.tools.iter().enumerate() {
-        s.push_str(&tool_section(p, i, t));
+        s.push_str(&tool_section(p, i, t, shared_scale));
     }
     s.push_str(&section(
         "value-coverage",
@@ -863,15 +1234,28 @@ pub fn render(p: &ValuePage) -> String {
         &coverage(p),
     ));
     s.push_str("</main>\n<footer>\n<p>");
-    let _ = write!(
-        s,
-        "Estimates at LiteLLM list prices{}. Plan prices from <code>[subscriptions]</code> in config.toml or the defaults. Data loaded in {:.0} ms.",
-        match &p.rates_fetched_at {
-            Some(t) => format!(", rates fetched {}", esc(t)),
-            None => String::new(),
-        },
-        p.load_ms
-    );
+    if p.audience.is_public() {
+        let _ = write!(
+            s,
+            "De-identified export. Generated {}. History: all time; pace: last {} days. Costs are estimates at API list prices, rounded to the nearest dollar{}.",
+            esc(&p.now_label),
+            p.report.pace_days,
+            match &p.rates_fetched_at {
+                Some(t) => format!(", rates fetched {}", esc(t)),
+                None => String::new(),
+            },
+        );
+    } else {
+        let _ = write!(
+            s,
+            "Estimates at LiteLLM list prices{}. Plan prices from <code>[subscriptions]</code> in config.toml or the defaults. Data loaded in {:.0} ms.",
+            match &p.rates_fetched_at {
+                Some(t) => format!(", rates fetched {}", esc(t)),
+                None => String::new(),
+            },
+            p.load_ms
+        );
+    }
     s.push_str("</p>\n</footer>\n</body>\n</html>\n");
     s
 }
@@ -996,7 +1380,7 @@ mod tests {
             "{html}"
         );
 
-        // With a live exhausted alert, `.facts` appears and stays free of pool summaries.
+        // With a live exhausted alert, `.facts` appears locally but stays off the public page.
         let mut alert_ag = p.report.tools[0].clone();
         alert_ag.windows[0].live_readings = 2;
         alert_ag.windows[0].latest = Some(Latest {
@@ -1005,10 +1389,19 @@ mod tests {
             resets_at: Some("2026-11-19T05:00:00Z".into()),
             live: true,
         });
-        let alert_html = summary(&page(vec![alert_ag], Audience::Private));
+        let alert_html = summary(&page(vec![alert_ag.clone()], Audience::Private));
         assert!(alert_html.contains("<div class=\"facts\">"), "{alert_html}");
         assert!(alert_html.contains("100 % used"), "{alert_html}");
         assert!(!alert_html.contains("per 5-hour window"), "{alert_html}");
+
+        let public_html = summary(&page(
+            vec![alert_ag],
+            Audience::Public { windows: vec![] },
+        ));
+        assert!(
+            !public_html.contains("<div class=\"facts\">"),
+            "live alerts stay off public value page: {public_html}"
+        );
     }
 
     #[test]
@@ -1083,5 +1476,48 @@ mod tests {
         p.round_costs();
         let svg = super::super::value_svg::value_squares(&p);
         assert!(svg.contains("60.4x the price, 60 drawn"), "{svg}");
+    }
+
+    #[test]
+    fn public_plan_list_merges_only_contiguous_local_remote_spans() {
+        let span = |from: Option<&str>, until: Option<&str>, remote: bool| value::PlanValue {
+            name: "Google AI Pro".into(),
+            monthly_usd: Some(20.0),
+            paid_monthly_usd: Some(20.0),
+            seat: None,
+            account: Some("aaaa1111bbbb".into()),
+            label: None,
+            from: from.map(str::to_owned),
+            until: until.map(str::to_owned),
+            remote,
+            active: remote,
+        };
+        let render_note = |plans: Vec<value::PlanValue>| {
+            let t = ToolValue {
+                tool: "antigravity".into(),
+                subscription: value::Subscription {
+                    name: "Google AI Pro".into(),
+                    monthly_usd: Some(20.0),
+                    paid_monthly_usd: Some(20.0),
+                    plans,
+                },
+                ..Default::default()
+            };
+            let p = page(vec![t.clone()], Audience::Public { windows: vec![] });
+            plans_note(&p, &t)
+        };
+        let contiguous = render_note(vec![
+            span(None, Some("2026-11-10T00:00"), false),
+            span(Some("2026-11-10T00:00"), None, true),
+        ]);
+        assert_eq!(contiguous.matches("<li>").count(), 1, "{contiguous}");
+        assert!(contiguous.contains("on this machine until 10 Nov 2026, then on another machine"));
+
+        let gapped = render_note(vec![
+            span(None, Some("2026-11-10T09:00"), false),
+            span(Some("2026-11-10T17:00"), None, true),
+        ]);
+        assert_eq!(gapped.matches("<li>").count(), 2, "{gapped}");
+        assert!(!gapped.contains("then on another machine"), "{gapped}");
     }
 }

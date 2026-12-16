@@ -416,10 +416,9 @@ pub fn upsert_session(tx: &Transaction, s: &SessionUpdate) -> Result<()> {
             ended_at_ms       = MAX(COALESCE(sessions.ended_at_ms, excluded.ended_at_ms),
                                     COALESCE(excluded.ended_at_ms, sessions.ended_at_ms)),
             user_turns        = sessions.user_turns + excluded.user_turns,
-            -- The session's own source names its creator; other sources only fill a gap.
-            account           = CASE WHEN sessions.source_id IS excluded.source_id
-                                     THEN COALESCE(excluded.account, sessions.account)
-                                     ELSE COALESCE(sessions.account, excluded.account) END
+            -- Preserve established session ownership so rescans after an account switch
+            -- keep older sessions on their original seat (NULLs are filled on first backfill).
+            account           = COALESCE(sessions.account, excluded.account)
         "#,
         params![
             s.tool,

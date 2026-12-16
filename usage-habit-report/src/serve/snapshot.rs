@@ -382,7 +382,7 @@ mod tests {
         }
         assert!(html.contains("Costs are estimates"));
         assert!(!html.contains("<section id=\"totals\""));
-        assert!(html.contains("What my use would cost at API prices"));
+        assert!(html.contains("Estimated API cost"));
         assert!(html.contains("of input tokens were cache reads"));
     }
 
@@ -422,7 +422,7 @@ mod tests {
         assert!(html.contains(&format!(
             "De-identified export. Generated {now}. Window: all time."
         )));
-        assert!(html.contains("Data loaded in "));
+        assert!(html.contains("Costs are estimates at API list prices"));
         assert!(html.contains("Mon 00:00 to 01:00"));
     }
 }

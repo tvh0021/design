@@ -381,7 +381,10 @@ fn without_timing(body: &str) -> String {
     // Retain the previous generation clock when every exported figure and date
     // bucket is unchanged. The clock also appears in window labels.
     let body = if let Some((_, note)) = body.split_once("De-identified export. Generated ") {
-        if let Some((clock, _)) = note.split_once(". Window:") {
+        if let Some((clock, _)) = note
+            .split_once(". Window:")
+            .or_else(|| note.split_once(". History:"))
+        {
             body.replace(clock, "GENERATION_CLOCK")
         } else {
             body.to_owned()

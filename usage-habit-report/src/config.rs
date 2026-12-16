@@ -55,6 +55,7 @@ fn subscription(line: &str) -> Option<(String, crate::value::Plan)> {
         monthly_usd,
         paid_monthly_usd: monthly_usd,
         account: None,
+        account_aliases: Vec::new(),
         label: None,
         from: None,
         until: None,
@@ -100,10 +101,19 @@ fn subscription(line: &str) -> Option<(String, crate::value::Plan)> {
         match key {
             "paid" => plan.paid_monthly_usd = Some(price(&value)?),
             "account" => {
-                if value.len() != 12 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return None;
+                let mut accounts = Vec::new();
+                for part in value.split(',') {
+                    if part.len() != 12 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return None;
+                    }
+                    let id = part.to_ascii_lowercase();
+                    if accounts.contains(&id) {
+                        return None;
+                    }
+                    accounts.push(id);
                 }
-                plan.account = Some(value.to_ascii_lowercase());
+                plan.account = Some(accounts.remove(0));
+                plan.account_aliases = accounts;
             }
             "label" => plan.label = Some(value).filter(|l| !l.trim().is_empty()),
             "from" => plan.from = Some(local_time(&value, false)?),
@@ -249,18 +259,18 @@ pub fn parse(text: &str) -> Result<Config> {
                 let starts_before = |p: &crate::value::Plan, q: &crate::value::Plan| {
                     p.from.zip(q.until).is_none_or(|(f, u)| f < u)
                 };
-                if a.account.is_some()
-                    && a.account == b.account
+                if let Some(shared) = a
+                    .all_accounts()
+                    .find(|id| b.matches_account(id))
                     && starts_before(a, b)
                     && starts_before(b, a)
                 {
                     bail!(
-                        "subscription lines {} ({tool} \"{}\") and {} ({tool} \"{}\") overlap for account {}; end one where the other starts",
+                        "subscription lines {} ({tool} \"{}\") and {} ({tool} \"{}\") overlap for account {shared}; end one where the other starts",
                         lines[i],
                         a.name,
                         lines[j],
                         b.name,
-                        a.account.as_deref().unwrap_or_default(),
                     );
                 }
             }
@@ -372,6 +382,22 @@ mod tests {
         assert!(two("", "from=2026-11-19").is_err());
         // Two seats on different accounts run side by side.
         assert!(parse("[subscriptions]\ncodex = 20 account=0123456789ab\ncodex = 20 account=ba9876543210\n").is_ok());
+        // Comma-separated aliases bind old and new fingerprints to one seat and still reject overlaps.
+        let aliased = parse(
+            "[subscriptions]\nantigravity = 200 \"Google AI Ultra\" account=aaaa1111bbbb,cccc2222dddd\n",
+        )
+        .unwrap();
+        let ag = &aliased.subscriptions["antigravity"][0];
+        assert_eq!(ag.account.as_deref(), Some("aaaa1111bbbb"));
+        assert_eq!(ag.account_aliases, vec!["cccc2222dddd"]);
+        assert!(
+            parse("[subscriptions]\nantigravity = 200 account=aaaa1111bbbb,cccc2222dddd\nantigravity = 20 account=cccc2222dddd\n")
+                .is_err()
+        );
+        assert!(
+            parse("[subscriptions]\nantigravity = 200 account=aaaa1111bbbb,aaaa1111bbbb\n")
+                .is_err()
+        );
     }
 
     #[test]

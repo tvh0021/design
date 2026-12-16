@@ -90,8 +90,10 @@ antigravity_summaries = '/home/demo/.gemini/antigravity/conversation_summaries.d
 ### `scan`
 
 ```sh
-usage-habit-report scan [--claude-dir ~/.claude/projects] [--codex-dir ~/.codex] [--antigravity-dir DIR]... [--t3-state FILE]...
+usage-habit-report scan [--claude-dir DIR]... [--codex-dir ~/.codex] [--antigravity-dir DIR]... [--t3-state FILE]...
 ```
+
+Without `--claude-dir`, `scan` reads `~/.claude/projects`, plus `$CLAUDE_CONFIG_DIR/projects` when set, plus any additional Claude homes listed in `~/.config/ai-usage/claude-accounts.json` (deduplicated by canonical path), stamping each home's account fingerprint from its `.claude.json`. When upgrading an existing store, the first scan backfills previously unassigned (`account IS NULL`) Claude rows under each home with that home's current `.claude.json` login; separate homes listed in `claude-accounts.json` remain isolated, and subsequent rescans preserve existing session ownership rather than reassigning older sessions after a login switch.
 
 Reads every log file from the byte offset where the previous scan stopped,
 up to the last complete line, in one transaction per file. A partial last
@@ -354,14 +356,16 @@ antigravity = none 'Free tier'   # none: no price, so no multiple
 ```
 
 ```
-<tool> = <list USD|none> ["name"] [paid=<USD>] [account=<12 hex>] [label="text"]
+<tool> = <list USD|none> ["name"] [paid=<USD>] [account=<12 hex>[,<12 hex>...]] [label="text"]
          [from=<YYYY-MM-DD[THH:MM]>] [until=<YYYY-MM-DD[THH:MM]>] [remote]
 ```
 
 A repeated tool adds a line instead of replacing the first. `paid` is what you
 pay a month, the list price unless set (`paid=0` for a seat someone else pays
 for). `account` is the account's `ai-usage` fingerprint (12 hex digits, shown
-by `ai-usage --local --json` and in `query value --json`). `label` is a
+by `ai-usage --local --json` and in `query value --json`), or a comma-separated
+list when one seat's fingerprint changed across `ai-usage` versions (the first
+is primary and older aliases merge into its stream). `label` is a
 private name for the line; it and the account never appear on the public
 page, which says "seat 1", "seat 2". `from` and `until` are local times; a
 date alone for `until` includes that whole day. Two lines of one tool with
