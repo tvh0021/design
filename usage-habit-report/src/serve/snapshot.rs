@@ -48,7 +48,16 @@ fn round(cost: &mut Option<f64>) {
 }
 
 impl Redaction {
+    #[cfg(test)]
     fn load(conn: &Connection, now_ms: i64) -> Result<Self> {
+        Self::load_with(conn, crate::public_projects::load()?, now_ms)
+    }
+
+    fn load_with(
+        conn: &Connection,
+        public_projects: BTreeMap<String, String>,
+        now_ms: i64,
+    ) -> Result<Self> {
         let mut projects = crate::project::list(conn, None, now_ms)?.projects;
         projects.sort_by(|a, b| {
             b.tokens
@@ -58,7 +67,7 @@ impl Redaction {
                 .then(a.project.cmp(&b.project))
         });
         Ok(Self {
-            public_projects: crate::public_projects::load()?,
+            public_projects,
             projects: projects
                 .into_iter()
                 .filter_map(|p| p.project)
@@ -170,7 +179,20 @@ pub fn render_pages(
     window: Option<Window>,
     now_ms: i64,
 ) -> Result<Vec<(String, String)>> {
-    let redaction = Redaction::load(conn, now_ms)?;
+    let cfg = crate::config::load()?;
+    render_pages_with(conn, window, cfg.public_projects, &cfg.subscriptions, now_ms)
+}
+
+/// Render public pages with explicit config maps so `privacy::template_vocabulary`
+/// stays independent of the user's `config.toml`.
+pub(crate) fn render_pages_with(
+    conn: &Connection,
+    window: Option<Window>,
+    public_projects: BTreeMap<String, String>,
+    subscriptions: &BTreeMap<String, Vec<crate::value::Plan>>,
+    now_ms: i64,
+) -> Result<Vec<(String, String)>> {
+    let redaction = Redaction::load_with(conn, public_projects, now_ms)?;
     let windows = window
         .map(|w| vec![w])
         .unwrap_or_else(|| Window::ALL.to_vec());
@@ -178,12 +200,13 @@ pub fn render_pages(
     let mut pages = Vec::new();
     for &w in &windows {
         for tool in std::iter::once(None).chain(super::data::TOOLS.into_iter().map(Some)) {
-            let mut page = routes::load_page(
+            let mut page = routes::load_page_with(
                 conn,
                 routes::Params {
                     window: Some(w),
                     tool,
                 },
+                subscriptions,
                 now_ms,
                 &Local,
                 None,
@@ -192,7 +215,7 @@ pub fn render_pages(
             pages.push((filename(w, tool, windows.len() == 1), html::render(&page)));
         }
     }
-    let mut value = routes::load_value_page(conn, now_ms, &Local, None)?;
+    let mut value = routes::load_value_page_with(conn, subscriptions, now_ms, &Local, None)?;
     value.audience = html::Audience::Public {
         windows: windows.to_vec(),
     };

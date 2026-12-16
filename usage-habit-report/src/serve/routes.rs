@@ -68,6 +68,20 @@ pub fn load_page(
     tz: &impl TimeZone,
     rates_fetched_at: Option<String>,
 ) -> Result<Page> {
+    let subscriptions = crate::config::load()?.subscriptions;
+    load_page_with(conn, params, &subscriptions, now_ms, tz, rates_fetched_at)
+}
+
+/// Load a dashboard page with explicit subscriptions (used by
+/// `privacy::template_vocabulary` so vocabulary derivation never depends on `config.toml`).
+pub(crate) fn load_page_with(
+    conn: &Connection,
+    params: Params,
+    subscriptions: &std::collections::BTreeMap<String, Vec<crate::value::Plan>>,
+    now_ms: i64,
+    tz: &impl TimeZone,
+    rates_fetched_at: Option<String>,
+) -> Result<Page> {
     let started = std::time::Instant::now();
     let window = params.window.unwrap_or(Window::FourWeeks);
     let since = window.since_ms(now_ms);
@@ -81,8 +95,7 @@ pub fn load_page(
     let sessions = data::session_lists(conn, since, params.tool)?;
     let spend = data::spend(conn, window, now_ms, params.tool, tz)?;
     let tools = params.tool.map_or(data::TOOLS.to_vec(), |t| vec![t]);
-    let subscriptions = crate::config::load()?.subscriptions;
-    let limit_bands = crate::value::limit_bands(conn, &tools, &subscriptions, since, now_ms, tz)?;
+    let limit_bands = crate::value::limit_bands(conn, &tools, subscriptions, since, now_ms, tz)?;
     Ok(Page {
         audience: html::Audience::Private,
         window,
@@ -113,8 +126,21 @@ pub fn load_value_page(
     tz: &impl TimeZone,
     rates_fetched_at: Option<String>,
 ) -> Result<super::value_html::ValuePage> {
-    let started = std::time::Instant::now();
     let subscriptions = crate::config::load()?.subscriptions;
+    load_value_page_with(conn, &subscriptions, now_ms, tz, rates_fetched_at)
+}
+
+/// Load the subscription value page with explicit subscriptions (used by
+/// `privacy::template_vocabulary` so every value template branch is rendered
+/// independently of the user's config).
+pub(crate) fn load_value_page_with(
+    conn: &Connection,
+    subscriptions: &std::collections::BTreeMap<String, Vec<crate::value::Plan>>,
+    now_ms: i64,
+    tz: &impl TimeZone,
+    rates_fetched_at: Option<String>,
+) -> Result<super::value_html::ValuePage> {
+    let started = std::time::Instant::now();
     // The page never fetches: it reprices from the rates file as it stands.
     let rates = crate::rates::load(
         &crate::paths::config_dir()?.join("rates.json"),
@@ -122,7 +148,7 @@ pub fn load_value_page(
         now_ms,
         || anyhow::bail!("serve never fetches rates"),
     );
-    let report = crate::value::report(conn, &subscriptions, Some(&rates.file), now_ms, tz)?;
+    let report = crate::value::report(conn, subscriptions, Some(&rates.file), now_ms, tz)?;
     let run_labels = report
         .tools
         .iter()
