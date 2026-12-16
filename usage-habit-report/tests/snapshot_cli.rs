@@ -423,11 +423,12 @@ fn template_words_pass_without_exempting_unusual_project_words() {
 #[test]
 fn template_vocabulary_uses_maximal_ascii_words_and_redaction_constants() {
     let words = usage_habit_report::privacy::template_vocabulary(1792384200000).unwrap();
-    for word in ["project", "unknown", "sessions", "models", "section"] {
+    for word in ["project", "unknown", "sessions", "models", "section", "figures"] {
         assert!(words.contains(word));
     }
     assert!(words.iter().all(
         |word| word.len() >= 3 && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     ));
     assert!(!words.contains("zyqfolder"));
+    assert!(!words.contains("bug"));
 }

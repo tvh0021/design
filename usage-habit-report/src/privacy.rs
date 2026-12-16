@@ -47,17 +47,120 @@ pub fn word_candidate_matches(body: &str, candidate: &str, vocabulary: &BTreeSet
         && contains_whole_word(body, candidate)
 }
 
-/// Derive word exclusions from every public window and tool template.
-pub fn template_vocabulary(now_ms: i64) -> Result<BTreeSet<String>> {
+fn collect_words(vocabulary: &mut BTreeSet<String>, page: &str) {
+    vocabulary.extend(
+        body_text(page)
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|word| word.len() >= 3)
+            .map(str::to_owned),
+    );
+}
+
+/// Synthetic populated store whose non-fixed identifiers are <= 2 chars so
+/// they never enter the >= 3-char word vocabulary; only template copy and
+/// fixed domain constants (tools, window kinds, and `labels::KINDS`) are collected.
+fn populated_template_store(now_ms: i64) -> Result<crate::store::Store> {
+    const HOUR: i64 = 3_600_000;
+    const DAY: i64 = 24 * HOUR;
     let store = crate::store::Store::open_in_memory()?;
-    let mut vocabulary = crate::serve::snapshot::pseudonym_vocabulary(&store.conn)?;
-    for (_, page) in crate::serve::snapshot::render_pages(&store.conn, None, now_ms)? {
-        vocabulary.extend(
-            body_text(&page)
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-                .filter(|word| word.len() >= 3)
-                .map(str::to_owned),
-        );
+    let old = now_ms - 40 * DAY;
+    let mid = now_ms - 10 * DAY;
+    let recent = now_ms - 2 * HOUR;
+    store.conn.execute_batch(&format!(
+        "INSERT INTO sources (id, tool, path) VALUES (1, 'codex', '/p/a');
+         INSERT INTO sessions (tool, session_id, project, project_name, is_subagent, parent_session_id, label, user_turns, started_at_ms, ended_at_ms) VALUES
+           ('claude-code', 's1', '/p/a', 'a', 0, NULL, 'debugging', 1, {old}, {recent}),
+           ('claude-code', 's2', '/p/a', 'a', 1, 's1', 'debugging', 1, {recent}, {recent}),
+           ('codex',       's3', '/p/a', 'a', 0, NULL, 'debugging', 1, {old}, {recent}),
+           ('antigravity', 's4', '/p/b', 'b', 0, NULL, 'debugging', 1, {recent}, {recent});
+         WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i + 1 FROM n WHERE i < 49)
+         INSERT INTO requests (tool, request_key, session_id, is_subagent, source_id, ts_ms, model, canonical_model, input_tokens, output_tokens, cost_usd)
+           SELECT 'claude-code', 'a' || i, 's1', 0, NULL, CASE WHEN i = 0 THEN {old} ELSE {recent} + i * 1000 END, 'm1', 'm1', 100, 50, 1.0 FROM n
+           UNION ALL
+           SELECT 'claude-code', 'b' || i, 's1', 0, NULL, {recent} + i * 1000, 'm2', 'm2', 100, 50, 1.0 FROM n
+           UNION ALL
+           SELECT 'codex',       'c' || i, 's3', 0, 1,    CASE WHEN i < 25 THEN {old} + i * 1000 ELSE {recent} + i * 1000 END, 'm3', 'm3', 100, 50, 1.0 FROM n
+           UNION ALL
+           SELECT 'codex',       'd' || i, 's3', 0, 1,    CASE WHEN i < 25 THEN {mid} + i * 1000 ELSE {recent} + i * 1000 END, 'm4', 'm4', 100, 50, 1.0 FROM n;
+         INSERT INTO requests (tool, request_key, session_id, is_subagent, source_id, ts_ms, model, canonical_model, input_tokens, output_tokens, cost_usd) VALUES
+           ('claude-code', 'e1', 's2', 1, NULL, {recent}, 'm5', 'm5', 100, 50, NULL),
+           ('antigravity', 'f1', 's4', 0, NULL, {mid} - 2 * {HOUR} + 30000, 'm6', 'm6', 100, 50, 1.0),
+           ('antigravity', 'f2', 's4', 0, NULL, {recent} + 1000, 'm6', 'm6', 100, 50, NULL);
+         INSERT INTO limit_samples (source_id, tool, session_id, ts_ms, window, used_percent, resets_at_ms, kind, credits_balance) VALUES
+           (1, 'codex', 's3', {old} - 1000,       'session', 0.0,   {old} + 5 * {HOUR},    'reading', 50.0),
+           (1, 'codex', 's3', {old} + 60000,      'session', 100.0, {old} + 5 * {HOUR},    'reading', 40.0),
+           (1, 'codex', 's3', {old} - 1000,       'weekly',  0.0,   {old} + 7 * {DAY},     'reading', 50.0),
+           (1, 'codex', 's3', {old} + 60000,      'weekly',  100.0, {old} + 7 * {DAY},     'reading', 40.0),
+           (1, 'codex', 's3', {mid} - 1000,       'session', 10.0,  {mid} + 5 * {HOUR},    'reading', 40.0),
+           (1, 'codex', 's3', {recent} - 1000,    'session', 0.0,   {recent} + 5 * {HOUR}, 'reading', 40.0),
+           (1, 'codex', 's3', {recent} + 60000,   'session', 100.0, {recent} + 5 * {HOUR}, 'reading', 35.0),
+           (1, 'codex', 's3', {recent} - 1000,    'weekly',  0.0,   {recent} + 7 * {DAY},  'reading', 40.0),
+           (1, 'codex', 's3', {recent} + 60000,   'weekly',  100.0, {recent} + 7 * {DAY},  'reading', 35.0);
+         INSERT INTO live_limits (tool, account, pool, window, ts_ms, used_percent, resets_at_ms) VALUES
+           ('antigravity', 'a1', 'P1', 'session', {mid} - 2 * {HOUR},       10.0, {mid} + 3 * {HOUR}),
+           ('antigravity', 'a1', 'P1', 'session', {mid} - 2 * {HOUR} + 60000, 60.0, {mid} + 3 * {HOUR});"
+    ))?;
+    Ok(store)
+}
+
+/// Derive word exclusions from every public window and tool template,
+/// covering both empty states and populated charts/disclosures without
+/// consulting the user's `config.toml`.
+pub fn template_vocabulary(now_ms: i64) -> Result<BTreeSet<String>> {
+    let empty = crate::store::Store::open_in_memory()?;
+    let mut vocabulary = crate::serve::snapshot::pseudonym_vocabulary(&empty.conn)?;
+    let no_subs = BTreeMap::new();
+    for (_, page) in crate::serve::snapshot::render_pages_with(
+        &empty.conn,
+        None,
+        BTreeMap::new(),
+        &no_subs,
+        now_ms,
+    )? {
+        collect_words(&mut vocabulary, &page);
+    }
+    let populated = populated_template_store(now_ms)?;
+    // Use synthetic <=2-char subscriptions so populated value charts, plan
+    // lists, and footnotes render without pulling plan names from config.toml.
+    let split = chrono::DateTime::from_timestamp_millis(now_ms - 10 * 86_400_000)
+        .unwrap_or_default()
+        .naive_utc();
+    let mut subs: BTreeMap<String, Vec<crate::value::Plan>> = BTreeMap::new();
+    subs.insert(
+        "antigravity".into(),
+        vec![
+            crate::value::Plan {
+                name: "P1".into(),
+                monthly_usd: Some(20.0),
+                paid_monthly_usd: Some(0.0),
+                account: Some("a1".into()),
+                account_aliases: vec![],
+                label: None,
+                from: None,
+                until: Some(split),
+                remote: false,
+            },
+            crate::value::Plan {
+                name: "P1".into(),
+                monthly_usd: Some(20.0),
+                paid_monthly_usd: Some(0.0),
+                account: Some("a1".into()),
+                account_aliases: vec![],
+                label: None,
+                from: Some(split),
+                until: None,
+                remote: true,
+            },
+        ],
+    );
+    for (_, page) in crate::serve::snapshot::render_pages_with(
+        &populated.conn,
+        None,
+        BTreeMap::new(),
+        &subs,
+        now_ms,
+    )? {
+        collect_words(&mut vocabulary, &page);
     }
     Ok(vocabulary)
 }
