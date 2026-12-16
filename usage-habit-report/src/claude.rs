@@ -21,6 +21,43 @@ use std::path::{Path, PathBuf};
 pub const TOOL: &str = "claude-code";
 pub const TITLE_MAX_CHARS: usize = 120;
 
+/// The account fingerprint `ai-usage` prints for a Claude Code login: the first
+/// 12 hex digits of sha256("claude:<accountUuid>:<organizationUuid>").
+pub fn account_fingerprint(account_uuid: &str, organization_uuid: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(format!("claude:{account_uuid}:{organization_uuid}").as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Resolve the Claude Code account fingerprint for a `projects/` root from its
+/// paired `.claude.json` (`~/.claude.json` for `~/.claude`, else `<dir>/.claude.json`).
+pub fn account_for_projects_dir(projects_root: &Path) -> Option<String> {
+    let config_dir = projects_root.parent()?;
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let default_dir = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude"));
+    let is_default = default_dir
+        .as_deref()
+        .is_some_and(|d| canon(d) == canon(config_dir));
+    let meta_path = if is_default {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".claude.json"))?
+    } else {
+        config_dir.join(".claude.json")
+    };
+    let text = std::fs::read_to_string(meta_path).ok()?;
+    let json: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let account = &json["oauthAccount"];
+    let uid = account["accountUuid"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    // Match `ai-usage` (`cli/ai-usage/src/providers.rs`) verbatim without trimming org UUID.
+    let org = account["organizationUuid"].as_str().unwrap_or("");
+    Some(account_fingerprint(uid, org))
+}
+
 /// User records that are not typed by a person: slash-command plumbing and
 /// harness notifications. They never become the title and do not count as turns.
 const INJECTED_PREFIXES: &[&str] = &[
@@ -432,5 +469,40 @@ mod tests {
         c.push_line(b"{not json");
         c.push_line(b"");
         assert_eq!(c.bad_lines, 1);
+    }
+
+    #[test]
+    fn account_fingerprint_reads_custom_claude_home_and_backfills_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let custom = tmp.path().join("claude_alt");
+        let projects = custom.join("projects/demo");
+        std::fs::create_dir_all(&projects).unwrap();
+        std::fs::write(
+            custom.join(".claude.json"),
+            r#"{"oauthAccount":{"accountUuid":"acct-1","organizationUuid":"org-2"}}"#,
+        )
+        .unwrap();
+        let expected = account_fingerprint("acct-1", "org-2");
+        assert_eq!(account_for_projects_dir(&custom.join("projects")), Some(expected.clone()));
+        let transcript = projects.join("sess-1.jsonl");
+        std::fs::write(
+            &transcript,
+            "{\"type\":\"assistant\",\"timestamp\":\"2026-12-10T04:00:00.000Z\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n",
+        )
+        .unwrap();
+        let mut store = crate::store::Store::open_in_memory().unwrap();
+        // First scan with no account, then scan with discovered account: backfill fills NULL.
+        crate::scan::scan_claude_with_account(&mut store, &custom.join("projects"), None).unwrap();
+        let before: Option<String> = store
+            .conn
+            .query_row("SELECT account FROM sessions WHERE session_id = 'sess-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(before, None);
+        crate::scan::scan_claude(&mut store, &custom.join("projects")).unwrap();
+        let after: Option<String> = store
+            .conn
+            .query_row("SELECT account FROM sessions WHERE session_id = 'sess-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(after.as_deref(), Some(expected.as_str()));
     }
 }

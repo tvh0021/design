@@ -72,6 +72,8 @@ pub struct Plan {
     pub paid_monthly_usd: Option<f64>,
     /// The `ai-usage` fingerprint of the account the seat signs in as.
     pub account: Option<String>,
+    /// Alternate fingerprints for the same seat (e.g. across fingerprint format changes).
+    pub account_aliases: Vec<String>,
     /// A private name for the seat ("Home"); never on the public page.
     pub label: Option<String>,
     /// Local start; `None` for always.
@@ -80,6 +82,20 @@ pub struct Plan {
     pub until: Option<NaiveDateTime>,
     /// Used on another machine: none of its readings or requests are here.
     pub remote: bool,
+}
+
+impl Plan {
+    pub fn matches_account(&self, account: &str) -> bool {
+        self.account.as_deref() == Some(account)
+            || self.account_aliases.iter().any(|a| a == account)
+    }
+
+    pub fn all_accounts(&self) -> impl Iterator<Item = &str> {
+        self.account
+            .as_deref()
+            .into_iter()
+            .chain(self.account_aliases.iter().map(String::as_str))
+    }
 }
 
 /// Built-in plans, overridable through `[subscriptions]` in config.toml.
@@ -95,6 +111,7 @@ pub fn default_subscription(tool: &str) -> Plan {
         monthly_usd: price,
         paid_monthly_usd: price,
         account: None,
+        account_aliases: Vec::new(),
         label: None,
         from: None,
         until: None,
@@ -186,6 +203,8 @@ struct Plans {
     tiers: Vec<(String, Option<f64>)>,
     /// Accounts with readings or sessions here, or named by a local plan.
     known: BTreeSet<String>,
+    /// Fingerprint -> canonical fingerprint across aliased seats.
+    aliases: HashMap<String, String>,
 }
 
 impl Plans {
@@ -215,7 +234,7 @@ impl Plans {
         Ok(Self::new(list, known, tz))
     }
 
-    fn new(list: Vec<Plan>, mut known: BTreeSet<String>, tz: &impl TimeZone) -> Self {
+    fn new(list: Vec<Plan>, known_raw: BTreeSet<String>, tz: &impl TimeZone) -> Self {
         let mut tiers: Vec<(String, Option<f64>)> = Vec::new();
         let mut seats: Vec<Seat> = list
             .into_iter()
@@ -234,27 +253,94 @@ impl Plans {
                 }
             })
             .collect();
+        // Collapse aliased fingerprints onto one canonical fingerprint per
+        // logical account across all plan lines, regardless of alias order.
+        let mut aliases: HashMap<String, String> = HashMap::new();
+        for s in &seats {
+            let all: Vec<&str> = s.plan.all_accounts().collect();
+            let Some(&first) = all.first() else {
+                continue;
+            };
+            let mut reps: Vec<String> = Vec::new();
+            for a in &all {
+                if let Some(c) = aliases.get(*a)
+                    && !reps.contains(c)
+                {
+                    reps.push(c.clone());
+                }
+            }
+            let canon = reps.first().cloned().unwrap_or_else(|| first.to_owned());
+            if reps.len() > 1 {
+                let merged = &reps[1..];
+                for v in aliases.values_mut() {
+                    if merged.iter().any(|m| m == v) {
+                        *v = canon.clone();
+                    }
+                }
+            }
+            for a in all {
+                aliases.insert(a.to_owned(), canon.clone());
+            }
+        }
+        // Number seats per tier by distinct account, so consecutive lines for
+        // one account (e.g. moving a plan to another machine or repricing it)
+        // do not appear as separate seats.
         for t in 0..tiers.len() {
-            let n = seats.iter().filter(|s| s.tier == t).count();
-            if n > 1 {
-                for (i, s) in seats.iter_mut().filter(|s| s.tier == t).enumerate() {
-                    s.seat = Some(i as i64 + 1);
+            let mut seat_by_account: HashMap<String, i64> = HashMap::new();
+            let mut numbers: Vec<i64> = Vec::new();
+            let mut distinct: i64 = 0;
+            for s in seats.iter().filter(|s| s.tier == t) {
+                let num = match &s.plan.account {
+                    Some(a) => {
+                        let canon = aliases.get(a).unwrap_or(a);
+                        *seat_by_account.entry(canon.clone()).or_insert_with(|| {
+                            distinct += 1;
+                            distinct
+                        })
+                    }
+                    None => {
+                        distinct += 1;
+                        distinct
+                    }
+                };
+                numbers.push(num);
+            }
+            if distinct > 1 {
+                for (s, num) in seats.iter_mut().filter(|s| s.tier == t).zip(numbers) {
+                    s.seat = Some(num);
                 }
             }
         }
+        let mut known: BTreeSet<String> = known_raw
+            .into_iter()
+            .map(|a| aliases.get(&a).cloned().unwrap_or(a))
+            .collect();
         // A remote seat's account is never read here, so it does not make
         // the local readings ambiguous.
         known.extend(
             seats
                 .iter()
                 .filter(|s| !s.plan.remote)
-                .filter_map(|s| s.plan.account.clone()),
+                .filter_map(|s| s.plan.account.as_deref())
+                .map(|a| aliases.get(a).cloned().unwrap_or_else(|| a.to_owned())),
         );
         Plans {
             seats,
             tiers,
             known,
+            aliases,
         }
+    }
+
+    fn canonical<'a>(&'a self, account: &'a str) -> &'a str {
+        self.aliases.get(account).map(String::as_str).unwrap_or(account)
+    }
+
+    fn seat_matches(&self, seat: &Seat, account: &str) -> bool {
+        seat.plan
+            .account
+            .as_deref()
+            .is_some_and(|a| self.canonical(a) == self.canonical(account))
     }
 
     /// The account a reading or request belongs to, and the tier it counts
@@ -269,14 +355,14 @@ impl Plans {
 
     /// As `resolve`, also returning whether the resolved seat itself runs at `ts`.
     fn resolve_seat(&self, raw: Option<&str>, ts: i64) -> Option<(usize, bool, String)> {
-        let account = match raw.map(str::trim).filter(|a| !a.is_empty()) {
+        let raw_account = match raw.map(str::trim).filter(|a| !a.is_empty()) {
             Some(a) => a.to_owned(),
             None => {
                 let active: BTreeSet<&str> = self
                     .seats
                     .iter()
                     .filter(|s| !s.plan.remote && s.active_at(ts))
-                    .filter_map(|s| s.plan.account.as_deref())
+                    .filter_map(|s| s.plan.account.as_deref().map(|a| self.canonical(a)))
                     .collect();
                 if active.len() == 1 {
                     active.first().map(|a| (*a).to_owned())?
@@ -287,6 +373,7 @@ impl Plans {
                 }
             }
         };
+        let account = self.canonical(&raw_account).to_owned();
         let seat = self.seat_at(&account, ts);
         let tier = seat.map_or(0, |s| s.tier);
         let counts = seat.is_some_and(|s| s.active_at(ts));
@@ -301,7 +388,7 @@ impl Plans {
             let first = matching.peek().copied();
             matching.find(|s| s.active_at(ts)).or(first)
         };
-        pick(&|s| s.plan.account.as_deref() == Some(account))
+        pick(&|s| self.seat_matches(s, account))
             .or_else(|| pick(&|s| s.plan.account.is_none() && !s.plan.remote))
             .or_else(|| pick(&|s| !s.plan.remote))
     }
@@ -315,7 +402,7 @@ impl Plans {
     fn seat_of(&self, tier: usize, account: &str) -> Option<&Seat> {
         self.seats
             .iter()
-            .find(|s| s.tier == tier && s.plan.account.as_deref() == Some(account))
+            .find(|s| s.tier == tier && self.seat_matches(s, account))
     }
 
     /// The tier of the first local plan running at `now`.
@@ -356,7 +443,11 @@ impl Plans {
         };
         let name = (0..self.tiers.len())
             .filter_map(|t| {
-                let n = named.iter().filter(|s| s.tier == t).count() as i64;
+                let mut seen: BTreeSet<Option<i64>> = BTreeSet::new();
+                for s in named.iter().filter(|s| s.tier == t) {
+                    seen.insert(s.seat);
+                }
+                let n = seen.len() as i64;
                 (n > 0).then(|| tier_label(&self.tiers[t].0, n))
             })
             .collect::<Vec<_>>()
@@ -380,7 +471,11 @@ impl Plans {
                     monthly_usd: s.plan.monthly_usd,
                     paid_monthly_usd: s.plan.paid_monthly_usd,
                     seat: s.seat,
-                    account: s.plan.account.clone(),
+                    account: s
+                        .plan
+                        .account
+                        .as_deref()
+                        .map(|a| self.canonical(a).to_owned()),
                     label: s.plan.label.clone(),
                     from: when(s.plan.from),
                     until: when(s.plan.until),
@@ -774,7 +869,13 @@ impl Data {
             .known
             .iter()
             .cloned()
-            .chain(plans.seats.iter().filter_map(|s| s.plan.account.clone()))
+            .chain(
+                plans
+                    .seats
+                    .iter()
+                    .filter_map(|s| s.plan.account.as_deref())
+                    .map(|a| plans.canonical(a).to_owned()),
+            )
             .chain([String::new()])
         {
             let n = account_ids.len() as u32;
@@ -2263,7 +2364,7 @@ fn unplanned_accounts(plans: &Plans, readings: &Readings, now_ms: i64) -> Vec<St
         let named = plans
             .seats
             .iter()
-            .any(|p| p.plan.account.as_deref() == Some(account) && p.active_at(ts));
+            .any(|p| plans.seat_matches(p, account) && p.active_at(ts));
         *recent.entry(account).or_default() |= !named;
     }
     let any_named = plans.seats.iter().any(|s| s.plan.account.is_some());
@@ -4404,6 +4505,11 @@ antigravity = 200 \"Google AI Ultra\" paid=0 account={ultra} from=2026-11-10"
         .subscriptions;
         let r = report(&store.conn, &subs, None, at(18, 0), &Utc).unwrap();
         let ag = r.tools.iter().find(|t| t.tool == "antigravity").unwrap();
+        assert!(
+            ag.subscription.plans.iter().all(|p| p.seat.is_none()),
+            "same account split across local and remote lines should not be numbered as separate seats: {:?}",
+            ag.subscription.plans
+        );
         assert_eq!(main_window(ag, "session").unwrap().plan, "Google AI Ultra");
         assert_eq!(main_window(ag, "weekly").unwrap().plan, "Google AI Ultra");
         assert_eq!(
@@ -4629,5 +4735,50 @@ antigravity = 19.99 \"Ended Plan\" account={ended} until=2026-11-10"
             .unwrap();
         assert_eq!((share.windows, share.weekly_pool.as_deref()), (3, None));
         assert!((share.weekly_percent.unwrap() - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn aliased_account_fingerprints_merge_into_one_seat_stream() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let at = |day: u32, hour: u32| {
+            Utc.with_ymd_and_hms(2026, 11, day, hour, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let t0 = at(10, 0);
+        let reset = t0 + 5 * HOUR;
+        store
+            .conn
+            .execute_batch(&format!(
+                "INSERT INTO sessions (tool, session_id) VALUES ('antigravity', 's1');
+                 INSERT INTO requests (tool, request_key, session_id, ts_ms, canonical_model, input_tokens, output_tokens, cost_usd)
+                     VALUES ('antigravity', 'r1', 's1', {}, 'gemini-4-neon', 100, 50, 20.0);
+                 INSERT INTO live_limits VALUES
+                     ('antigravity', 'cccc2222dddd', 'Gemini', 'session', {t0}, 10.0, {reset}),
+                     ('antigravity', 'aaaa1111bbbb', 'Gemini', 'session', {}, 60.0, {reset});",
+                t0 + HOUR / 2,
+                t0 + HOUR
+            ))
+            .unwrap();
+        // Split across consecutive lines with reversed alias order; both spans end before `now`.
+        let subs = crate::config::parse(
+            "[subscriptions]
+             antigravity = 200 \"Google AI Ultra\" account=aaaa1111bbbb,cccc2222dddd until=2026-11-10T00:30
+             antigravity = 200 \"Google AI Ultra\" account=cccc2222dddd,aaaa1111bbbb from=2026-11-10T00:30 until=2026-11-12T00:00",
+        )
+        .unwrap()
+        .subscriptions;
+        let r = report(&store.conn, &subs, None, at(20, 0), &Utc).unwrap();
+        let ag = r.tools.iter().find(|t| t.tool == "antigravity").unwrap();
+        assert!(ag.unplanned_accounts.is_empty(), "{:?}", ag.unplanned_accounts);
+        assert_eq!(ag.subscription.name, "Google AI Ultra");
+        assert!(ag.subscription.plans.iter().all(|p| p.seat.is_none()));
+        let gem = ag
+            .windows
+            .iter()
+            .find(|w| w.pool.as_deref() == Some("Gemini") && w.window == "session")
+            .unwrap();
+        assert_eq!(gem.seats, 1);
+        assert!((gem.per_window.as_ref().unwrap().estimated_cost_usd.unwrap() - 40.0).abs() < 1e-6);
     }
 }

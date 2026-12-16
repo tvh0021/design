@@ -36,8 +36,23 @@ pub struct ScanReport {
 /// Scan every Claude Code transcript under `root` (normally `~/.claude/projects`).
 /// A missing root is not an error: there is nothing to read.
 pub fn scan_claude(store: &mut Store, root: &Path) -> Result<ScanReport> {
+    let account = claude::account_for_projects_dir(root);
+    scan_claude_with_account(store, root, account.as_deref())
+}
+
+/// Like [`scan_claude`], stamping `account` on newly scanned sessions and
+/// rate-limit rejections under `root` and backfilling older rows from `root`
+/// that have no account yet.
+pub fn scan_claude_with_account(
+    store: &mut Store,
+    root: &Path,
+    account: Option<&str>,
+) -> Result<ScanReport> {
     let start = Instant::now();
     let mut stats = ScanStats::default();
+    if let Some(acct) = account {
+        backfill_claude_account(store, root, acct)?;
+    }
     if root.is_dir() {
         let mut files: Vec<_> = WalkDir::new(root)
             .follow_links(false)
@@ -53,7 +68,7 @@ pub fn scan_claude(store: &mut Store, root: &Path) -> Result<ScanReport> {
         files.sort_by(|a, b| a.1.is_subagent.cmp(&b.1.is_subagent).then(a.0.cmp(&b.0)));
         for (path, kind) in files {
             stats.files_seen += 1;
-            scan_file(store, &path, &kind, &mut stats)
+            scan_file(store, &path, &kind, account, &mut stats)
                 .with_context(|| format!("scanning {}", path.display()))?;
         }
     }
@@ -63,10 +78,39 @@ pub fn scan_claude(store: &mut Store, root: &Path) -> Result<ScanReport> {
     })
 }
 
+fn backfill_claude_account(store: &mut Store, root: &Path, account: &str) -> Result<()> {
+    let prefix = root.to_string_lossy();
+    let trimmed = prefix.trim_end_matches('/');
+    let mut escaped = String::with_capacity(trimmed.len() + 2);
+    for c in trimmed.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            escaped.push('\\');
+        }
+        escaped.push(c);
+    }
+    escaped.push_str("/%");
+    let tx = store.conn.transaction()?;
+    tx.execute(
+        "UPDATE sessions SET account = ?1
+         WHERE tool = 'claude-code' AND account IS NULL
+           AND source_id IN (SELECT id FROM sources WHERE tool = 'claude-code' AND path LIKE ?2 ESCAPE '\\')",
+        rusqlite::params![account, &escaped],
+    )?;
+    tx.execute(
+        "UPDATE limit_samples SET account = ?1
+         WHERE tool = 'claude-code' AND account IS NULL
+           AND source_id IN (SELECT id FROM sources WHERE tool = 'claude-code' AND path LIKE ?2 ESCAPE '\\')",
+        rusqlite::params![account, &escaped],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
 fn scan_file(
     store: &mut Store,
     path: &Path,
     kind: &TranscriptKind,
+    account: Option<&str>,
     stats: &mut ScanStats,
 ) -> Result<()> {
     let path_str = path.to_string_lossy().into_owned();
@@ -145,9 +189,16 @@ fn scan_file(
                 started_at_ms: chunk.started_at_ms,
                 ended_at_ms: chunk.ended_at_ms,
                 user_turns: chunk.user_turns,
-                account: None,
+                account: account.map(str::to_owned),
             },
         )?;
+        if let Some(acct) = account {
+            for lim in &mut chunk.limits {
+                if lim.account.is_none() {
+                    lim.account = Some(acct.to_owned());
+                }
+            }
+        }
         if let (false, Some(label)) = (kind.is_subagent, chunk.label) {
             labels::set_rule_label(&tx, claude::TOOL, &kind.session_id, label)?;
         }
