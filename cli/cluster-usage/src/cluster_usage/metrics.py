@@ -246,6 +246,7 @@ def build_report_payload(
             or (bool(job.account) and job.account.lower() == spec.account.lower())
         )
         in_ytd = False
+        partition_anchor_done = False
 
         for idx, (day, sec) in enumerate(slices):
             hours = sec / 3600.0
@@ -269,6 +270,10 @@ def build_report_payload(
             )
             daily_job_ids[day][job.cluster].add(job.job_id_raw)
             if day >= ytd_start:
+                # Anchor on the job's first YTD slice so jobs that began
+                # before Jan 1 still count once.
+                is_partition_anchor = not partition_anchor_done
+                partition_anchor_done = True
                 partition_ytd[job.cluster][job.partition or "default"].add_slice(
                     hours=hours,
                     nnodes=job.nnodes,
@@ -277,15 +282,16 @@ def build_report_payload(
                     su_rate=su_rate if account_matches else None,
                     billing_tres=job.billing_tres,
                     is_failed=is_failed,
-                    is_job_day_anchor=(idx == 0),
+                    is_job_day_anchor=is_partition_anchor,
                 )
 
         if in_ytd:
-            bucket = (
-                job.state
-                if job.state in {"COMPLETED", "RUNNING", "FAILED", "TIMEOUT", "OUT_OF_MEMORY", "CANCELLED"}
-                else "OTHER"
-            )
+            if job.state in {"COMPLETED", "RUNNING", "FAILED", "TIMEOUT", "OUT_OF_MEMORY", "CANCELLED"}:
+                bucket = job.state
+            elif job.state in FAILED_STATES:
+                bucket = "FAILED"
+            else:
+                bucket = "OTHER"
             state_counts_ytd[job.cluster][bucket] += 1
 
     w1_start = today - timedelta(days=6)
@@ -325,15 +331,21 @@ def build_report_payload(
         day_map = daily.get(d)
         row_clusters: dict[str, dict[str, float | int]] = {}
         day_total = UsageTotals()
+        day_ids = daily_job_ids.get(d, {})
         for c in cluster_order:
             u = day_map[c] if day_map else UsageTotals()
             row_clusters[c] = u.to_dict()
+            # Count jobs active this day, matching the window totals,
+            # not only jobs whose first slice falls on this day.
+            row_clusters[c]["job_count"] = len(day_ids.get(c, ()))
             day_total.merge(u)
+        total_dict = day_total.to_dict()
+        total_dict["job_count"] = sum(row_clusters[c]["job_count"] for c in cluster_order)
         daily_rows.append(
             {
                 "date": d.isoformat(),
                 "clusters": row_clusters,
-                "total": day_total.to_dict(),
+                "total": total_dict,
             }
         )
 

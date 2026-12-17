@@ -213,8 +213,28 @@ class AccountingMetricsTests(unittest.TestCase):
         self.assertAlmostEqual(ytd["total"]["node_hours"], 23.0)
         self.assertAlmostEqual(ytd["total"]["su"], 11.3)
 
+        # A job crossing midnight counts as active on both days it ran.
+        rows = {r["date"]: r for r in payload["daily"]}
+        self.assertEqual(rows["2026-12-07"]["clusters"]["alpha"]["job_count"], 1)
+        self.assertEqual(rows["2026-12-08"]["clusters"]["alpha"]["job_count"], 1)
+        self.assertEqual(rows["2026-12-08"]["total"]["job_count"], 1)
+
 
 class StoreAndRenderTests(unittest.TestCase):
+    def test_ytd_state_buckets_and_cross_year_partition_count(self) -> None:
+        jobs = [
+            # Crosses New Year (ET): only the 2026 slice is in YTD.
+            JobRecord("alpha", "7", "7", "alice", "acct-a", "batch", "COMPLETED", "2025-12-31T22:00:00", "2026-01-01T02:00:00", 14400, 1, 16, 0.0, 0.0, 0.0, "", "ny"),
+            JobRecord("alpha", "8", "8", "alice", "acct-a", "batch", "PREEMPTED", "2026-01-02T08:00:00", "2026-01-02T10:00:00", 7200, 1, 16, 0.0, 0.0, 0.0, "", "pre"),
+        ]
+        as_of = datetime(2026, 1, 5, 12, 0, 0, tzinfo=ZoneInfo("America/New_York"))
+        payload = build_report_payload((ALPHA,), jobs, {}, as_of=as_of, local_tz_name="America/New_York")
+        alpha = payload["clusters"][0]
+        self.assertEqual(alpha["states_ytd"].get("FAILED"), 1)
+        self.assertEqual(alpha["states_ytd"].get("OTHER", 0), 0)
+        batch = next(p for p in alpha["partitions_ytd"] if p["partition"] == "batch")
+        self.assertEqual(batch["job_count"], 2)
+
     def test_offline_cache_preservation_and_safe_html(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "usage.db"

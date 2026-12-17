@@ -191,7 +191,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                         f"[{now_local.strftime('%Y-%m-%d %H:%M:%S')}] "
                         f"{spec.label:<10} {res.status:<13} {res.message}"
                     )
-            elif html_path.exists():
+            elif html_path.exists() and not args.open:
                 return 0
 
         jobs = store.load_jobs()
