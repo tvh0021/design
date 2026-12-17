@@ -1,0 +1,42 @@
+# Copy to ~/.config/cluster-usage/config.toml and fill in your clusters.
+
+timezone = "America/New_York"
+su_unit = "SU"
+
+[[clusters]]
+name = "alpha"
+label = "Alpha"
+site = "Campus HPC"
+ssh_alias = "alpha"
+user = "alice"
+account = "lab-shared"
+timezone = "America/New_York"
+color = "#0F766E"
+requires_mfa = false
+shared_nodes = true
+shards_per_gpu = 128
+
+[[clusters]]
+name = "beta"
+label = "Beta"
+site = "National Center"
+ssh_alias = "beta"
+user = "alice"
+account = "PROJ1001"
+timezone = "America/Chicago"
+color = "#2563EB"
+requires_mfa = true
+shared_nodes = false
+su_allocation = 50000.0
+su_allocation_expires = "2027-06-30"
+default_su_rate = 1.0
+
+[clusters.su_rate_by_partition]
+cpu = 0.33
+gpu = 1.0
+gpu-dev = 1.0
+
+[clusters.gpus_per_node_by_partition]
+gpu = 1.0
+gpu-dev = 1.0
+cpu = 0.0
