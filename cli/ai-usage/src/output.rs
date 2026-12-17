@@ -75,6 +75,12 @@ pub fn print_report(r: &Report, reachable: &[String], p: &Painter) {
         if let Some(t) = w.resets_at {
             line.push_str(&p.paint("2", &format!("  resets in {}", until(t))));
         }
+        if let Some(pace) = w.pace_at(Utc::now()) {
+            let pts = pace.round() as i64;
+            let side = if pts > 0 { "ahead of" } else { "behind" };
+            let text = if pts == 0 { "on pace".to_string() } else { format!("{} pts {side} pace", pts.abs()) };
+            line.push_str(&p.paint("2", &format!("  {text}")));
+        }
         if let Some(t) = w.runs_out_at {
             line.push_str(&format!("  {}", p.paint("33", &format!("runs out in ~{} at this pace", until(t)))));
         }
@@ -89,7 +95,9 @@ pub fn print_report(r: &Report, reachable: &[String], p: &Painter) {
 }
 
 /// One line per provider with every window's usage and time to reset, as
-/// `98% - 1h11m`. Provider-wide windows come first, then each pool with several
+/// `98% - 1h11m`. A window of a day or longer also shows its pace, as
+/// `41% (+10) - 4d20h32m`: used % minus the % of the window that has passed.
+/// Provider-wide windows come first, then each pool with several
 /// windows as `Pool: a% - 3h2m, b% - 4d1h0m`, then single-window model caps as
 /// `Model: c% - 2d3h4m`. `Provider: ?` when it could not be read, and
 /// `host: why` for a host that could not be read.
@@ -113,8 +121,9 @@ fn compact_lines(reports: &[Report], reachable: &[String], p: &Painter) -> Vec<S
         }
         let cell = |w: &Window| {
             let pct = p.level(w.used_percent, &format!("{:.0}%", w.used_percent));
+            let pace = w.pace_at(Utc::now()).map(|x| format!(" ({:+})", x.round() as i64)).unwrap_or_default();
             match w.resets_at {
-                Some(t) => format!("{pct} - {}", countdown(t)),
+                Some(t) => format!("{pct}{pace} - {}", countdown(t)),
                 None => pct,
             }
         };
@@ -179,6 +188,25 @@ mod tests {
         );
         // One host read: no tags, as before.
         assert_eq!(compact_lines(&reports[..2], &both[..1], &p), ["Claude: 10%", "Antigravity: 20%"]);
+    }
+
+    #[test]
+    fn compact_shows_pace_on_long_windows() {
+        let now = Utc::now();
+        let hours = |h| Some(now + chrono::Duration::hours(h));
+        let r = Report {
+            provider: "Claude".into(),
+            windows: vec![
+                Window::new("Session (5h)", 80.0, hours(4), Some(5 * 3600)),
+                Window::new("Weekly", 41.0, hours(126), Some(168 * 3600)),
+                Window::new("Weekly · Fable", 5.0, hours(126), Some(168 * 3600)).pool("Fable"),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            compact_lines(&[r], &[], &Painter { color: false }),
+            ["Claude: 80% - 4h0m, 41% (+16) - 5d6h0m, Fable: 5% (-20) - 5d6h0m"]
+        );
     }
 
     #[test]

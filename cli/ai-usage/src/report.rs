@@ -26,6 +26,12 @@ pub struct Window {
     /// When the window hits its limit at the current pace, if before the reset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runs_out_at: Option<DateTime<Utc>>,
+    /// Percentage points of usage ahead of an even burn across the window:
+    /// used % minus the % of the window that has passed. Negative is behind
+    /// pace, so the lower it is the more headroom the window has for its age.
+    /// Only for windows of a day or longer whose reset time is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace: Option<f64>,
 }
 
 impl Window {
@@ -44,6 +50,7 @@ impl Window {
             detail: None,
             blocked: false,
             runs_out_at: None,
+            pace: None,
         }
     }
 
@@ -59,6 +66,17 @@ impl Window {
 
     pub fn remaining(&self) -> f64 {
         100.0 - self.used_percent
+    }
+
+    /// See `pace`. Short windows are left out: a session refills before its
+    /// pace could guide which account to use.
+    pub fn pace_at(&self, now: DateTime<Utc>) -> Option<f64> {
+        let (reset, length) = (self.resets_at?, self.window_secs?);
+        if length < 24 * 3600 {
+            return None;
+        }
+        let left = (reset - now).num_seconds().clamp(0, length);
+        Some(self.used_percent - 100.0 * (length - left) as f64 / length as f64)
     }
 
     /// Linear projection from the usage so far in this window. Skipped early
@@ -156,6 +174,7 @@ impl Report {
         for w in &mut self.windows {
             w.blocked = w.remaining() < BLOCKED_BELOW_REMAINING;
             w.runs_out_at = w.project_run_out(now);
+            w.pace = w.pace_at(now);
         }
         self
     }
@@ -258,6 +277,17 @@ mod tests {
         let early = Window::new("early", 30.0, Some(Utc::now() + Duration::minutes(295)), Some(5 * HOUR));
         let r = report(vec![early, win("blocked", 99.0, 1, 5)]);
         assert!(r.windows.iter().all(|w| w.runs_out_at.is_none()));
+    }
+
+    #[test]
+    fn pace_is_used_minus_elapsed_for_long_windows_only() {
+        // 41% used 42h (25%) into a week: 16 points ahead of an even burn.
+        let r = report(vec![win("Weekly", 41.0, 42, 168), win("Session", 80.0, 1, 5), win("Quiet", 10.0, 84, 168)]);
+        assert!((r.windows[0].pace.unwrap() - 16.0).abs() < 0.1);
+        assert!(r.windows[1].pace.is_none());
+        assert!((r.windows[2].pace.unwrap() + 40.0).abs() < 0.1);
+        // No reset time (an untouched window): no pace.
+        assert!(Window::new("Weekly", 0.0, None, Some(168 * HOUR)).pace_at(Utc::now()).is_none());
     }
 
     #[test]

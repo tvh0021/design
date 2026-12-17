@@ -49,7 +49,11 @@ Usage: ai-usage [options] [provider ...]
 Providers: claude, codex, antigravity, chatllm, zed (default: all)
 
 Options:
-  --compact          one line per provider with every window's usage
+  --compact          one line per provider with every window's usage, as
+                     `used% - time to reset`. A window of a day or longer
+                     adds its pace: `41% (+10) - 4d20h` is 10 points more
+                     used than the share of the window that has passed.
+                     Prefer the account with the lowest pace.
   --json             machine-readable output: an array of reports, each with
                      its account fingerprint and the hosts signed in to it
   --local            read this machine only, not the hosts in the config
@@ -154,7 +158,13 @@ fn collect(wanted: &[String], config: &Config) -> (Vec<Report>, Vec<String>) {
     });
     let mut reachable = vec![config.me.name.clone()];
     reachable.extend(remotes.iter().filter(|(_, r)| r.is_ok()).map(|(h, _)| h.name.clone()));
-    (hosts::merge(local, remotes), reachable)
+    let mut merged = hosts::merge(local, remotes);
+    // A host on an older ai-usage sends no pace; it follows from what it does send.
+    let now = chrono::Utc::now();
+    for w in merged.iter_mut().flat_map(|r| &mut r.windows) {
+        w.pace = w.pace_at(now);
+    }
+    (merged, reachable)
 }
 
 /// Omit unlabelled signed-out providers from human-readable default output so
