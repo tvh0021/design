@@ -264,7 +264,9 @@ How it searches (`scenic.search`):
      100 m or by driving one of the moment's edges. Moments are taken best
      first, at most one per 2 km of route, and the same named lake or river
      at most once per 10 km (a bay counts as its lake). The total is capped
-     at 8 moments per hour of t0, and at least 3.
+     at 8 moments per hour of t0, and at least 3. Town centers are the
+     exception: one counts only when the route drives along its main street,
+     and they have their own cap of 2 per hour.
 
    The best route under each budget is picked. Budgets are our own ETA ratio
    to our own fastest route. When a larger budget's best route is a cheaper
@@ -343,7 +345,7 @@ water and edges stages at about 9.6 GB. It writes these files to
   Holdout-2 is skipped until `declared_final = true` is set in
   `[holdout2]`; then it is scored once.
 - `osm_features.parquet`: OSM viewpoints, waterfalls, cliffs, bridge way
-  ids, named lakes (0.2 km² and up), named rivers and places. Used to find
+  ids, named lakes (0.2 km² and up), named rivers, places and storefronts. Used to find
   and name moments.
 - `moments.parquet`: scenic moments (`docs/SCORE_V02.md` section 4, with
   the v0.3 filters in `docs/SCORE_SPEC.md`). Water moments at stormwater

@@ -282,7 +282,7 @@ def moment_minutes(ctx, sr) -> dict[int, float]:
     e = np.asarray(sr.edges, dtype=np.int64)
     if len(e) == 0:
         return {}
-    ids, _ = passed_moments(sr.route, g, mom, ctx.cfg["moment_radius_m"])
+    ids, _ = passed_moments(sr.route, g, mom, ctx.cfg)
     geo = np.asarray(sr.route.geometry, dtype=np.float64).reshape(-1, 2)
     if len(ids) == 0 or len(geo) < 2:
         return {}

@@ -171,6 +171,11 @@ max_overlap_anchor = 0.6
 max_overlap_relaxed = 0.7
 min_bearing_sep_deg = [60.0, 30.0, 0.0]   # steer = any, tried in order
 
+# towns (4.10a)
+town_detour_km = 4.0
+town_detour_min = 15.0
+town_detour_tries = 6
+
 # work cap (4.6)
 dijkstra_work_arcs = 5.0e7
 dijkstra_count_range = [80, 600]
@@ -528,6 +533,18 @@ loop"); a repeated word gets " 2", " 3" so labels are unique within a result.
 - fewer than `n_loops` picks: "Only 1 loop fits." / "Only 2 loops fit.".
 
 Join several with a space.
+
+### 4.10a Towns
+
+Each picked loop is then sent down the main street of towns it only skirts or
+crosses (`_visit_towns`). Towns within `town_detour_km` of the loop are tried
+best first, at most `town_detour_tries`. A try leaves the loop, drives the
+whole main street in one direction or the other, and rejoins the loop, with
+at most `town_detour_min` minutes of the loop left out (`_through_town`). The
+change is kept when the rank rises, the loop stays in the time window and (in
+compass mode) within the direction tolerance, its tier is no worse, and it
+adds no repeated road or U-turn. A loop that already
+fills the time budget therefore gains no towns.
 
 ### 4.11 When nothing fits
 

@@ -248,7 +248,7 @@ table#routes { width: 100%; border-collapse: collapse; font-size: .92rem; font-w
 .mtype { display: inline-block; font-size: .72rem; font-weight: 400; padding: 0 5px; color: #fff; margin-left: 6px;
          line-height: 1.5; vertical-align: 1px; }
 .mt-water { background: #1f6fb2; } .mt-vista { background: #7a4fb5; } .mt-gorge { background: #8a5a2b; }
-.mt-osm { background: #3c7d3a; }
+.mt-osm { background: #3c7d3a; } .mt-town { background: #a8324a; }
 
 /* stop list: consecutive stops at one named feature, folded */
 #detail li.group { list-style: none; margin-left: -22px; }

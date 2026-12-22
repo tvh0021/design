@@ -645,28 +645,15 @@ def _moment_dicts_from_ids(mom, moment_ids: Sequence[int]) -> list[dict]:
 
 
 def _compute_credited_moment_dicts(route: Route, ctx: Context) -> list[dict]:
-    from .search import credit_moments, moment_cap, passed_moments
+    from .search import credit_passed, passed_moments
 
     mom = ctx.moments
     if len(mom.id) == 0:
         return []
-    ids, positions = passed_moments(route, ctx.g, mom, ctx.cfg["moment_radius_m"])
+    ids, positions = passed_moments(route, ctx.g, mom, ctx.cfg)
     if len(ids) == 0:
         return []
-    by_id = {int(mid): i for i, mid in enumerate(mom.id)}
-    indices = [by_id[int(mid)] for mid in ids]
-    body = mom.body
-    features = None if body is None else body[indices]
-    credited = credit_moments(
-        ids,
-        positions,
-        mom.m[indices],
-        ctx.cfg["moment_spacing_km"] * 1000.0,
-        moment_cap(ctx.cfg, route.time_s),
-        features,
-        ctx.cfg.get("feature_spacing_km", 0.0) * 1000.0,
-    )
-    return _moment_dicts_from_ids(mom, credited)
+    return _moment_dicts_from_ids(mom, credit_passed(ids, positions, mom.m[ids], mom, ctx.cfg, route.time_s))
 
 
 def _legacy_credited_moment_dicts(feature: dict, route: Route, ctx: Context) -> list[dict]:
@@ -1665,6 +1652,15 @@ class HistoryDB:
             hit = moment_hits.get(int(mid))
             if hit is not None:
                 moment_strength[i] = min(1.0, hit.decayed_visits)
+        # A town center counts as visited as far as its main street has been
+        # driven, which also covers trips saved before towns were moments.
+        towns = ctx.moments.town_of_edge
+        if towns is not None:
+            on = np.flatnonzero(towns >= 0)
+            size = len(moment_strength)
+            street = np.bincount(towns[on], weights=g.length_m[on], minlength=size)
+            driven = np.bincount(towns[on], weights=g.length_m[on] * edge_strength[on], minlength=size)
+            moment_strength = np.maximum(moment_strength, driven / np.maximum(street, 1e-9))
 
         return HistoryBias(
             edge_strength=edge_strength,

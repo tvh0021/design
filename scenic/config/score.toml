@@ -237,6 +237,23 @@ lake_wins_m = 400.0
 bay_node_parent_m2 = 1e8       # a named bay node within bay_node_m names a moment on a body this big
 bay_node_m = 800.0
 place_radius_m = 15000.0  # nearest city, town, village or hamlet
+# Town centers (towns.py, docs/SCORE_SPEC.md "Town centers"): the best stretch
+# of main-class road within town_search_m of a place node.
+town_search_m = 1000.0
+town_shop_snap_m = 45.0       # a storefront belongs to the nearest street within this
+town_shop_radius_m = 250.0    # shops = storefronts on the same road this close to the spot
+town_built_window_m = 270.0   # built = medium and high intensity share of this square
+town_junction_radius_m = 400.0
+town_weights = [0.45, 0.35, 0.20]  # m = shops, built, junctions, each capped at 1 ...
+town_shops_full = 12
+town_junctions_full_km2 = 90.0
+town_wide_window_m = 6000.0   # ... times 1 where the developed share of this square is at most ...
+town_wide_dev = [0.40, 0.80]  # ... the first value, falling to 0 at the second (inside a big city)
+town_wide_dev_hamlet = [0.10, 0.30]  # the same for hamlets, which include many suburbs
+town_min_score = 0.42
+town_min_shops = 2
+town_spacing_m = 1000.0       # one center (the best) within this
+town_half_m = 300.0           # main street = the same road this far either way
 
 [route]
 # A-to-B search (docs/PLAN.md section 2, docs/SCORE_V02.md section 4). Not a
@@ -259,6 +276,9 @@ moment_spacing_km = 2.0   # at most one moment per 2 km of route
 feature_spacing_km = 10.0 # the same named lake/river/falls counts again only 10 km further on
 moments_per_hour = 8.0    # and 8 per hour of the fastest time ...
 moments_min_cap = 3       # ... but at least 3 on short trips
+# Town centers are counted apart from the other moments, so neither crowds out the other.
+town_drive_frac = 0.4     # a town counts when the route drives this share of its main street
+towns_per_hour = 2.0      # best ones first, at least 1
 moment_power = 2.0        # a moment earns m ** 2 points: m = 1 counts in full, a marginal m = 0.5 a quarter
 moment_minutes = 5.0      # a full moment (m = 1) is worth 5 scenic minutes
 # Picks: a larger budget whose best route shares more than this share of its
@@ -348,6 +368,11 @@ max_overlap = 0.5
 max_overlap_anchor = 0.6
 max_overlap_relaxed = 0.7
 min_bearing_sep_deg = [60.0, 30.0, 0.0]   # steer = any, tried in order
+
+# towns: a picked loop is rerouted down the main street of a town it only skirts
+town_detour_km = 4.0           # towns this close to the loop ...
+town_detour_min = 15.0         # ... reached, and rejoined, within this many minutes of driving
+town_detour_tries = 6          # best towns tried per loop
 
 # work cap
 dijkstra_work_arcs = 5.0e7

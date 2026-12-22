@@ -120,6 +120,9 @@ DEFAULTS: dict = {
     "max_overlap_anchor": 0.6,
     "max_overlap_relaxed": 0.7,
     "min_bearing_sep_deg": [60.0, 30.0, 0.0],
+    "town_detour_km": 4.0,
+    "town_detour_min": 15.0,
+    "town_detour_tries": 6,
     "dijkstra_work_arcs": 5.0e7,
     "dijkstra_count_range": [80, 600],
 }
@@ -1109,6 +1112,113 @@ class _LoopBuilder:
         return results
 
 
+def _through_town(builder: _LoopBuilder, route: Route, mid: int) -> list[Route]:
+    """`route` with a short stretch swapped for a drive down the main street
+    of town `mid`: up to four variants, each street direction with the
+    shortest way there and back and with the least added time."""
+    g, mom = builder.g, builder.ctx.moments
+    lam = builder.lambdas[-1]
+    G = builder.graphs[lam]
+    ban_cost = float(builder.cfg["uturn_ban_cost"])
+    window = 60.0 * float(builder.cfg["town_detour_min"])
+    street = mom.town_of_edge == mid
+    ends = np.unique(np.concatenate([g.u[street], g.v[street]]))
+    ends = ends[builder.reach.region[ends]]
+    if len(ends) < 2:
+        return []
+    x, y = builder.nx5070[ends], builder.ny5070[ends]
+    a, b = np.unravel_index(int(np.argmax(np.hypot(x[:, None] - x, y[:, None] - y))), (len(ends), len(ends)))
+    cum = np.concatenate([[0.0], np.cumsum(g.time_s[route.edges])])
+    nodes = np.asarray(route.nodes, dtype=np.int64)
+    arcs = np.where(route.reversed, builder.reach.ra[route.edges], builder.reach.fa[route.edges])
+    out = []
+    for s1, s2 in ((int(ends[a]), int(ends[b])), (int(ends[b]), int(ends[a]))):
+        # stay on the main street unless it has a gap
+        on_street = csr_matrix((np.where(street[builder.arc_edges[lam]], 1.0, 20.0) * G.fwd.data, G.fwd.indices,
+                                G.fwd.indptr), shape=(G.n, G.n))
+        builder.dijkstras += 1
+        through = builder._extract_path(*dijkstra(on_street, directed=True, indices=s1, return_predecessors=True),
+                                        s1, s2, ban_cost)
+        if through is None or len(through) < 2:
+            continue
+        to = builder.time_dist_to(s1, window)[nodes]
+        back = builder.time_dist_from(s2, window)[nodes]
+        for skip in (0.0, 1.0):  # weight on the time of the stretch left out
+            best, leave = np.inf, -1
+            for i in np.flatnonzero(np.isfinite(to)):
+                j = np.arange(i, int(np.searchsorted(cum, cum[i] + window, side="right")))
+                c = to[i] + float(np.min(back[j] - skip * (cum[j] - cum[i])))
+                if c < best:
+                    best, leave = c, int(i)
+            if leave < 0:
+                continue
+            path = builder._extract_path(*builder._penalized_tree(lam, int(nodes[leave]), np.zeros(g.n_edges, bool), None),
+                                         int(nodes[leave]), s1, ban_cost)
+            if path is None:
+                continue
+            path = np.concatenate([path, through[1:]])
+            new_arcs = G.arcs_between(path[:-1], path[1:])
+            used = builder.corridor_mask(path, new_arcs)
+            used[route.edges[:leave]] = True
+            dist, pred = builder._penalized_tree(lam, s2, used, (s2, int(through[-2])))
+            j = np.arange(leave, int(np.searchsorted(cum, cum[leave] + window, side="right")))
+            join = int(j[np.argmin(dist[nodes[j]] - skip * cum[j])])
+            home = builder._extract_path(dist, pred, s2, int(nodes[join]), ban_cost)
+            if home is None:
+                continue
+            all_nodes = np.concatenate([nodes[:leave], path, home[1:], nodes[join + 1:]])
+            home_arcs = G.arcs_between(home[:-1], home[1:]) if len(home) > 1 else np.zeros(0, dtype=np.int64)
+            out.append(g.make_route(all_nodes, np.concatenate([arcs[:leave], new_arcs, home_arcs, arcs[join:]])))
+            builder.built += 1
+    return out
+
+
+def _retraced(route: Route) -> tuple[int, int]:
+    """(edges driven again, U-turns)."""
+    return (len(route.edges) - len(np.unique(route.edges)),
+            int(np.sum(np.asarray(route.nodes[2:]) == np.asarray(route.nodes[:-2]))))
+
+
+def _visit_towns(builder: _LoopBuilder, lr: LoopRoute, make, history: HistoryBias | None) -> LoopRoute:
+    """Send a finished loop down the main streets of towns it only skirts or
+    crosses, best town first, as long as each change raises the rank, stays in
+    the time window and the asked direction, and adds no repeated road or
+    U-turn. `make` turns a route into a scored
+    LoopRoute, or None when it is not a valid loop."""
+    mom, cfg = builder.ctx.moments, builder.cfg
+    if mom.town_of_edge is None or not mom.is_town.any():
+        return lr
+    geo = np.asarray(lr.route.geometry, dtype=np.float64)
+    px, py, _ = _densify(*_to5070(geo[:, 0], geo[:, 1]), 200.0)
+    towns = np.flatnonzero(mom.is_town)
+    d, _ = cKDTree(np.column_stack([px, py])).query(np.column_stack([mom.x[towns], mom.y[towns]]))
+    towns = towns[(d <= 1000.0 * float(cfg["town_detour_km"])) & builder.reach.region[builder.g.u[mom.edge[towns]]]]
+    value = mom.m[towns] ** 2
+    if history is not None:
+        value = value / (1.0 + float(history.moment_penalty) * np.asarray(history.moment_strength)[towns])
+    min_t, max_t = (float(cfg[k]) * builder.reach.budget_s for k in ("min_time_frac", "max_time_frac"))
+    tol = max(float(cfg["compass_tol_deg"]), lr.off_deg or 0.0)
+    tries = 0
+    for mid in towns[np.argsort(-value, kind="stable")]:
+        if int(mid) in lr.passed:
+            continue
+        if tries >= int(cfg["town_detour_tries"]):
+            break
+        tries += 1
+        repeats, uturns = _retraced(lr.route)
+        options = []
+        for r in _through_town(builder, lr.route, int(mid)):
+            rep, ut = _retraced(r)
+            if min_t <= r.time_s <= max_t and rep <= repeats and ut <= uturns:
+                options.append(make(r, lr.uturn, f"{lr.origin} town {mid}", lr.vias))
+        options = [o for o in options if o is not None and o.tier <= lr.tier and int(mid) in o.moments
+                   and (o.off_deg is None or o.off_deg <= tol + 1e-9)]
+        best = max(options, key=lambda o: o.rank, default=None)
+        if best is not None and best.rank > lr.rank + 1e-9:
+            lr = best
+    return lr
+
+
 def loop_validity(route: Route, cfg: dict | None = None) -> dict:
     """Doubled-road share, stem length, net doubled share, and tier (1, 2, or 0=rejected)."""
     cfg = loop_config(cfg)
@@ -1658,14 +1768,10 @@ def _run_loop_pass(
     valid_loops: list[LoopRoute] = []
     anchor_mset = set(int(m) for m in anchor.moments) if anchor is not None and len(anchor.moments) else set()
 
-    for route, uturn, origin, vtuple in raw_built:
-        ek = np.asarray(route.edges, dtype=np.int64).tobytes()
-        if ek in seen_edges:
-            continue
-        seen_edges.add(ek)
+    def make(route: Route, uturn: bool, origin: str, vtuple: tuple) -> LoopRoute | None:
         val = loop_validity(route, cfg)
         if val["tier"] == 0:
-            continue
+            return None
         lr = LoopRoute(
             route=route,
             origin=origin,
@@ -1681,16 +1787,28 @@ def _run_loop_pass(
         if mode == "anchor" and anchor is not None:
             if anchor.kind == "point":
                 if int(anchor.node) not in set(int(n) for n in route.nodes):
-                    continue
+                    return None
             else:
                 if not (set(lr.passed) & anchor_mset):
-                    continue
+                    return None
         brg, far_km = loop_bearing(ctx.g, route, reach.node)
         lr.bearing = brg
         lr.direction = direction_word(brg) if brg is not None else None
         lr.far_km = far_km
         lr.rank = lr.score
-        valid_loops.append(lr)
+        if mode == "compass":
+            lr.off_deg = float(angdiff(brg, theta)) if brg is not None else 180.0
+            lr.rank = lr.score * compass_weight(lr.off_deg, cfg)
+        return lr
+
+    for route, uturn, origin, vtuple in raw_built:
+        ek = np.asarray(route.edges, dtype=np.int64).tobytes()
+        if ek in seen_edges:
+            continue
+        seen_edges.add(ek)
+        lr = make(route, uturn, origin, vtuple)
+        if lr is not None:
+            valid_loops.append(lr)
 
     kept_count = len(valid_loops)
 
@@ -1698,8 +1816,6 @@ def _run_loop_pass(
         assert req_dir is not None
         tol1 = float(cfg["compass_tol_deg"])
         tol2 = float(cfg["compass_tol_fallback_deg"])
-        for lr in valid_loops:
-            lr.off_deg = float(angdiff(lr.bearing, theta)) if lr.bearing is not None else 180.0
         acc = [lr for lr in valid_loops if lr.off_deg is not None and lr.off_deg <= tol1 + 1e-9]
         if not acc:
             acc = [lr for lr in valid_loops if lr.off_deg is not None and lr.off_deg <= tol2 + 1e-9]
@@ -1709,9 +1825,6 @@ def _run_loop_pass(
                 "no_loop_that_way",
                 f"No loop fits to the {dir_word} in {min_disp} min. Try a longer drive or another direction.",
             )
-        for lr in acc:
-            assert lr.off_deg is not None
-            lr.rank = lr.score * compass_weight(lr.off_deg, cfg)
         valid_loops = acc
         kept_count = len(valid_loops)
     elif not valid_loops:
@@ -1746,6 +1859,11 @@ def _run_loop_pass(
         )
 
     secs["select"] = round(time.monotonic() - t0, 3)
+
+    t0 = time.monotonic()
+    picks = [_visit_towns(builder, lr, make, scoring_history) for lr in picks]
+    picks.sort(key=lambda lr: (lr.tier, *sort_key(lr)))
+    secs["towns"] = round(time.monotonic() - t0, 3)
     return picks, kept_count, builder.built, builder.dijkstras, secs
 
 

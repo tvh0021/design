@@ -83,13 +83,31 @@ def test_passed_moments_by_distance_and_by_edge():
     ctx = ladder()
     g = ctx.g
     top = g.route(0, 4, edge_cost=np.array([9.0] * 4 + [1.0] * 4))
-    ids, pos = passed_moments(top, g, ctx.moments, 100.0)
+    ids, pos = passed_moments(top, g, ctx.moments, ctx.cfg)
     assert list(ids) == [0] and 5000 < pos[0] < 10000
     bottom = g.route(0, 4)
-    assert len(passed_moments(bottom, g, ctx.moments, 100.0)[0]) == 0
+    assert len(passed_moments(bottom, g, ctx.moments, ctx.cfg)[0]) == 0
     # far from the point but driving a member edge still counts
     far = Moments(**{**ctx.moments.__dict__, "x": ctx.moments.x + 1e5})
-    assert list(passed_moments(top, g, far, 100.0)[0]) == [0]
+    assert list(passed_moments(top, g, far, ctx.cfg)[0]) == [0]
+
+
+def test_town_counts_only_when_its_main_street_is_driven():
+    ctx = ladder()
+    g, mom = ctx.g, ctx.moments
+    top = g.route(0, 4, edge_cost=np.array([9.0] * 4 + [1.0] * 4))  # edges 4-7
+    x, y = _to5070([-76.94], [43.03])  # node 6, on the top road and by the lake moment
+    town = lambda members: Moments(  # noqa: E731
+        id=np.array([0, 1]), m=np.array([1.0, 0.8]), x=np.append(mom.x, x), y=np.append(mom.y, y),
+        lon=np.append(mom.lon, -76.94), lat=np.append(mom.lat, 43.03), edge=np.array([6, members[0]]),
+        type=np.array(["water", "town"], dtype=object), label=np.array(["Toy Lake", "Toyville"], dtype=object),
+        of_edge=mom.of_edge, feature=np.array(["Toy Lake", "Toyville"], dtype=object),
+        town_of_edge=np.where(np.isin(np.arange(8), members), 1, -1))
+    for members, credited in (([5, 6], [1, 0]),  # drives it all; the lake next door still counts
+                              ([5, 0, 1], [0]),  # a third of the street
+                              ([1, 2], [0])):  # passes the center without driving the street
+        ctx.moments = town(members)
+        assert score_route(ScenicRoute(top, "x"), ctx, 240, 0.2).moments == credited
 
 
 def test_credit_moments_spacing_cap_and_feature_spacing():

@@ -18,6 +18,8 @@ classes (motorway to unclassified), from unsmoothed per-edge signals:
           bridge over water with the ground >= 30 m below the deck within
           200 m; m = 0.8
   osm     OSM tourism=viewpoint within 100 m of a sample point; m = 0.7
+  town    the main street of a town center (towns.py), one row per town,
+          added after the clustering below
 
 Candidates are clustered along the same road key within 2 km (greedy:
 long water bridges first, then the best unclaimed edge takes every candidate
@@ -110,12 +112,16 @@ def read_osm_features(pbf: Path, min_water_m2: float = 1e4, pond_floor_m2: float
     landuse=basin or basin=* area of any size, or an unnamed water=pond
     under `pond_floor_m2`; tag says which; a named one of at least
     `named_min_m2` is water unless it is wastewater), river (named waterway=river
-    line, WKB), canal (named or unnamed waterway=canal line, WKB).
+    line, WKB), canal (named or unnamed waterway=canal line, WKB),
+    storefront (shops, eating places and civic buildings, see
+    towns.is_storefront; nodes and area centroids).
     Unnamed member ways inherit unambiguous waterway relation names."""
     import osmium
     import pyarrow as pa
     import shapely
     from osmium.filter import KeyFilter
+
+    from .towns import is_storefront
 
     # Relation names bridge gaps in the tags of member waterway segments.
     relation_names = {}
@@ -141,9 +147,10 @@ def read_osm_features(pbf: Path, min_water_m2: float = 1e4, pond_floor_m2: float
 
     proc = (osmium.FileProcessor(str(pbf))
             .with_locations("flex_mem")
-            .with_areas(KeyFilter("natural", "landuse", "waterway", "tourism", "water", "basin"))
+            .with_areas(KeyFilter("natural", "landuse", "waterway", "tourism", "water", "basin", "shop", "amenity",
+                                  "craft"))
             .with_filter(KeyFilter("tourism", "waterway", "natural", "highway", "place", "landuse", "water",
-                                   "basin")))
+                                   "basin", "shop", "amenity", "craft")))
     n = bad = 0
     from pyproj import Geod
 
@@ -167,6 +174,8 @@ def read_osm_features(pbf: Path, min_water_m2: float = 1e4, pond_floor_m2: float
                 pl = tags.get("place")
                 if pl in PLACE_RANK and name:
                     add("place", name, loc.lon, loc.lat, place=pl)
+                if is_storefront(tags):
+                    add("storefront", name, loc.lon, loc.lat)
             elif t == "w":
                 inherited = relation_names.get(obj.id, set())
                 if not name and len(inherited) == 1:
@@ -190,6 +199,9 @@ def read_osm_features(pbf: Path, min_water_m2: float = 1e4, pond_floor_m2: float
                     g = shapely.from_wkb(bytes.fromhex(wkbf.create_multipolygon(obj)))
                     c = g.centroid
                     add("viewpoint", name, c.x, c.y, way_id=obj.orig_id())
+                if is_storefront(tags):
+                    c = shapely.from_wkb(bytes.fromhex(wkbf.create_multipolygon(obj))).centroid
+                    add("storefront", name, c.x, c.y, way_id=obj.orig_id())
                 nat = tags.get("natural")
                 water = (nat == "water" or tags.get("landuse") in ("reservoir", "basin")
                          or tags.get("waterway") == "riverbank" or bool(tags.get("basin")))
@@ -573,6 +585,7 @@ def detect(graph_dir: Path, out_dir: Path, rasters_dir: Path, cfg: dict, log=pri
     from .graph import edges_fingerprint
     from .rasters import Grid, read_tif
     from .score import _dict_col, load_samples, lookup, project_lonlat, read_edge_signals
+    from .towns import TOWN_PLACES, built_shares, find_towns, street_weight
 
     mc = cfg["moments"]
     g30 = Grid.from_json((rasters_dir / "grid.json").read_text())
@@ -711,7 +724,6 @@ def detect(graph_dir: Path, out_dir: Path, rasters_dir: Path, cfg: dict, log=pri
     m_water[we[why > 0]] = 0.0
     m_type[:, 0] = m_water
     info["water_gate_edges"] = {WATER_DROP[k]: int((why == k).sum()) for k in range(len(WATER_DROP))}
-    del node_x, node_y
 
     # vista ------------------------------------------------------------------
     open_pt = lookup(g90, read_tif(rasters_dir / "open90.tif"), sx, sy)
@@ -859,11 +871,43 @@ def detect(graph_dir: Path, out_dir: Path, rasters_dir: Path, cfg: dict, log=pri
         "members": pa.array(members, pa.list_(pa.int32())),
         "types": pa.array([sorted({TYPES[t_edge[e]] for e in mem}) for mem in members], pa.list_(pa.string())),
     })
+    counts = {t: int(sum(1 for x in tbl.column("type").to_pylist() if x == t)) for t in TYPES}
+
+    # town centers: rows of their own, never clustered with the types above ----
+    weight = street_weight(hw, name)
+    street = weight[se] > 0
+    built, wide_dev = built_shares(rasters_dir, g30, mc)
+    ptype = np.asarray(ft.column("place").to_pylist(), dtype=object)[psel]
+    order = np.argsort(prank, kind="stable")  # the larger place names a center two places share
+    order = order[np.isin(ptype[order], TOWN_PLACES)]
+    shx, shy, _ = pts_of(["storefront"])
+    towns = find_towns(
+        sx[street], sy[street], se[street], key, weight, np.column_stack([shx, shy]),
+        [(fname[psel[k]], plx[k], ply[k], ptype[k] == "hamlet") for k in order],
+        lambda x, y: junction_density(u, v, node_x, node_y, x, y, mc["town_junction_radius_m"]),
+        lambda x, y: lookup(g30, built, x, y, fallback=0.0),
+        lambda x, y: lookup(g30, wide_dev, x, y, fallback=1.0), mc)
+    del built, wide_dev
+    if towns:
+        te = np.asarray([t["edge"] for t in towns], dtype=np.int64)
+        names = [t["name"] for t in towns]
+        troad = [name[e] or ref[e] for e in te]
+        tlon, tlat = _unproject(mx[te], my[te])
+        tbl = pa.concat_tables([tbl, pa.table({
+            "id": np.arange(len(heads), len(heads) + len(towns)), "type": ["town"] * len(towns),
+            "m": [t["m"] for t in towns], "lon": tlon, "lat": tlat, "x": mx[te], "y": my[te],
+            "edge_idx": te, "key": key[te].astype(np.int64), "road": pa.array(troad, pa.string()),
+            "feature": names, "parent_feature": names, "place": names,
+            "label": [_label(n, r_, None) for n, r_ in zip(names, troad)],
+            "n_edges": [len(t["members"]) for t in towns], "members": [t["members"] for t in towns],
+            "types": [["town"]] * len(towns),
+        }).cast(tbl.schema)])
+    counts["town"] = len(towns)
+
     from .graph import FINGERPRINT_KEY
 
     tbl = tbl.replace_schema_metadata({FINGERPRINT_KEY: fp.encode()})
-    counts = {t: int(sum(1 for x in tbl.column("type").to_pylist() if x == t)) for t in TYPES}
-    info.update(moments=int(len(heads)), by_type=counts)
+    info.update(moments=tbl.num_rows, by_type=counts)
     return filter_moments(tbl, info, log, polygon=state, edge_inside=edge_inside)
 
 

@@ -800,3 +800,41 @@ neighbouring state and stop there. Filtering runs after clustering and
 naming, removes whole clusters, and records removed labels and counts in
 `score_report.json`. Missing or invalid boundary data stops moment
 generation. The stage fingerprints the file. The road graph is unchanged.
+
+## Town centers
+
+A drive is better when it goes down a village's main street than when it
+crosses it or skirts the village. `towns.py` finds those streets and adds
+them to `moments.parquet` as moments of type `town`, one per town, after the
+other types are clustered. The other rows do not change. Settings are the
+`town_*` keys in `[moments]`.
+
+**Where the center is.** For each OSM city, town, village or hamlet node, the
+sample points of trunk to unclassified roads within 1 km compete on
+`(min(1, shops/12) + built) * (1 - 0.4 * distance/1 km) * street weight`.
+- `shops`: storefronts on the same road within 250 m. A storefront is a
+  shop, eating place or civic building in OSM (`is_storefront`; car
+  dealers, supermarkets and the like do not count), assigned to the nearest
+  street within 45 m.
+- `built`: share of NLCD medium and high intensity cells in a 270 m square.
+- street weight: 1 for trunk to secondary, 0.9 tertiary, 0.8 unclassified,
+  and 1.15 times that when the street is called Main.
+
+**What it is worth.** `m = 0.45 * min(1, shops/12) + 0.35 * built + 0.20 *
+min(1, junctions per km2 / 90)`, times a factor for the surroundings: 1 where
+at most 40 % of the land in a 6 km square is developed, falling to 0 at 80 %
+(10 % and 30 % for hamlets, because many suburbs are mapped as hamlets).
+Water is left out of the land. A center needs m of at least 0.42 and two
+storefronts, and the best one within 1 km wins. OSM shop coverage is thin in
+many villages, which is why the built share carries so much of the value.
+
+**When it counts.** The main street is the same road within 300 m either way.
+A route earns the town when it drives at least 40 % of that length
+(`town_drive_frac`). Crossing it, or passing within `moment_radius_m`, earns
+nothing. Towns have their own cap (`towns_per_hour = 2`, at least 1) and no
+spacing against other moments. With drive history on, a town counts as
+visited as far as its main street has been driven.
+
+This finds 395 centers. Known weak spots: a few suburban strips still pass
+(Chili, Penfield, Sea Breeze), and centers inside the largest cities are
+dropped on purpose.

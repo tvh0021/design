@@ -622,3 +622,23 @@ def test_features_in_reach_counts_fits_ordering_and_query():
     assert q_items[0]["name"] == "Ontario Waters"
     assert q_items[0]["fits"] is False
     assert q_items[0]["needed_min"] > 30
+
+
+def test_loop_is_sent_down_the_main_street_of_a_town_it_skirts():
+    ctx, start, coords = make_grid_ctx()
+    g, mom = ctx.g, ctx.moments
+    ends = {coords[(2, 0)], coords[(2, 1)]}
+    street = next(e for e in range(g.n_edges) if {int(g.u[e]), int(g.v[e])} == ends)
+    specs = [(int(mom.edge[k]), mom.type[k], mom.label[k], mom.m[k], mom.feature[k], mom.group[k])
+             for k in range(len(mom.id))] + [(street, "town", "Toyville", 1.0, "Toyville", "Toyville")]
+    ctx.moments = _make_moments(g, specs)
+    town = len(specs) - 1
+    ctx.moments.town_of_edge = np.where(np.arange(g.n_edges) == street, town, -1)
+    ctx.moments.of_edge[street] = -1
+    skirts = loops(ctx, start, 90.0, cfg=loop_config({"town_detour_tries": 0})).picks
+    visits = loops(ctx, start, 90.0).picks
+    assert sum(town in p.moments for p in visits) > sum(town in p.moments for p in skirts)
+    for p in visits:
+        assert DEFAULTS["min_time_frac"] * 5400 <= p.route.time_s <= DEFAULTS["max_time_frac"] * 5400
+        assert all({int(g.u[e]), int(g.v[e])} == {int(a), int(b)}
+                   for e, a, b in zip(p.edges, p.nodes[:-1], p.nodes[1:]))

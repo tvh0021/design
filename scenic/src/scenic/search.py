@@ -28,7 +28,9 @@ Steps:
      moment_pts = sum of points of distinct moments the route passes (within
                   moment_radius_m, or driving one of the moment's edges),
                   at most one per moment_spacing_km of route and
-                  moments_per_hour per hour of t0, best first
+                  moments_per_hour per hour of t0, best first; town centers
+                  count when the route drives along their main street and
+                  have their own cap, towns_per_hour
      score      = scenic_min + moment_minutes * moment_pts
    where a moment's points are m ** moment_power and the cap is at least
    moments_min_cap.
@@ -159,13 +161,14 @@ class Moments:
     of_edge: np.ndarray  # moment id per edge, -1 if none
     feature: np.ndarray | None = None  # named lake, bay, river, falls ...; None if unnamed or generic
     group: np.ndarray | None = None  # the water body a bay belongs to (parent_feature), else feature
+    town_of_edge: np.ndarray | None = None  # id of the town whose main street the edge is on, -1 if none
 
     @classmethod
     def from_table(cls, t, n_edges: int) -> "Moments":
-        of_edge = np.full(n_edges, -1, np.int32)
+        of_edge, town_of_edge = np.full(n_edges, -1, np.int32), np.full(n_edges, -1, np.int32)
         ids = t.column("id").to_numpy().astype(np.int64)
-        for i, mem in zip(ids, t.column("members").to_pylist()):
-            of_edge[np.asarray(mem, dtype=np.int64)] = int(i)
+        for i, typ, mem in zip(ids, t.column("type").to_pylist(), t.column("members").to_pylist()):
+            (town_of_edge if typ == "town" else of_edge)[np.asarray(mem, dtype=np.int64)] = int(i)
         order = np.argsort(ids)
         if not np.array_equal(ids[order], np.arange(len(ids))):
             raise ValueError("moment ids must be 0..n-1")
@@ -177,13 +180,17 @@ class Moments:
         group = named(col("parent_feature")) if "parent_feature" in t.column_names else feat
         return cls(id=ids[order], m=num("m").astype(np.float64), x=num("x"), y=num("y"), lon=num("lon"),
                    lat=num("lat"), edge=num("edge_idx").astype(np.int64), type=col("type"), label=col("label"),
-                   of_edge=of_edge, feature=feat, group=group)
+                   of_edge=of_edge, feature=feat, group=group, town_of_edge=town_of_edge)
 
     @property
     def body(self) -> np.ndarray | None:
         """The named feature for spacing and grouping: the parent water body
         of a bay (Lake George for Huddle Bay), else the feature."""
         return self.group if self.group is not None else self.feature
+
+    @property
+    def is_town(self) -> np.ndarray:
+        return np.asarray(self.type == "town", dtype=bool)
 
     @classmethod
     def empty(cls, n_edges: int) -> "Moments":
@@ -352,12 +359,15 @@ def has_spur(route: Route, radius_m: float = 150.0, min_distance_m: float = 1500
     return bool(np.any(np.linalg.norm(delta + u[:, None] * direction, axis=1) < radius_m))
 
 
-def passed_moments(route: Route, g: RoadGraph, mom: Moments, radius: float) -> tuple[np.ndarray, np.ndarray]:
+def passed_moments(route: Route, g: RoadGraph, mom: Moments, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
     """Moments the route passes (ids) and their position along it (m): the
-    route drives one of the moment's edges or comes within `radius` of its
-    point."""
+    route drives one of the moment's edges or comes within `moment_radius_m`
+    of its point. A town center asks for more: the route drives at least
+    `town_drive_frac` of its main street, so crossing it or passing near it
+    does not count."""
     from scipy.spatial import cKDTree
 
+    radius = cfg["moment_radius_m"]
     pos: dict[int, float] = {}
     e = route.edges
     if len(e) == 0 or len(mom.id) == 0:
@@ -367,10 +377,17 @@ def passed_moments(route: Route, g: RoadGraph, mom: Moments, radius: float) -> t
     for k in np.flatnonzero(hit >= 0):
         mid = int(hit[k])
         pos[mid] = min(pos.get(mid, np.inf), start[k] + 0.5 * g.length_m[e[k]])
-    geo = np.asarray(route.geometry, dtype=np.float64)
+    if mom.town_of_edge is not None:
+        on = mom.town_of_edge[e]
+        for mid in np.unique(on[on >= 0]):
+            driven = g.length_m[np.unique(e[on == mid])].sum()
+            if driven >= cfg.get("town_drive_frac", 0.4) * g.length_m[mom.town_of_edge == mid].sum():
+                k = int(np.flatnonzero(on == mid)[0])
+                pos[int(mid)] = start[k] + 0.5 * g.length_m[e[k]]
+    geo =np.asarray(route.geometry, dtype=np.float64)
     if len(geo) >= 2:
         x, y = _to5070(geo[:, 0], geo[:, 1])
-        sel = np.flatnonzero((mom.x >= x.min() - radius) & (mom.x <= x.max() + radius)
+        sel = np.flatnonzero(~mom.is_town & (mom.x >= x.min() - radius) & (mom.x <= x.max() + radius)
                              & (mom.y >= y.min() - radius) & (mom.y <= y.max() + radius))
         if len(sel):
             px, py, s = _densify(x, y, radius / 4)
@@ -408,6 +425,21 @@ def moment_cap(cfg: dict, t0: float) -> int:
     return max(int(cfg.get("moments_min_cap", 1)), int(np.floor(cfg["moments_per_hour"] * t0 / 3600)))
 
 
+def credit_passed(ids: np.ndarray, pos: np.ndarray, m: np.ndarray, mom: Moments, cfg: dict,
+                  t0: float) -> np.ndarray:
+    """The passed moments that earn credit, in route order; `m` is the value
+    per id. Town centers are capped apart from the rest and need no spacing
+    from them, so a lakefront village earns both its lake and its main street."""
+    town = mom.is_town[ids]
+    take = []
+    for sel, spacing_km, cap in ((~town, cfg["moment_spacing_km"], moment_cap(cfg, t0)),
+                                 (town, 0.0, max(1, int(cfg.get("towns_per_hour", 2.0) * t0 / 3600)))):
+        feat = mom.body[ids[sel]] if mom.body is not None else None
+        take.append(credit_moments(ids[sel], pos[sel], m[sel], spacing_km * 1000, cap, feat,
+                                   cfg.get("feature_spacing_km", 0.0) * 1000))
+    return ids[np.isin(ids, np.concatenate(take))]
+
+
 def moment_points(m: np.ndarray, cfg: dict) -> float:
     """Points for credited moments: sum of m ** moment_power. A power above 1
     pays a strong moment (m = 1) in full and a marginal one (m = 0.5) a
@@ -439,14 +471,9 @@ def score_route(
     sr.ratio = sr.route.time_s / t0
     sr.scenic_min = float(np.sum(t * np.maximum(0.0, ctx.S[e] - s_fast)) / 60)
     sr.mean_S = float(np.sum(t * ctx.S[e]) / max(t.sum(), 1e-9))
-    ids, pos = passed_moments(sr.route, ctx.g, ctx.moments, cfg["moment_radius_m"])
-    cap = moment_cap(cfg, t0)
-    body = ctx.moments.body
-    feat = body[ids] if body is not None else None
-    spacing_m = cfg["moment_spacing_km"] * 1000
-    feat_spacing_m = cfg.get("feature_spacing_km", 0.0) * 1000
+    ids, pos = passed_moments(sr.route, ctx.g, ctx.moments, cfg)
     if not _history_active(history, ctx):
-        cred = credit_moments(ids, pos, ctx.moments.m[ids], spacing_m, cap, feat, feat_spacing_m)
+        cred = credit_passed(ids, pos, ctx.moments.m[ids], ctx.moments, cfg, t0)
         sr.passed = [int(i) for i in ids]
         sr.moments = [int(i) for i in cred]
         sr.moment_pts = moment_points(ctx.moments.m[cred], cfg)
@@ -455,7 +482,7 @@ def score_route(
         return sr
 
     assert history is not None
-    raw_cred = credit_moments(ids, pos, ctx.moments.m[ids], spacing_m, cap, feat, feat_spacing_m)
+    raw_cred = credit_passed(ids, pos, ctx.moments.m[ids], ctx.moments, cfg, t0)
     raw_moment_pts = moment_points(ctx.moments.m[raw_cred], cfg)
     raw_score = sr.scenic_min + cfg["moment_minutes"] * raw_moment_pts
 
@@ -467,7 +494,7 @@ def score_route(
 
     q_ids = 1.0 / (1.0 + M * H_m[ids]) if len(ids) else np.zeros(0, dtype=np.float64)
     eff_m = ctx.moments.m[ids] * (q_ids ** (1.0 / p)) if (len(ids) and p > 0.0) else ctx.moments.m[ids]
-    cred = credit_moments(ids, pos, eff_m, spacing_m, cap, feat, feat_spacing_m)
+    cred = credit_passed(ids, pos, eff_m, ctx.moments, cfg, t0)
     sr.passed = [int(i) for i in ids]
     sr.moments = [int(i) for i in cred]
     if len(cred):
@@ -744,7 +771,7 @@ def search(
     t1 = time.monotonic()
     fa, ra = edge_arcs(g)
     t_arc = g.time_s[g.arc_edge]
-    on_fast = set(passed_moments(fast, g, mom, cfg["moment_radius_m"])[0].tolist())
+    on_fast = set(passed_moments(fast, g, mom, cfg)[0].tolist())
     feat = mom.body if mom.body is not None else np.full(len(mom.id), None, dtype=object)
     fast_feats = {feat[i] for i in on_fast} - {None}
     dA_r, dB_r = T.tree(src)[0], T.tree(dst, reverse=True)[0]
@@ -812,7 +839,7 @@ def search(
             have = {v[3] for v in seq}
             base = rv if rv is not None else rt
             if base is not None:
-                have |= set(passed_moments(base, g, mom, cfg["moment_radius_m"])[0].tolist())
+                have |= set(passed_moments(base, g, mom, cfg)[0].tolist())
             all_arcs = np.asarray(cand, dtype=np.int64).reshape(-1, 4)
             have_f = {feat[i] for i in have} - {None}
             all_arcs = all_arcs[~np.isin(all_arcs[:, 3], list(have))
@@ -1074,7 +1101,7 @@ def plot_routes(ctx: Context, res: SearchResult, path: Path, title: str | None =
         lines.append(f"    {mom.type[i]} {mom.m[i]:.2f}  ({who})")
     side.text(0, 0.80, "\n".join(lines[:60]), va="top", ha="left", fontsize=7.5, family="monospace", color=_INK)
     fig.text(0.25 / fig_w, 0.15 / fig_h, "Thin grey: motorway to secondary roads. Wide grey band: fastest route. "
-             "Dots: credited moments (water, vista, gorge, OSM viewpoint).", fontsize=8, color=_INK2)
+             "Dots: credited moments (water, vista, gorge, OSM viewpoint, town center).", fontsize=8, color=_INK2)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, facecolor=_SURFACE)
