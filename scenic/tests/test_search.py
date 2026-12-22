@@ -110,6 +110,23 @@ def test_town_counts_only_when_its_main_street_is_driven():
         assert score_route(ScenicRoute(top, "x"), ctx, 240, 0.2).moments == credited
 
 
+def test_town_does_not_hide_the_lake_it_is_named_after():
+    ctx = ladder()
+    mom = ctx.moments
+    ctx.S = np.full(8, 0.5)  # only a via search reaches the lake
+    ctx.cfg["alt_rounds"] = 0
+    x, y = _to5070([-76.94], [43.00])
+    names = np.array(["Toy Lake", "Toy Lake"], dtype=object)
+    ctx.moments = Moments(
+        id=np.array([0, 1]), m=np.array([1.0, 0.5]), x=np.append(mom.x, x), y=np.append(mom.y, y),
+        lon=np.append(mom.lon, -76.94), lat=np.append(mom.lat, 43.00), edge=np.array([6, 1]),
+        type=np.array(["water", "town"], dtype=object), label=names, of_edge=mom.of_edge, feature=names,
+        town_of_edge=np.array([-1, 1, 1, -1, -1, -1, -1, -1]))
+    res = search(ctx, latlon(ctx.g, 0), latlon(ctx.g, 4))
+    assert res.fastest.moments == [1]
+    assert res.picks[1.30].moments == [0]
+
+
 def test_credit_moments_spacing_cap_and_feature_spacing():
     ids = np.array([10, 11, 12, 13])
     pos = np.array([0.0, 1000.0, 5000.0, 9000.0])

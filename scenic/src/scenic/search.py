@@ -772,7 +772,10 @@ def search(
     fa, ra = edge_arcs(g)
     t_arc = g.time_s[g.arc_edge]
     on_fast = set(passed_moments(fast, g, mom, cfg)[0].tolist())
-    feat = mom.body if mom.body is not None else np.full(len(mom.id), None, dtype=object)
+    # a town and the lake it is named after are different features
+    feat = np.full(len(mom.id), None, dtype=object)
+    if mom.body is not None:
+        feat[:] = [f"town {b}" if t and b is not None else b for b, t in zip(mom.body, mom.is_town)]
     fast_feats = {feat[i] for i in on_fast} - {None}
     dA_r, dB_r = T.tree(src)[0], T.tree(dst, reverse=True)[0]
     m_by_id = mom.m ** float(cfg.get("moment_power", 1.0))

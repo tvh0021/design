@@ -1198,7 +1198,7 @@ def _visit_towns(builder: _LoopBuilder, lr: LoopRoute, make, history: HistoryBia
         value = value / (1.0 + float(history.moment_penalty) * np.asarray(history.moment_strength)[towns])
     min_t, max_t = (float(cfg[k]) * builder.reach.budget_s for k in ("min_time_frac", "max_time_frac"))
     tol = max(float(cfg["compass_tol_deg"]), lr.off_deg or 0.0)
-    tries = 0
+    tries, origin, visited = 0, lr.origin, []
     for mid in towns[np.argsort(-value, kind="stable")]:
         if int(mid) in lr.passed:
             continue
@@ -1210,12 +1210,15 @@ def _visit_towns(builder: _LoopBuilder, lr: LoopRoute, make, history: HistoryBia
         for r in _through_town(builder, lr.route, int(mid)):
             rep, ut = _retraced(r)
             if min_t <= r.time_s <= max_t and rep <= repeats and ut <= uturns:
-                options.append(make(r, lr.uturn, f"{lr.origin} town {mid}", lr.vias))
+                options.append(make(r, lr.uturn, origin, lr.vias))
         options = [o for o in options if o is not None and o.tier <= lr.tier and int(mid) in o.moments
                    and (o.off_deg is None or o.off_deg <= tol + 1e-9)]
         best = max(options, key=lambda o: o.rank, default=None)
         if best is not None and best.rank > lr.rank + 1e-9:
             lr = best
+            # a later detour can cut out an earlier town
+            visited = [m for m in [*visited, int(mid)] if m in lr.moments]
+    lr.origin = " ".join([origin, *(f"town {m}" for m in visited)])
     return lr
 
 
