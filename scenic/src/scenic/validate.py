@@ -542,12 +542,14 @@ def v2_contrast(g, S, L, excluded, refs, names, mlon, mlat, items: list[dict], c
 def v5_moments(mom, cfg: dict, samples=None) -> dict:
     """Hand-named moments must lie within radius_m of a detected moment's
     point; hand-named non-moments must not. The distance to the nearest
-    sample point of a moment's member edges is reported alongside."""
+    sample point of a moment's member edges is reported alongside. Town
+    centers are left out: the lists are about scenery."""
     from scipy.spatial import cKDTree
 
     from .score import project_lonlat
 
-    tree = cKDTree(np.column_stack([mom.x, mom.y])) if len(mom.id) else None
+    scenery = np.flatnonzero(~mom.is_town)
+    tree = cKDTree(np.column_stack([mom.x, mom.y])[scenery]) if len(scenery) else None
     mtree = None
     if samples is not None:
         sx, sy, se = samples
@@ -562,6 +564,7 @@ def v5_moments(mom, cfg: dict, samples=None) -> dict:
             row = {"label": it["label"]}
             if tree is not None:
                 d, i = tree.query([x[0], y[0]])
+                i = scenery[i]
                 row.update(dist_m=round(float(d)), hit=bool(d <= cfg["radius_m"]),
                            nearest=f"{mom.type[i]} {mom.m[i]:.2f}: {mom.label[i]}")
             else:

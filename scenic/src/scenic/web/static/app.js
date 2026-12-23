@@ -15,7 +15,8 @@
   const ROLE_COLORS = ["#6b6b6b", "#0072B2", "#E69F00", "#CC79A7"];
   const S_COLORS = ["#ffffcc", "#a1dab4", "#41b6c4", "#2c7fb8", "#253494"]; // YlGnBu, light = low S
   const S_WORDS = ["bottom fifth", "second fifth", "middle fifth", "fourth fifth", "top fifth"];
-  const MOMENT_NAMES = { water: "Water", vista: "Vista", gorge: "Gorge or cliff", osm: "Mapped viewpoint or landmark" };
+  const MOMENT_NAMES = { water: "Water", vista: "Vista", gorge: "Gorge or cliff", osm: "Mapped viewpoint or landmark",
+    town: "Town center" };
   const COORD_RE = /^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/;
   const HOME_KEY = "scenic.home"; // {lat, lon, label}; generic so a loop mode can start from it too
   const UNITS_KEY = "scenic.units"; // "mi" | "km"

@@ -83,13 +83,48 @@ def test_passed_moments_by_distance_and_by_edge():
     ctx = ladder()
     g = ctx.g
     top = g.route(0, 4, edge_cost=np.array([9.0] * 4 + [1.0] * 4))
-    ids, pos = passed_moments(top, g, ctx.moments, 100.0)
+    ids, pos = passed_moments(top, g, ctx.moments, ctx.cfg)
     assert list(ids) == [0] and 5000 < pos[0] < 10000
     bottom = g.route(0, 4)
-    assert len(passed_moments(bottom, g, ctx.moments, 100.0)[0]) == 0
+    assert len(passed_moments(bottom, g, ctx.moments, ctx.cfg)[0]) == 0
     # far from the point but driving a member edge still counts
     far = Moments(**{**ctx.moments.__dict__, "x": ctx.moments.x + 1e5})
-    assert list(passed_moments(top, g, far, 100.0)[0]) == [0]
+    assert list(passed_moments(top, g, far, ctx.cfg)[0]) == [0]
+
+
+def test_town_counts_only_when_its_main_street_is_driven():
+    ctx = ladder()
+    g, mom = ctx.g, ctx.moments
+    top = g.route(0, 4, edge_cost=np.array([9.0] * 4 + [1.0] * 4))  # edges 4-7
+    x, y = _to5070([-76.94], [43.03])  # node 6, on the top road and by the lake moment
+    town = lambda members: Moments(  # noqa: E731
+        id=np.array([0, 1]), m=np.array([1.0, 0.8]), x=np.append(mom.x, x), y=np.append(mom.y, y),
+        lon=np.append(mom.lon, -76.94), lat=np.append(mom.lat, 43.03), edge=np.array([6, members[0]]),
+        type=np.array(["water", "town"], dtype=object), label=np.array(["Toy Lake", "Toyville"], dtype=object),
+        of_edge=mom.of_edge, feature=np.array(["Toy Lake", "Toyville"], dtype=object),
+        town_of_edge=np.where(np.isin(np.arange(8), members), 1, -1))
+    for members, credited in (([5, 6], [1, 0]),  # drives it all; the lake next door still counts
+                              ([5, 0, 1], [0]),  # a third of the street
+                              ([1, 2], [0])):  # passes the center without driving the street
+        ctx.moments = town(members)
+        assert score_route(ScenicRoute(top, "x"), ctx, 240, 0.2).moments == credited
+
+
+def test_town_does_not_hide_the_lake_it_is_named_after():
+    ctx = ladder()
+    mom = ctx.moments
+    ctx.S = np.full(8, 0.5)  # only a via search reaches the lake
+    ctx.cfg["alt_rounds"] = 0
+    x, y = _to5070([-76.94], [43.00])
+    names = np.array(["Toy Lake", "Toy Lake"], dtype=object)
+    ctx.moments = Moments(
+        id=np.array([0, 1]), m=np.array([1.0, 0.5]), x=np.append(mom.x, x), y=np.append(mom.y, y),
+        lon=np.append(mom.lon, -76.94), lat=np.append(mom.lat, 43.00), edge=np.array([6, 1]),
+        type=np.array(["water", "town"], dtype=object), label=names, of_edge=mom.of_edge, feature=names,
+        town_of_edge=np.array([-1, 1, 1, -1, -1, -1, -1, -1]))
+    res = search(ctx, latlon(ctx.g, 0), latlon(ctx.g, 4))
+    assert res.fastest.moments == [1]
+    assert res.picks[1.30].moments == [0]
 
 
 def test_credit_moments_spacing_cap_and_feature_spacing():
@@ -399,3 +434,21 @@ def test_choose_picks_fastest_fallback_does_not_block_overlap():
     assert shared == {1.50: 1.30}
     picks, shared = choose_picks([F], [1.15, 1.30, 1.50], length, 0.8, 0.85)
     assert all(picks[b] is F for b in picks) and shared == {1.30: 1.15, 1.50: 1.15}
+
+
+def test_cost_graph_lazy_reverse_and_bounded_trees():
+    from scenic.search import CostGraph
+
+    n = CostGraph.MAX_TREES + 4
+    g = RoadGraph(np.linspace(-77.0, -76.9, n), np.full(n, 43.0),
+                  np.arange(n - 1), np.arange(1, n), np.zeros(n - 1, bool),
+                  np.ones(n - 1), np.full(n - 1, 100.0))
+    cg = CostGraph(g, np.arange(len(g.arc_tail), dtype=np.int32), g.time_s)
+    assert cg._rev is None
+    for i in range(n):
+        cg.tree(i)
+    assert len(cg._trees) == CostGraph.MAX_TREES
+    assert cg._rev is None
+    d_rev, pred_rev = cg.tree(n - 1, reverse=True)
+    assert cg._rev is not None and pred_rev is None and d_rev[0] == pytest.approx(n - 1)
+
