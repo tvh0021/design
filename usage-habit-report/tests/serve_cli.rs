@@ -27,6 +27,7 @@ fn start(tmp: &Path) -> Server {
         .args(["serve", "--port", "0", "--no-open"])
         .env("XDG_CONFIG_HOME", tmp.join("config"))
         .env("HOME", tmp)
+        .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
         .env("USAGE_HABIT_REPORT_OFFLINE", "1")
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

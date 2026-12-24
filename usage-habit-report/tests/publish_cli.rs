@@ -49,6 +49,7 @@ fn cli(tmp: &Path, args: &[&str]) -> Output {
         .args(["--no-scan", "--offline"])
         .args(args)
         .env("HOME", tmp.join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
         .env("XDG_CONFIG_HOME", tmp.join("config"))
         .output()
         .unwrap()
@@ -339,6 +340,7 @@ fn serve_skips_publish_or_warns_and_still_starts() {
                 "0",
             ])
             .env("HOME", tmp.path().join("home"))
+            .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
             .env("XDG_CONFIG_HOME", tmp.path().join("config"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -429,6 +431,7 @@ fn publish_catches_up_and_no_scan_preserves_store() {
         .args(["--offline", "publish", "--no-push", "--out"])
         .arg(out)
         .env("HOME", &home)
+        .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
         .env("CODEX_HOME", home.join(".codex"))
         .env("XDG_CONFIG_HOME", tmp.path().join("config"))
         .output()
@@ -487,6 +490,7 @@ fn allowlisted_project_publishes_with_config_override_and_no_push() {
         .arg(tmp.path().join("usage.db"))
         .args(["--no-scan", "--offline", "publish", "--no-push"])
         .env("HOME", tmp.path().join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
         .env("XDG_CONFIG_HOME", tmp.path().join("config"))
         .env("USAGE_HABIT_REPORT_CONFIG", &config)
         .output()
@@ -605,6 +609,7 @@ fn serve_first_line_and_stderr(tmp: &Path, out: &Path) -> String {
             "0",
         ])
         .env("HOME", tmp.join("home"))
+        .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
         .env("XDG_CONFIG_HOME", tmp.join("config"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

@@ -158,6 +158,17 @@ pub struct Subscription {
     pub plans: Vec<PlanValue>,
 }
 
+/// How finely a report may resolve time. A public export is `Coarse`: no
+/// figure in it depends on a time of day, on the day a tool was first used,
+/// or on the day a plan began or ended, so none of those can be worked back
+/// out of the printed numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Detail {
+    #[default]
+    Exact,
+    Coarse,
+}
+
 /// A plan line with its span in epoch ms and its place among the tiers.
 struct Seat {
     plan: Plan,
@@ -172,6 +183,7 @@ impl Seat {
         self.from_ms <= ts && ts < self.until_ms
     }
 
+    /// How long the plan ran within `[a, b)`.
     fn overlap(&self, a: i64, b: i64) -> i64 {
         (self.until_ms.min(b) - self.from_ms.max(a)).max(0)
     }
@@ -213,6 +225,7 @@ impl Plans {
         tool: &str,
         subscriptions: &BTreeMap<String, Vec<Plan>>,
         tz: &impl TimeZone,
+        detail: Detail,
     ) -> Result<Self> {
         let mut known: BTreeSet<String> = BTreeSet::new();
         for sql in [
@@ -231,7 +244,34 @@ impl Plans {
             .filter(|l| !l.is_empty())
             .cloned()
             .unwrap_or_else(|| vec![default_subscription(tool)]);
-        Ok(Self::new(list, known, tz))
+        let plans = Self::new(list, known, tz);
+        Ok(match detail {
+            Detail::Exact => plans,
+            Detail::Coarse => plans.coarse(tz),
+        })
+    }
+
+    /// The same plans with every start and end on a month boundary (see
+    /// `coarse_spans`). Everything a report asks of a plan then answers by
+    /// month: its price, the use it covers, the readings it owns and whether
+    /// it is current. A reading taken in the month of a change is therefore
+    /// counted under the plan the month is given to.
+    fn coarse(mut self, tz: &impl TimeZone) -> Self {
+        let spans: Vec<_> = self.seats.iter().map(|s| (s.plan.from, s.plan.until)).collect();
+        let starts = |wm: WeekMonth| week_month_start(wm).and_then(|d| d.and_hms_opt(0, 0, 0));
+        // The first of the calendar month names the month when printed.
+        let named = |(y, m): WeekMonth| {
+            chrono::NaiveDate::from_ymd_opt(y, m, 1).and_then(|d| d.and_hms_opt(0, 0, 0))
+        };
+        for (s, (from, until)) in self.seats.iter_mut().zip(coarse_spans(&spans)) {
+            s.from_ms = from.and_then(starts).map_or(i64::MIN, |t| local_ms(t, tz));
+            s.until_ms = until.and_then(starts).map_or(i64::MAX, |t| local_ms(t, tz));
+            // The dates a page prints are the counted ones too: an end on
+            // the last day of a month would otherwise read apart from one
+            // a day later, next to a plan that began that next month.
+            (s.plan.from, s.plan.until) = (from.and_then(named), until.and_then(named));
+        }
+        self
     }
 
     fn new(list: Vec<Plan>, known_raw: BTreeSet<String>, tz: &impl TimeZone) -> Self {
@@ -722,6 +762,11 @@ pub struct Pace {
     /// Plan lines with a list price that ran any of those days, so a plan
     /// retired within them is counted with the price it adds.
     pub plans: i64,
+    /// The months ("2026-11") holding the plan starts and ends that fall
+    /// inside those days, as the report counts them. For the page's
+    /// footnote; not part of the JSON.
+    #[serde(skip)]
+    pub changes: Vec<String>,
 }
 
 /// How much of a weekly window one full session window uses, read from
@@ -823,6 +868,7 @@ pub struct ValueReport {
 // ---------------------------------------------------------------------------
 // Inputs
 
+#[derive(Clone)]
 struct Sample {
     ts_ms: i64,
     used_percent: f64,
@@ -959,8 +1005,8 @@ impl Data {
         &self.reqs[lo..hi.max(lo)]
     }
 
-    /// The costliest model over the last `PACE_DAYS` days, else all time.
-    fn reference_model(&self, now_ms: i64) -> Option<u32> {
+    /// The costliest model over `(from_ms, now_ms]`, else all time.
+    fn reference_model(&self, from_ms: i64, now_ms: i64) -> Option<u32> {
         let costliest = |reqs: &[Req]| {
             let mut by: HashMap<u32, f64> = HashMap::new();
             for r in reqs {
@@ -971,8 +1017,7 @@ impl Data {
                 .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
                 .map(|(m, _)| m)
         };
-        costliest(self.between(now_ms - PACE_DAYS * DAY_MS, now_ms))
-            .or_else(|| costliest(&self.reqs))
+        costliest(self.between(from_ms, now_ms)).or_else(|| costliest(&self.reqs))
     }
 
     fn price_at(&mut self, price: &Price) {
@@ -1364,8 +1409,53 @@ fn is_funded(funded: &Funded, r: &Req) -> bool {
         .is_some_and(|s| in_spans(r.ts, s))
 }
 
+/// How far a reading's reset time may sit from "one full window after the
+/// reading" and still mark a window nobody has opened.
+const UNSTARTED_TOLERANCE_MS: i64 = 2 * 60_000;
+
+/// A reading of a window that has not started: nothing used, and a reset time
+/// one full window after the reading itself. Providers report an idle window
+/// this way, so the reset time moves with the clock instead of naming a window.
+fn unstarted(s: &Sample, window_len_ms: i64) -> bool {
+    !s.rejected
+        && s.used_percent <= 0.0
+        && s.resets_at_ms
+            .is_some_and(|r| (r - s.ts_ms - window_len_ms).abs() <= UNSTARTED_TOLERANCE_MS)
+}
+
+/// The readings a coarse report counts, which must not show how a window
+/// sat across the end of a week.
+///
+/// A weekly window is left out until it has closed, and then taken whole. A
+/// five-hour window belongs to the week it opened in and is read only to the
+/// end of that week, so it is counted once, in one week, with one peak, in
+/// every report made afterwards. Counted at its close instead, a window
+/// opened on the last evening of a week would turn up a week later, beside
+/// a week that might hold no use at all.
+fn settled(samples: &[Sample], window_len_ms: i64, now_ms: i64, tz: &impl TimeZone) -> Vec<Sample> {
+    samples
+        .iter()
+        .filter(|s| {
+            s.resets_at_ms.is_none_or(|reset| {
+                if by_opening(Detail::Coarse, window_len_ms) {
+                    week_close(s.ts_ms, tz) < reset - window_len_ms
+                } else {
+                    reset <= now_ms
+                }
+            })
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether a window is placed in time by its opening, not its close.
+fn by_opening(detail: Detail, window_len_ms: i64) -> bool {
+    detail == Detail::Exact || window_len_ms <= SESSION_WINDOW_MS
+}
+
 /// One account's closed window instances, from its readings (in time order)
-/// and its mid-window resets.
+/// and its mid-window resets. Windows that were only ever read while idle
+/// (see [`unstarted`]) are not instances and are left out.
 fn window_peaks(
     samples: &[Sample],
     window_len_ms: i64,
@@ -1394,6 +1484,16 @@ fn window_peaks(
         }
     }
     by_reset.retain(|w| w.0 <= now_ms);
+    // An idle window is reported as "0 % used, resets one window from now", so
+    // every reading taken while idle names a later reset time. Those are not
+    // window instances: drop any whose readings all look like that.
+    by_reset.retain(|w| {
+        samples.iter().any(|s| {
+            s.resets_at_ms
+                .is_some_and(|r| (r - w.0).abs() <= RESET_TOLERANCE_MS)
+                && !unstarted(s, window_len_ms)
+        })
+    });
     for w in &mut by_reset {
         w.3 = resets
             .iter()
@@ -1409,6 +1509,7 @@ fn utilization(
     window_len_ms: i64,
     resets: usize,
     tz: &impl TimeZone,
+    detail: Detail,
 ) -> Option<Utilization> {
     if by_reset.is_empty() {
         return None;
@@ -1442,10 +1543,14 @@ fn utilization(
     }
     let mut months: BTreeMap<String, Vec<&WindowPeak>> = BTreeMap::new();
     for w in by_reset {
-        months
-            .entry(month_key(w.0 - window_len_ms, tz))
-            .or_default()
-            .push(w);
+        // A coarse report places a weekly window by its close, the moment it
+        // enters the report, so no window joins a month already shown.
+        let at = if by_opening(detail, window_len_ms) {
+            w.0 - window_len_ms
+        } else {
+            w.0
+        };
+        months.entry(detail.month_key(at, tz)).or_default().push(w);
     }
     Some(Utilization {
         windows,
@@ -1493,10 +1598,17 @@ pub fn limit_bands(
     since_ms: Option<i64>,
     now_ms: i64,
     tz: &impl TimeZone,
+    detail: Detail,
 ) -> Result<Vec<LimitBands>> {
+    // A coarse report is made as of the close of a day: a window that reset
+    // by then has closed.
+    let closed_by = match detail {
+        Detail::Exact => now_ms,
+        Detail::Coarse => day_end(now_ms, tz),
+    };
     let mut readings = Vec::new();
     for tool in tools {
-        let plans = Plans::load(conn, tool, subscriptions, tz)?;
+        let plans = Plans::load(conn, tool, subscriptions, tz, detail)?;
         readings.push(Readings::load(conn, tool, &plans)?);
     }
     let mut out = Vec::new();
@@ -1508,13 +1620,30 @@ pub fn limit_bands(
                 if *w != window || !pool.is_empty() {
                     continue;
                 }
-                let from = since_ms.map_or(0, |t| samples.partition_point(|s| s.ts_ms < t));
-                let samples = &samples[from..];
-                let r = mid_window_resets(samples);
+                if detail == Detail::Exact {
+                    let from = since_ms.map_or(0, |t| samples.partition_point(|s| s.ts_ms < t));
+                    let samples = &samples[from..];
+                    let r = mid_window_resets(samples);
+                    resets += r.len();
+                    peaks.extend(window_peaks(samples, len, &r, closed_by));
+                    continue;
+                }
+                // A coarse page counts the windows placed inside its span
+                // (see `settled`), each from all of its readings. Cutting the
+                // readings at the start of the span would count a window on
+                // one page and not on another.
+                let samples = settled(samples, len, now_ms, tz);
+                let r = mid_window_resets(&samples);
                 resets += r.len();
-                peaks.extend(window_peaks(samples, len, &r, now_ms));
+                let opening = by_opening(detail, len);
+                let lead = if opening { len } else { 0 };
+                let mut counted = window_peaks(&samples, len, &r, closed_by + lead);
+                if let Some(t) = since_ms {
+                    counted.retain(|w| w.0 - lead >= t);
+                }
+                peaks.extend(counted);
             }
-            if let Some(u) = utilization(&peaks, len, resets, tz) {
+            if let Some(u) = utilization(&peaks, len, resets, tz, detail) {
                 out.push(LimitBands {
                     tool: (*tool).to_owned(),
                     window: window.to_owned(),
@@ -1700,13 +1829,6 @@ fn in_spans(ts: i64, spans: &[(i64, i64)]) -> bool {
 // ---------------------------------------------------------------------------
 // Windows and months
 
-fn month_key(ms: i64, tz: &impl TimeZone) -> String {
-    tz.timestamp_millis_opt(ms)
-        .single()
-        .map(|t| format!("{:04}-{:02}", t.year(), t.month()))
-        .unwrap_or_default()
-}
-
 /// Start and end (epoch ms) of the local calendar month "YYYY-MM".
 fn month_bounds(key: &str, tz: &impl TimeZone) -> Option<(i64, i64)> {
     let (y, m) = key.split_once('-')?;
@@ -1715,6 +1837,153 @@ fn month_bounds(key: &str, tz: &impl TimeZone) -> Option<(i64, i64)> {
     let start = tz.with_ymd_and_hms(y, m, 1, 0, 0, 0).earliest()?;
     let end = tz.with_ymd_and_hms(ny, nm, 1, 0, 0, 0).earliest()?;
     Some((start.timestamp_millis(), end.timestamp_millis()))
+}
+
+/// A month as a coarse report counts it: the whole local weeks, Monday to
+/// Sunday, that have most of their days in the calendar month (those whose
+/// Thursday falls in it), so four or five weeks. Every public period is then
+/// made of whole weeks, and a month's total is the sum of its weeks.
+type WeekMonth = (i32, u32);
+
+/// The week-month holding the day `d`.
+fn week_month_of(d: chrono::NaiveDate) -> WeekMonth {
+    let thursday = d
+        .checked_sub_days(chrono::Days::new(d.weekday().num_days_from_monday() as u64))
+        .and_then(|monday| monday.checked_add_days(chrono::Days::new(3)))
+        .unwrap_or(d);
+    (thursday.year(), thursday.month())
+}
+
+/// The Monday a week-month begins on.
+fn week_month_start((y, m): WeekMonth) -> Option<chrono::NaiveDate> {
+    let first = chrono::NaiveDate::from_ymd_opt(y, m, 1)?;
+    let to_thursday = (3 + 7 - first.weekday().num_days_from_monday()) % 7;
+    first
+        .checked_add_days(chrono::Days::new(to_thursday as u64))?
+        .checked_sub_days(chrono::Days::new(3))
+}
+
+fn month_after((y, m): WeekMonth) -> WeekMonth {
+    if m == 12 { (y + 1, 1) } else { (y, m + 1) }
+}
+
+impl Detail {
+    /// (year, month) of the month `ms` counts in: its calendar month, or
+    /// for a coarse report its week-month.
+    pub fn month_of(self, ms: i64, tz: &impl TimeZone) -> Option<(i32, u32)> {
+        let t = tz.timestamp_millis_opt(ms).single()?;
+        Some(match self {
+            Detail::Exact => (t.year(), t.month()),
+            Detail::Coarse => week_month_of(t.date_naive()),
+        })
+    }
+
+    /// "2026-11" for `month_of`.
+    pub fn month_key(self, ms: i64, tz: &impl TimeZone) -> String {
+        self.month_of(ms, tz)
+            .map(|(y, m)| format!("{y:04}-{m:02}"))
+            .unwrap_or_default()
+    }
+
+    /// Start and end (epoch ms) of the month "YYYY-MM" as `month_of` counts it.
+    pub fn month_bounds(self, key: &str, tz: &impl TimeZone) -> Option<(i64, i64)> {
+        match self {
+            Detail::Exact => month_bounds(key, tz),
+            Detail::Coarse => {
+                let (y, m) = key.split_once('-')?;
+                let month: WeekMonth = (y.parse().ok()?, m.parse().ok()?);
+                let at = |wm| Some(local_ms(week_month_start(wm)?.and_hms_opt(0, 0, 0)?, tz));
+                Some((at(month)?, at(month_after(month))?))
+            }
+        }
+    }
+}
+
+/// Plan spans as a coarse report counts them: in whole months (week-months,
+/// see `WeekMonth`), so the day a plan began or ended cannot be read from a
+/// price, a multiple or which plan is called current. A plan counts from the
+/// start of the month it began in. It counts through the end of the month it
+/// ended in, unless another plan began in that month: then the change counts
+/// from the start of that month and the ending plan stops there. A plan that
+/// would be left with no time at all keeps its whole last month. An open
+/// start or end stays open. Each span is (first month, month after the last).
+pub fn coarse_spans(
+    spans: &[(Option<NaiveDateTime>, Option<NaiveDateTime>)],
+) -> Vec<(Option<WeekMonth>, Option<WeekMonth>)> {
+    // A plan is placed by the calendar month of its dates, and that month
+    // then runs as its whole weeks: a plan that ends on the 30th belongs to
+    // that month even where the 30th falls in a week of the next.
+    let month = |t: NaiveDateTime| (t.year(), t.month());
+    spans
+        .iter()
+        .enumerate()
+        .map(|(i, &(from, until))| {
+            let a = from.map(month);
+            let b = until.map(|u| {
+                // The month of the last moment the plan ran.
+                let last = month(u - chrono::Duration::milliseconds(1));
+                let handed_on = spans
+                    .iter()
+                    .enumerate()
+                    .any(|(j, s)| j != i && s.0.is_some_and(|f| month(f) == last));
+                if handed_on && a.is_none_or(|a| a < last) {
+                    last
+                } else {
+                    month_after(last)
+                }
+            });
+            (a, b)
+        })
+        .collect()
+}
+
+/// The last millisecond before the local week (Monday to Sunday) holding
+/// `ms` began. A public export is made as of this moment: it holds whole
+/// weeks only, and is the same on every day of the week it is made in.
+pub fn week_close(ms: i64, tz: &impl TimeZone) -> i64 {
+    tz.timestamp_millis_opt(ms)
+        .single()
+        .and_then(|t| {
+            let d = t.date_naive();
+            d.checked_sub_days(chrono::Days::new(d.weekday().num_days_from_monday() as u64))
+        })
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map_or(ms, |t| local_ms(t, tz) - 1)
+}
+
+/// `days` before `now_ms`. A moment that closes a local day (the "now" of a
+/// public export, see `week_close`) steps back by calendar days and closes a
+/// day again, whatever clock change lies between: a step of 24 hours would
+/// land an hour off, and a window cut there would hold an hour that a
+/// calendar month beside it does not. Any other moment steps by 24 hours.
+pub fn days_back(now_ms: i64, days: i64, tz: &impl TimeZone) -> i64 {
+    let plain = now_ms - days * DAY_MS;
+    if !closes_day(now_ms, tz) {
+        return plain;
+    }
+    let Some(end) = tz.timestamp_millis_opt(now_ms + 1).single() else {
+        return plain;
+    };
+    end.date_naive()
+        .checked_sub_days(chrono::Days::new(days.max(0) as u64))
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map_or(plain, |t| local_ms(t, tz) - 1)
+}
+
+/// `ms` is the last millisecond of a local day.
+pub fn closes_day(ms: i64, tz: &impl TimeZone) -> bool {
+    tz.timestamp_millis_opt(ms + 1)
+        .single()
+        .is_some_and(|t| t.time() == chrono::NaiveTime::MIN)
+}
+
+/// The end of the local day holding `ms`: the next local midnight.
+fn day_end(ms: i64, tz: &impl TimeZone) -> i64 {
+    tz.timestamp_millis_opt(ms)
+        .single()
+        .and_then(|t| t.date_naive().succ_opt())
+        .and_then(|d| d.and_hms_opt(0, 0, 0))
+        .map_or(ms, |t| local_ms(t, tz))
 }
 
 fn median(sorted: &[f64]) -> f64 {
@@ -1767,6 +2036,7 @@ fn window_estimate(
     data: &Data,
     now_ms: i64,
     tz: &impl TimeZone,
+    detail: Detail,
 ) -> (WindowEstimate, Vec<(String, Vec<i64>)>) {
     let len = window_ms(spec.window);
     let streams = readings.of(spec.tier, spec.window, spec.pool.unwrap_or(""));
@@ -1783,6 +2053,14 @@ fn window_estimate(
     let mut reset_count = 0;
     for &(account, samples) in &streams {
         let scope = scope_of(account);
+        let kept: Vec<Sample>;
+        let samples = match detail {
+            Detail::Exact => samples,
+            Detail::Coarse => {
+                kept = settled(samples, len, now_ms, tz);
+                &kept
+            }
+        };
         for (start, end, from, to, readings) in runs_of(samples, len) {
             let rise = to - from;
             if rise < MIN_RISE_PERCENT {
@@ -1807,7 +2085,18 @@ fn window_estimate(
             {
                 model_costs.entry(m).or_default().push(cost);
             }
-            let month = by_month.entry(month_key(start, tz)).or_default();
+            // A weekly window is placed by its close when coarse, as in
+            // `utilization`.
+            let at = if by_opening(detail, len) {
+                start
+            } else {
+                samples
+                    .iter()
+                    .filter(|s| s.ts_ms >= start && s.ts_ms <= end)
+                    .find_map(|s| s.resets_at_ms)
+                    .unwrap_or(start)
+            };
+            let month = by_month.entry(detail.month_key(at, tz)).or_default();
             month.0.push(per_window.clone());
             for r in reqs.iter().filter(|r| scope.covers(r)) {
                 month.1.add(r);
@@ -1828,7 +2117,14 @@ fn window_estimate(
         }
         let r = mid_window_resets(samples);
         reset_count += r.len();
-        peaks.extend(window_peaks(samples, len, &r, now_ms));
+        // A five-hour window open at the end of a coarse report is counted
+        // as it stood then.
+        let lead = if detail == Detail::Coarse && by_opening(detail, len) {
+            len
+        } else {
+            0
+        };
+        peaks.extend(window_peaks(samples, len, &r, now_ms + lead));
         resets.push((account.to_owned(), r));
     }
     let qualifying = runs.len() as i64;
@@ -1918,7 +2214,7 @@ fn window_estimate(
         })
         .collect();
     latest_by_seat.sort_by_key(|l| l.seat.unwrap_or(i64::MAX));
-    let utilization = utilization(&peaks, len, reset_count, tz);
+    let utilization = utilization(&peaks, len, reset_count, tz, detail);
     (
         WindowEstimate {
             plan: plans.tiers[spec.tier].0.clone(),
@@ -1984,11 +2280,12 @@ fn months(
     funded: &Funded,
     now_ms: i64,
     tz: &impl TimeZone,
+    detail: Detail,
 ) -> Vec<MonthValue> {
     // (usage, credit-funded cost, plan-covered use not paid with credits)
     let mut by_month: BTreeMap<String, (Acc, Option<f64>, Covered)> = BTreeMap::new();
     for r in &data.reqs {
-        let m = by_month.entry(month_key(r.ts, tz)).or_default();
+        let m = by_month.entry(detail.month_key(r.ts, tz)).or_default();
         m.0.add(r);
         if is_funded(funded, r) {
             *m.1.get_or_insert(0.0) += r.cost.unwrap_or(0.0);
@@ -1996,18 +2293,32 @@ fn months(
             m.2.add(r);
         }
     }
-    let current = month_key(now_ms, tz);
+    let current = detail.month_key(now_ms, tz);
     let first_key = by_month.keys().next().cloned();
     let first_ts = data.reqs.first().map_or(now_ms, |r| r.ts);
+    let coarse = detail == Detail::Coarse;
+    // A coarse month counts whole days, from its first to the end of the day
+    // the report is made as of (the close of the last full week): the exact
+    // span would give the first request and the time of the report.
+    let through = if coarse { day_end(now_ms, tz) } else { now_ms };
     by_month
         .into_iter()
         .map(|(month, (acc, funded_cost, plan_cost))| {
-            let complete = month != current && Some(&month) != first_key.as_ref();
-            let bounds = month_bounds(&month, tz);
+            let bounds = detail.month_bounds(&month, tz);
+            // A coarse report can close exactly on the end of its month.
+            let ended = coarse && bounds.is_some_and(|b| through >= b.1);
+            let complete = (month != current || ended) && Some(&month) != first_key.as_ref();
+            // Calendar days when coarse: a clock change inside the month
+            // would otherwise leave both an hour off a whole number.
+            let whole = |d: f64| if coarse { d.round() } else { d };
             let (days_covered, days) = match bounds {
                 Some((start, end)) => (
-                    (end.min(now_ms) - start.max(first_ts)).max(0) as f64 / DAY_MS as f64,
-                    (end - start) as f64 / DAY_MS as f64,
+                    whole(
+                        (end.min(through) - if coarse { start } else { start.max(first_ts) })
+                            .max(0) as f64
+                            / DAY_MS as f64,
+                    ),
+                    whole((end - start) as f64 / DAY_MS as f64),
                 ),
                 None => (0.0, MONTH_DAYS),
             };
@@ -2065,29 +2376,62 @@ impl Covered {
     }
 }
 
-fn pace(data: &Data, plans: &Plans, funded: &Funded, now_ms: i64) -> Option<Pace> {
+fn pace(
+    data: &Data,
+    plans: &Plans,
+    funded: &Funded,
+    now_ms: i64,
+    tz: &impl TimeZone,
+    detail: Detail,
+) -> Option<Pace> {
     let first = data.reqs.first()?.ts;
-    let from = first.max(now_ms - PACE_DAYS * DAY_MS);
-    let days = (now_ms - from) as f64 / DAY_MS as f64;
+    let coarse = detail == Detail::Coarse;
+    // A coarse pace always spans the full days: a span cut to the first
+    // request would give that moment away, as cost over monthly cost.
+    // It also runs in whole days, to the end of the report's day, so the
+    // weight of a plan in the price does not give the time of the report.
+    let to = if coarse { day_end(now_ms, tz) } else { now_ms };
+    let from = if coarse {
+        days_back(to - 1, PACE_DAYS, tz) + 1
+    } else {
+        first.max(now_ms - PACE_DAYS * DAY_MS)
+    };
+    // Calendar days when coarse: a clock change makes one 23 or 25 hours.
+    let days = if coarse {
+        PACE_DAYS as f64
+    } else {
+        (to - from) as f64 / DAY_MS as f64
+    };
     if days < 2.0 {
         return None;
     }
-    let (mut covered, mut priced) = (Covered::default(), false);
+    let (mut covered, mut priced, mut any) = (Covered::default(), false, false);
     for r in data.between(from - 1, now_ms) {
+        any = true;
         if !is_funded(funded, r) {
             covered.add(r);
             priced |= r.cost.is_some();
         }
     }
-    let cost = covered.cost(priced);
+    // No requests at all in the span is $0 of use, not an unknown cost: a
+    // plan paid for and left idle still counts in the combined price.
+    let cost = covered.cost(priced || !any);
     let monthly = cost.map(|c| c / days * MONTH_DAYS);
-    let (price, paid) = plans.price_over(from, now_ms);
+    let (price, paid) = plans.price_over(from, to);
     let priced_plans = plans
         .seats
         .iter()
-        .filter(|s| s.plan.monthly_usd.is_some_and(|p| p > 0.0) && s.overlap(from, now_ms) > 0)
+        .filter(|s| s.plan.monthly_usd.is_some_and(|p| p > 0.0) && s.overlap(from, to) > 0)
         .count() as i64;
+    let changes: BTreeSet<String> = plans
+        .seats
+        .iter()
+        .flat_map(|s| [s.from_ms, s.until_ms])
+        .filter(|at| from < *at && *at < to)
+        .map(|at| detail.month_key(at, tz))
+        .collect();
     Some(Pace {
+        changes: changes.into_iter().collect(),
         days,
         monthly_cost_usd: monthly,
         multiple: match (monthly, price) {
@@ -2108,6 +2452,18 @@ pub fn report(
     now_ms: i64,
     tz: &impl TimeZone,
 ) -> Result<ValueReport> {
+    report_at(conn, subscriptions, rates, now_ms, tz, Detail::Exact)
+}
+
+/// `report` at a chosen `Detail`.
+pub fn report_at(
+    conn: &Connection,
+    subscriptions: &BTreeMap<String, Vec<Plan>>,
+    rates: Option<&RatesFile>,
+    now_ms: i64,
+    tz: &impl TimeZone,
+    detail: Detail,
+) -> Result<ValueReport> {
     let mut tools: BTreeSet<String> = BTreeSet::new();
     for sql in [
         "SELECT DISTINCT tool FROM requests",
@@ -2127,7 +2483,7 @@ pub fn report(
     ordered.sort_by_key(|t| crate::serve::data::tool_order(t));
     let mut out = Vec::new();
     for tool in ordered {
-        out.push(tool_value(conn, &tool, subscriptions, rates, now_ms, tz)?);
+        out.push(tool_value(conn, &tool, subscriptions, rates, now_ms, tz, detail)?);
     }
     let sum = |f: &dyn Fn(&ToolValue) -> Option<f64>| {
         out.iter()
@@ -2182,10 +2538,20 @@ fn tool_value(
     rates: Option<&RatesFile>,
     now_ms: i64,
     tz: &impl TimeZone,
+    detail: Detail,
 ) -> Result<ToolValue> {
-    let plans = Plans::load(conn, tool, subscriptions, tz)?;
+    let plans = Plans::load(conn, tool, subscriptions, tz, detail)?;
     let mut data = Data::load(conn, tool, &plans)?;
-    let reference = data.reference_model(now_ms).and_then(|m| {
+    // The span the pace covers: calendar days when coarse, so that a clock
+    // change does not leave an hour of the first day out.
+    let recent = match detail {
+        Detail::Exact => (now_ms - PACE_DAYS * DAY_MS, now_ms),
+        Detail::Coarse => {
+            let to = day_end(now_ms, tz);
+            (days_back(to - 1, PACE_DAYS, tz) + 1, to)
+        }
+    };
+    let reference = data.reference_model(recent.0, recent.1).and_then(|m| {
         let name = data.models[m as usize].clone();
         Some((name.clone(), rates?.lookup(&name).price?))
     });
@@ -2301,7 +2667,7 @@ fn tool_value(
     let mut windows = Vec::new();
     let mut resets: HashMap<String, Vec<i64>> = HashMap::new();
     for spec in &specs {
-        let (w, r) = window_estimate(spec, &plans, &readings, &data, now_ms, tz);
+        let (w, r) = window_estimate(spec, &plans, &readings, &data, now_ms, tz, detail);
         if spec.pool.is_none() {
             for (account, r) in r {
                 resets.entry(account).or_default().extend(r);
@@ -2317,7 +2683,7 @@ fn tool_value(
         Some((c, spans)) => (Some(c), spans),
         None => (None, Funded::new()),
     };
-    let months = months(&data, &plans, &funded, now_ms, tz);
+    let months = months(&data, &plans, &funded, now_ms, tz, detail);
     let complete_months = months.iter().filter(|m| m.complete).count();
     let mean_monthly_cost_usd = mean_of(
         months
@@ -2341,7 +2707,7 @@ fn tool_value(
         reference_model: reference.map(|r| r.0),
         first_request: data.reqs.first().map(|r| rfc3339(r.ts)),
         last_request: data.reqs.last().map(|r| rfc3339(r.ts)),
-        pace: pace(&data, &plans, &funded, now_ms),
+        pace: pace(&data, &plans, &funded, now_ms, tz, detail),
         credits,
         session_shares,
         months,
@@ -3948,7 +4314,9 @@ mod tests {
             f.contains("codex credits, 2026-06-09 to 2026-06-09: "),
             "{f}"
         );
-        assert!(f.contains("codex limits: 1 of 2 5-hour windows hit 100 %, 1 reset early; the rest peaked at 0 % on average."), "{f}");
+        // The reading after the bought reset says "0 %, resets in five hours":
+        // a window nobody has used yet, so it is not counted as one.
+        assert!(f.contains("codex limits: 1 of 1 5-hour windows hit 100 %, 1 reset early."), "{f}");
         assert!(f.contains("30 paid for 1 requests at a full window"), "{f}");
     }
 
@@ -4780,5 +5148,238 @@ antigravity = 19.99 \"Ended Plan\" account={ended} until=2026-11-10"
             .unwrap();
         assert_eq!(gem.seats, 1);
         assert!((gem.per_window.as_ref().unwrap().estimated_cost_usd.unwrap() - 40.0).abs() < 1e-6);
+    }
+
+    /// A seat sampled every ten minutes while idle reports "0 %, resets in five
+    /// hours" each time, so the reset time moves with the clock. Those readings
+    /// are not window instances: one week holds at most 34 five-hour windows a
+    /// seat, whatever the sampling rate.
+    #[test]
+    fn idle_readings_with_a_rolling_reset_are_not_counted_as_windows() {
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let week = 7 * 24 * HOUR;
+        let now = 1_795_000_000_000i64;
+        let t0 = now - week;
+        let (a, b) = ("aaaaaaaaaaaa", "bbbbbbbbbbbb");
+        let mut sql = String::new();
+        for (seat, busy_every) in [(a, 40), (b, 56)] {
+            // 1,008 samples a seat, ten minutes apart.
+            let mut open: Option<(i64, f64)> = None;
+            for i in 0..1008i64 {
+                let ts = t0 + i * 600_000;
+                if i % busy_every == 3 {
+                    open = Some((ts + 5 * HOUR, 0.0));
+                }
+                let (pct, reset) = match &mut open {
+                    Some((reset, _)) if ts >= *reset => {
+                        open = None;
+                        (0.0, ts + 5 * HOUR)
+                    }
+                    Some((reset, pct)) => {
+                        *pct = (*pct + 9.0).min(100.0);
+                        (*pct, *reset)
+                    }
+                    None => (0.0, ts + 5 * HOUR),
+                };
+                sql.push_str(&format!(
+                    "INSERT INTO live_limits VALUES ('codex', '{seat}', '', 'session', {ts}, {pct}, {reset});"
+                ));
+            }
+            // The weekly window is idle for the first two days, then opens.
+            for i in 0..1008i64 {
+                let ts = t0 + i * 600_000;
+                let (pct, reset) = if i < 288 {
+                    (0.0, ts + week)
+                } else {
+                    (12.0, t0 + 288 * 600_000 + week)
+                };
+                sql.push_str(&format!(
+                    "INSERT INTO live_limits VALUES ('codex', '{seat}', '', 'weekly', {ts}, {pct}, {reset});"
+                ));
+            }
+        }
+        store.conn.execute_batch(&sql).unwrap();
+        let subs = crate::config::parse(&format!(
+            "[subscriptions]\ncodex = 20 \"ChatGPT Plus\" account={a}\ncodex = 20 \"ChatGPT Plus\" account={b}"
+        ))
+        .unwrap()
+        .subscriptions;
+        let bands = limit_bands(&store.conn, &["codex"], &subs, Some(t0), now, &Utc, Detail::Exact).unwrap();
+        let session = bands.iter().find(|b| b.window == "session").unwrap();
+        // Seat a opens a window every 400 minutes and seat b every 560: 26 and
+        // 18 over the week, less those still open at `now`.
+        assert!(
+            (40..=44).contains(&session.windows),
+            "{} five-hour windows",
+            session.windows
+        );
+        assert!(session.windows <= 2 * 34);
+        assert_eq!(session.bands.iter().sum::<i64>(), session.windows);
+        assert_eq!(session.bands[0], 0, "no window is an idle reading");
+        // The weekly windows are still open, so none has closed.
+        assert!(bands.iter().all(|b| b.window != "weekly"));
+    }
+
+    /// What a public export is built from: its figures stay the same when
+    /// the report runs at another hour of the day, when a plan changed on
+    /// another day of the same month, and when the tool was first used on
+    /// another day, so none of the three can be worked back out of them.
+    #[test]
+    fn a_coarse_report_does_not_move_with_the_hour_the_first_use_or_a_plan_day() {
+        let ms = |d: u32, h: u32, m: u32| {
+            Utc.with_ymd_and_hms(2026, 12, d, h, m, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let store_from = |first_day: u32| {
+            let store = crate::store::Store::open_in_memory().unwrap();
+            let mut sql = String::from(
+                "INSERT INTO sources (id, tool, path) VALUES (1, 'codex', '/l1');
+                 INSERT INTO sessions (tool, session_id) VALUES ('codex', 'a');",
+            );
+            for (k, ts) in [(0, ms(first_day, 1, 0)), (1, ms(20, 9, 30))] {
+                sql.push_str(&format!(
+                    "INSERT INTO requests (tool, request_key, session_id, source_id, ts_ms, model, input_tokens, output_tokens, cost_usd)
+                     VALUES ('codex', 'r{k}', 'a', 1, {ts}, 'm', 100, 0, 14.0);"
+                ));
+            }
+            store.conn.execute_batch(&sql).unwrap();
+            store
+        };
+        let subs = |day: &str| {
+            crate::config::parse(&format!(
+                "[subscriptions]\ncodex = 20 \"P1\" until=2026-12-{day}\ncodex = 200 \"P2\" from=2026-12-{day}"
+            ))
+            .unwrap()
+            .subscriptions
+        };
+        let codex = |store: &crate::store::Store, day: &str, now: i64, detail: Detail| {
+            let r = report_at(&store.conn, &subs(day), None, now, &Utc, detail).unwrap();
+            let t = r.tools.into_iter().find(|t| t.tool == "codex").unwrap();
+            (t.pace.unwrap(), t.months)
+        };
+        let store = store_from(12);
+        let (pace, months) = codex(&store, "09", ms(23, 16, 56), Detail::Coarse);
+        // $28 over a full 28 days, though the first request is 12 days back.
+        assert_eq!(pace.days, 28.0);
+        assert!((pace.monthly_cost_usd.unwrap() - MONTH_DAYS).abs() < 1e-9);
+        // Both plans count from the start of December, which as whole weeks
+        // is Monday 30 Nov to Sunday 3 Jan: 4 days of P1 from 26 Nov, then
+        // 24 of P2 to the end of the 23rd.
+        assert!((pace.price_usd.unwrap() - (20.0 * 4.0 + 200.0 * 24.0) / 28.0).abs() < 1e-9);
+        let dec = months.last().unwrap();
+        assert_eq!((dec.days_covered, dec.price_usd), (24.0, Some(200.0)));
+        assert!((dec.projected_cost_usd.unwrap() - 28.0 * 35.0 / 24.0).abs() < 1e-9);
+        // Another hour of the same day, another plan day, another first day.
+        assert_eq!(codex(&store, "09", ms(23, 3, 5), Detail::Coarse), (pace.clone(), months.clone()));
+        assert_eq!(codex(&store, "17", ms(23, 16, 56), Detail::Coarse), (pace.clone(), months.clone()));
+        assert_eq!(codex(&store_from(4), "09", ms(23, 16, 56), Detail::Coarse), (pace, months));
+        // The exact report does move, which is why it stays private.
+        let (exact, exact_months) = codex(&store, "09", ms(23, 16, 56), Detail::Exact);
+        assert!(exact.days < 12.0 && exact_months.last().unwrap().days_covered < 12.0);
+    }
+
+    /// The day of a plan's start or end within its month moves nothing in a
+    /// coarse report: not the use the plan covers, not a month's price when
+    /// the plan ends on the last day rather than an earlier one, and not
+    /// which plan is current when a change is dated later this month.
+    #[test]
+    fn a_coarse_report_reads_a_window_only_inside_its_own_week() {
+        let at = |d: u32, h: u32, m: u32| {
+            Utc.with_ymd_and_hms(2026, 12, d, h, m, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let reading = |ts: i64, pct: f64, reset: i64| Sample {
+            ts_ms: ts,
+            used_percent: pct,
+            resets_at_ms: Some(reset),
+            rejected: false,
+            live: false,
+        };
+        // 20 Dec 2026 is the last day of a week. A five-hour window opened
+        // that evening runs into the next week.
+        let now = at(20, 23, 59) + 59_999;
+        let session = [
+            reading(at(20, 14, 0), 30.0, at(20, 19, 0)),
+            reading(at(20, 22, 30), 20.0, at(21, 3, 0)),
+            reading(at(21, 0, 30), 90.0, at(21, 3, 0)),
+        ];
+        // It is counted in the week it opened in, as it stood when that
+        // week ended, in this report and in every later one.
+        for now in [now, now + 7 * DAY_MS] {
+            let kept = settled(&session, SESSION_WINDOW_MS, now, &Utc);
+            let seen: Vec<f64> = kept.iter().map(|s| s.used_percent).collect();
+            assert_eq!(seen, [30.0, 20.0]);
+            let peaks = window_peaks(&kept, SESSION_WINDOW_MS, &[], now + SESSION_WINDOW_MS);
+            assert_eq!(peaks.len(), 2);
+        }
+        // A weekly window is left out until it has closed, then taken whole.
+        let weekly = [
+            reading(at(18, 9, 0), 40.0, at(23, 9, 0)),
+            reading(at(22, 9, 0), 70.0, at(23, 9, 0)),
+        ];
+        assert!(settled(&weekly, WEEKLY_WINDOW_MS, now, &Utc).is_empty());
+        assert_eq!(settled(&weekly, WEEKLY_WINDOW_MS, now + 7 * DAY_MS, &Utc).len(), 2);
+    }
+
+    #[test]
+    fn a_coarse_report_places_every_use_of_a_plan_by_month() {
+        let at = |m: u32, d: u32| {
+            Utc.with_ymd_and_hms(2026, m, d, 12, 0, 0)
+                .unwrap()
+                .timestamp_millis()
+        };
+        let store = crate::store::Store::open_in_memory().unwrap();
+        let mut sql = String::from(
+            "INSERT INTO sources (id, tool, path) VALUES (1, 'codex', '/l1');
+             INSERT INTO sessions (tool, session_id) VALUES ('codex', 'a');",
+        );
+        for (k, ts) in [at(10, 3), at(10, 18), at(10, 29), at(12, 5)].into_iter().enumerate() {
+            sql.push_str(&format!(
+                "INSERT INTO requests (tool, request_key, session_id, source_id, ts_ms, model, input_tokens, output_tokens, cost_usd)
+                 VALUES ('codex', 'r{k}', 'a', 1, {ts}, 'm', 100, 0, 10.0);"
+            ));
+        }
+        store.conn.execute_batch(&sql).unwrap();
+        let tool = |cfg: &str, detail: Detail| {
+            let subs = crate::config::parse(&format!("[subscriptions]\n{cfg}"))
+                .unwrap()
+                .subscriptions;
+            let r = report_at(&store.conn, &subs, None, at(12, 23), &Utc, detail).unwrap();
+            let t = r.tools.into_iter().find(|t| t.tool == "codex").unwrap();
+            let current: Vec<bool> = t.subscription.plans.iter().map(|p| p.active).collect();
+            (t.months, t.pace, t.subscription.monthly_usd, current)
+        };
+        let october = |months: &[MonthValue]| {
+            let m = months.iter().find(|m| m.month == "2026-10").unwrap();
+            (m.price_usd, m.multiple)
+        };
+        // A start part-way through October covers all of October's use.
+        let began = tool("codex = 20 \"P1\" from=2026-10-13", Detail::Coarse);
+        assert_eq!(began, tool("codex = 20 \"P1\" from=2026-10-20", Detail::Coarse));
+        assert_eq!(october(&began.0), (Some(20.0), Some(1.5)));
+        let exact = |day: u32| {
+            october(&tool(&format!("codex = 20 \"P1\" from=2026-10-{day}"), Detail::Exact).0)
+        };
+        assert_ne!(exact(13), exact(20));
+        // An end counts through its month, on the last day as on any other.
+        let ended = tool("codex = 20 \"P1\" until=2026-10-20", Detail::Coarse);
+        assert_eq!(ended, tool("codex = 20 \"P1\" until=2026-10-31", Detail::Coarse));
+        assert_eq!(october(&ended.0), (Some(20.0), Some(1.5)));
+        // A change dated after the report, in its month, is already current.
+        let two = |a: &str, b: &str| {
+            tool(
+                &format!("codex = 20 \"P1\" until=2026-12-{a}\ncodex = 200 \"P2\" from=2026-12-{b}"),
+                Detail::Coarse,
+            )
+        };
+        let later = two("27", "28");
+        assert_eq!(later, two("01", "02"));
+        assert_eq!((later.2, later.3.clone()), (Some(200.0), vec![false, true]));
+        assert_eq!(later.1.unwrap().changes, vec!["2026-12".to_string()]);
+        // A plan that ends later this month with nothing after it still runs.
+        let open = tool("codex = 20 \"P1\" until=2026-12-28", Detail::Coarse);
+        assert_eq!((open.2, open.3), (Some(20.0), vec![true]));
     }
 }

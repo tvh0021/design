@@ -21,6 +21,7 @@ fn command(tmp: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("XDG_CONFIG_HOME", tmp.join("config"))
         .env("HOME", tmp) // keep the real harness and T3 folders out
+        .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
         .env_remove("CODEX_HOME")
         .env("USAGE_HABIT_REPORT_OFFLINE", "1");
     c

@@ -53,8 +53,9 @@ jobs:
           # Maps for Wanderers: static demo of preset scenic routes and Finger Lakes loops
           mkdir -p _site/wanderers
           cp -r scenic/site/. _site/wanderers/
-          # The site root is an index page linking to both tools
-          cp site/index.html _site/index.html
+          rm -f _site/wanderers/.maps-for-wanderers-demo   # the build's own marker, not part of the page
+          # The site root is the Projects page with its stylesheet, script and images
+          cp -r site/. _site/
 
       - name: Upload Pages Artifact
         uses: actions/upload-pages-artifact@v5

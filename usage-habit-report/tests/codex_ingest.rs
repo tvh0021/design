@@ -437,6 +437,7 @@ fn cli_scan_reports_codex() {
             .args(args)
             .env("XDG_CONFIG_HOME", tmp.path().join("config"))
             .env("HOME", tmp.path()) // keep other harnesses' default folders out
+            .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
             .output()
             .unwrap();
         assert!(

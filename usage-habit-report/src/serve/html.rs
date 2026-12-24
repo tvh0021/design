@@ -14,7 +14,14 @@ use crate::query::Tokens;
 use std::fmt::Write;
 
 pub const CSS: &str = include_str!("../../assets/dashboard.css");
+/// Styles of the private activity map; public pages never carry them.
+pub const ACTIVITY_CSS: &str = include_str!("../../assets/activity.css");
+/// Applies a stored light or dark choice before the first paint.
+const THEME_JS: &str = "try{var t=localStorage.getItem('usage-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}";
+/// Scroll and sort enhancements shared by every page.
 pub const JS: &str = include_str!("../../assets/dashboard.js");
+/// Readout and keyboard movement for the private activity map.
+pub const ACTIVITY_JS: &str = include_str!("../../assets/activity.js");
 
 /// Public pages link to generated files and explicitly public repositories.
 #[derive(Debug, Clone, Default)]
@@ -60,7 +67,9 @@ pub struct Page {
     /// "28 May 2026"
     pub first_label: Option<String>,
     pub facts: StoreFacts,
-    pub heatmap: Heatmap,
+    /// Weekday-by-hour activity. `None` on public pages: the snapshot holds
+    /// nothing finer than a week (see `privacy::habit_check`).
+    pub heatmap: Option<Heatmap>,
     pub totals: Totals,
     pub models: ModelMatrix,
     pub agents: AgentsReport,
@@ -70,6 +79,12 @@ pub struct Page {
     pub sessions: SessionLists,
     pub spend: Spend,
     pub spend_totals: super::data::SpendTotals,
+    /// The last twelve whole weeks, whatever the window: the headline
+    /// sparkline, and the cost chart of the one-week window.
+    pub spend_context: Spend,
+    /// API value over plan list price at the last 28 days' pace. Set on the
+    /// four-week window only, where the pace and the window cover the same days.
+    pub multiple: Option<f64>,
     pub limit_bands: Vec<crate::value::LimitBands>,
     /// Shown in the footer when a rates file names its fetch time.
     pub rates_fetched_at: Option<String>,
@@ -183,24 +198,63 @@ pub(super) fn nice_step(peak: f64, intervals: usize) -> f64 {
     (mult * mag).max(1.0)
 }
 
-/// Shared editorial masthead across Usage habits and Subscription value.
-pub(super) fn masthead(usage_href: &str, value_href: &str, on_value: bool) -> String {
-    let brand_svg = "<svg viewBox=\"0 0 40 28\" role=\"img\" aria-label=\"AI usage report\">\
-        <rect x=\"0\" y=\"19\" width=\"5\" height=\"8\" rx=\"1.5\" fill=\"var(--h1)\"/>\
-        <rect x=\"7\" y=\"11\" width=\"5\" height=\"16\" rx=\"1.5\" fill=\"var(--h2)\"/>\
-        <rect x=\"14\" y=\"3\" width=\"5\" height=\"24\" rx=\"1.5\" fill=\"var(--h3)\"/>\
-        <rect x=\"21\" y=\"13\" width=\"5\" height=\"14\" rx=\"1.5\" fill=\"var(--h4)\"/>\
-        <rect x=\"28\" y=\"6\" width=\"5\" height=\"21\" rx=\"1.5\" fill=\"var(--h5)\"/>\
-        <rect x=\"35\" y=\"17\" width=\"5\" height=\"10\" rx=\"1.5\" fill=\"var(--h1)\"/>\
+/// Document head shared by both pages. Public pages open dark, to match the
+/// site that links to them; private pages follow the system setting. A stored
+/// choice from the theme button wins on either.
+pub(super) fn head(title: &str, description: &str, audience: &Audience) -> String {
+    let public = audience.is_public();
+    let mut s = String::with_capacity(48 * 1024);
+    let _ = write!(
+        s,
+        "<!doctype html>\n<html lang=\"en\"{}>\n<head>\n<meta charset=\"utf-8\">\n",
+        if public { " data-theme=\"dark\"" } else { "" }
+    );
+    s.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    let _ = writeln!(
+        s,
+        "<meta name=\"color-scheme\" content=\"{}\">",
+        if public { "dark light" } else { "light dark" }
+    );
+    s.push_str("<meta name=\"referrer\" content=\"no-referrer\">\n");
+    let _ = writeln!(s, "<meta name=\"description\" content=\"{}\">", esc(description));
+    let _ = write!(s, "<title>{}</title>\n<script>{THEME_JS}</script>\n<style>\n", esc(title));
+    s.push_str(CSS);
+    if !public {
+        s.push_str(ACTIVITY_CSS);
+    }
+    s.push_str("</style>\n</head>\n<body>\n");
+    s
+}
+
+/// Shared masthead across Usage habits and Subscription value. The public
+/// snapshot links back to the site's Projects page, one folder up.
+pub(super) fn masthead(
+    usage_href: &str,
+    value_href: &str,
+    on_value: bool,
+    audience: &Audience,
+) -> String {
+    let brand_svg = "<svg viewBox=\"0 0 40 28\" aria-hidden=\"true\">\
+        <rect x=\"0\" y=\"19\" width=\"5\" height=\"8\" rx=\"1.5\" opacity=\".35\"/>\
+        <rect x=\"7\" y=\"11\" width=\"5\" height=\"16\" rx=\"1.5\" opacity=\".55\"/>\
+        <rect x=\"14\" y=\"3\" width=\"5\" height=\"24\" rx=\"1.5\"/>\
+        <rect x=\"21\" y=\"13\" width=\"5\" height=\"14\" rx=\"1.5\" opacity=\".7\"/>\
+        <rect x=\"28\" y=\"6\" width=\"5\" height=\"21\" rx=\"1.5\" opacity=\".85\"/>\
+        <rect x=\"35\" y=\"17\" width=\"5\" height=\"10\" rx=\"1.5\" opacity=\".35\"/>\
         </svg>";
     let usage_cur = if on_value { "" } else { " aria-current=\"page\"" };
     let value_cur = if on_value { " aria-current=\"page\"" } else { "" };
+    let back = if audience.is_public() {
+        "<a class=\"back\" href=\"../\">Back to Projects</a>"
+    } else {
+        ""
+    };
     format!(
-        "<header class=\"flex mast\"><div class=\"brand\">{brand_svg}<span>AI usage report</span></div>\
+        "<header class=\"flex mast\"><div class=\"brand\">{brand_svg}<span>AI usage report</span>{back}</div>\
         <nav aria-label=\"Page\"><div class=\"seg\">\
         <a href=\"{usage_href}\"{usage_cur}>Usage habits</a>\
         <a href=\"{value_href}\"{value_cur}>Subscription value</a>\
-        </div></nav></header>\n"
+        </div><button type=\"button\" class=\"theme-btn\" data-theme-toggle hidden>Light theme</button></nav></header>\n"
     )
 }
 
@@ -285,39 +339,129 @@ fn controls(p: &Page) -> String {
     s
 }
 
-/// Executive KPI strip + proportional multi-tool cost rail at the top of the page.
+/// "last 4 weeks": the window as the headline labels say it.
+fn window_span(w: Window) -> &'static str {
+    match w {
+        Window::OneWeek => "last week",
+        Window::FourWeeks => "last 4 weeks",
+        Window::TwelveWeeks => "last 12 weeks",
+        Window::All => "all time",
+    }
+}
+
+/// The cost series beside the headline figure: one point a week for the last
+/// twelve weeks with the window's own weeks drawn strong, or one point a
+/// month for all time. Never finer than a week.
+fn cost_sparkline(p: &Page) -> String {
+    let (series, own, what): (&Spend, usize, &str) = match p.window {
+        Window::All => (&p.spend, usize::MAX, "month"),
+        Window::OneWeek => (&p.spend_context, 1, "week"),
+        Window::FourWeeks => (&p.spend_context, 4, "week"),
+        Window::TwelveWeeks => (&p.spend_context, 12, "week"),
+    };
+    let first = series.periods.len().saturating_sub(STACK_MAX_PERIODS);
+    let pts: Vec<(&str, f64)> = series.periods[first..]
+        .iter()
+        .map(|per| {
+            (
+                per.label.as_str(),
+                per.cells.iter().map(|c| c.0.unwrap_or(0.0)).sum::<f64>(),
+            )
+        })
+        .collect();
+    let peak = pts.iter().map(|p| p.1).fold(0.0, f64::max);
+    if pts.len() < 2 || peak <= 0.0 {
+        return String::new();
+    }
+    let (w, h, pad) = (208.0, 52.0, 5.0);
+    let x = |i: usize| pad + i as f64 * (w - 2.0 * pad) / (pts.len() - 1) as f64;
+    let y = |v: f64| h - pad - (h - 2.0 * pad) * v / peak;
+    let line = |from: usize| -> String {
+        (from..pts.len())
+            .map(|i| format!("{:.1},{:.1}", x(i), y(pts[i].1)))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let own_from = pts.len().saturating_sub(own);
+    let desc = pts
+        .iter()
+        .map(|(label, v)| format!("{label} {}", fmt_usd_whole(*v)))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let mut g = String::new();
+    if own_from > 0 {
+        let _ = write!(g, "<polyline class=\"sp-rest\" points=\"{}\"/>", line(0));
+    }
+    if own_from + 1 < pts.len() {
+        let _ = write!(
+            g,
+            "<polygon class=\"sp-area\" points=\"{:.1},{:.1} {} {:.1},{:.1}\"/><polyline class=\"sp-own\" points=\"{}\"/>",
+            x(own_from),
+            h - pad,
+            line(own_from),
+            x(pts.len() - 1),
+            h - pad,
+            line(own_from)
+        );
+    }
+    let last = pts.len() - 1;
+    let _ = write!(
+        g,
+        "<circle class=\"sp-dot\" cx=\"{:.1}\" cy=\"{:.1}\" r=\"3.5\"/>",
+        x(last),
+        y(pts[last].1)
+    );
+    let caption = match p.window {
+        Window::All => format!("By month since {}", pts[0].0),
+        Window::TwelveWeeks => "By week".to_string(),
+        Window::OneWeek => "By week, last 12 weeks; the dot is this week".to_string(),
+        _ => "By week, last 12 weeks; the heavy line is this window".to_string(),
+    };
+    let tool = p
+        .tool
+        .map(|t| format!(" data-tool=\"{t}\""))
+        .unwrap_or_default();
+    format!(
+        "<figure class=\"spark\"{tool}><svg viewBox=\"0 0 {w:.0} {h:.0}\" role=\"img\" aria-labelledby=\"spark-title spark-desc\">\
+        <title id=\"spark-title\">Estimated API cost by {what}</title><desc id=\"spark-desc\">{}</desc>{g}</svg>\
+        <figcaption>{caption}</figcaption></figure>",
+        esc(&desc)
+    )
+}
+
+/// Headline strip: what the window's usage would cost at API prices with its
+/// weekly or monthly trace, the request count, and on the four-week window
+/// the subscription multiple. Then the cost split by tool.
 fn hero_metrics(p: &Page) -> String {
     let t = &p.totals;
     if t.total.requests == 0 {
         return String::new();
     }
+    let span = window_span(p.window);
     let cost = p
         .audience
         .usd(t.total.estimated_cost_usd, t.total.unpriced_requests);
-    let reqs = fmt_int(t.total.requests);
-    // Compute subagent token share across tools with top-level sessions in scope.
-    let (sub_tok, tot_tok) = p
-        .agents
-        .by_tool
-        .iter()
-        .filter(|b| b.top_level_sessions > 0 && p.tool.is_none_or(|only| only == b.tool))
-        .fold((0i64, 0i64), |(s, a), b| {
-            (s + b.subagent_tokens, a + b.total_tokens)
-        });
-    let sub_share = if tot_tok > 0 {
-        whole_pct_compact(Some(sub_tok as f64 / tot_tok as f64))
+    let value_href = if p.audience.is_public() {
+        super::snapshot::VALUE_FILENAME
     } else {
-        "-".into()
+        "/value"
     };
-    let cache_rate = whole_pct_compact(super::data::cache_read_ratio(&t.total));
     let mut s = format!(
         "<div class=\"metrics\">\
-        <div><small>Est. API cost</small><b>{cost}</b></div>\
-        <div><small>Requests</small><b>{reqs}</b></div>\
-        <div><small>Subagent token share</small><b>{sub_share}</b></div>\
-        <div><small>Cache hit rate</small><b>{cache_rate}</b></div>\
-        </div>"
+        <div class=\"m-cost\"><div><small>Estimated API cost, {span}</small><b>{cost}</b>\
+        <small>What this usage would cost at API prices.</small></div>{}</div>\
+        <div><small>Requests, {span}</small><b>{}</b><small>Model calls, subagents included.</small></div>",
+        cost_sparkline(p),
+        fmt_int(t.total.requests)
     );
+    if let Some(m) = p.multiple {
+        let _ = write!(
+            s,
+            "<div><small>Subscription multiple, last 28 days</small><b><a href=\"{value_href}\">{m:.1}&times;</a></b>\
+            <small>API cost of this usage over the plans' list price.</small></div>"
+        );
+    }
+    s.push_str("</div>");
     if p.tool.is_none() && t.by_tool.len() > 1 {
         let use_cost = t
             .by_tool
@@ -386,22 +530,25 @@ fn tool_legend(tools: &[String]) -> String {
 }
 
 fn window_sentence(p: &Page) -> String {
+    // Public pages carry a date only, so there is no clock to give a zone for.
+    let zone = if p.tz_label.is_empty() {
+        String::new()
+    } else {
+        format!(", local time {}", esc(&p.tz_label))
+    };
     match p.window {
-        Window::All => format!(
-            "All time to {}, local time {}.",
-            esc(&p.now_label),
-            esc(&p.tz_label)
-        ),
-        w => format!(
-            "{} to {}, local time {}.",
-            w.label(),
-            esc(&p.now_label),
-            esc(&p.tz_label)
-        ),
+        Window::All => format!("All time to {}{zone}.", esc(&p.now_label)),
+        w => format!("{} to {}{zone}.", capitalise(w.label()), esc(&p.now_label)),
     }
 }
 
-fn cell_readout(p: &Page, day: usize, hour: usize, c: &super::data::Cell) -> String {
+fn capitalise(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+}
+
+fn cell_readout(p: &Page, h: &Heatmap, day: usize, hour: usize, c: &super::data::Cell) -> String {
     let span = format!(
         "{} {:02}:00 to {:02}:00",
         WEEKDAYS[day],
@@ -412,10 +559,11 @@ fn cell_readout(p: &Page, day: usize, hour: usize, c: &super::data::Cell) -> Str
         return format!("{span}: no requests");
     }
     format!(
-        "{span}: {} tokens in {} requests, est. {}",
+        "{span}: {} tokens in {} requests, est. {}; {} tokens a week",
         fmt_int(c.tokens),
         fmt_int(c.requests),
-        p.audience.usd(c.cost_usd, c.unpriced)
+        p.audience.usd(c.cost_usd, c.unpriced),
+        fmt_compact_tokens(h.per_week(c).round() as i64)
     )
 }
 
@@ -442,8 +590,11 @@ fn busiest_hour_sentence(h: &Heatmap) -> String {
     )
 }
 
-fn activity(p: &Page) -> String {
-    let h = &p.heatmap;
+/// The private weekday-by-hour map. Colour runs continuously from the wash to
+/// the tool's hue with the square root of tokens per week, on a scale shared
+/// by all four windows, so a quiet window looks quiet. The legend states the
+/// scale with numbers.
+fn activity(p: &Page, h: &Heatmap) -> String {
     let ramp = match p.tool {
         Some(t) => format!(" data-tool=\"{t}\" style=\"--ramp: var(--{t})\""),
         None => String::new(),
@@ -464,6 +615,7 @@ fn activity(p: &Page) -> String {
     let day_totals: [i64; 7] = std::array::from_fn(|d| h.cells[d].iter().map(|c| c.tokens).sum());
     let max_hour = hour_totals.iter().copied().max().unwrap_or(1).max(1);
     let max_day = day_totals.iter().copied().max().unwrap_or(1).max(1);
+    let weekly = |tokens: i64| fmt_compact_tokens((tokens as f64 / h.weeks.max(1e-9)).round() as i64);
 
     let mut peak_cell = (0usize, 0usize);
     let mut peak_tokens = -1i64;
@@ -485,8 +637,8 @@ fn activity(p: &Page) -> String {
         let cls = if tot == 0 { " class=\"zero\"" } else { "" };
         let _ = write!(
             body,
-            "<th scope=\"col\" class=\"hour-bar\" title=\"{hour:02}:00 &middot; {} tokens\"><span class=\"hbar\"><i{cls} style=\"height:{pct:.1}%\"></i></span></th>",
-            fmt_int(tot)
+            "<th scope=\"col\" class=\"hour-bar\" title=\"{hour:02}:00 &middot; {} tokens a week\"><span class=\"hbar\"><i{cls} style=\"height:{pct:.1}%\"></i></span></th>",
+            weekly(tot)
         );
     }
     body.push_str("<th scope=\"col\" class=\"corner\"></th></tr><tr class=\"hour-ticks\"><th scope=\"col\" class=\"corner\"><span class=\"sr\">Weekday</span></th>");
@@ -506,11 +658,20 @@ fn activity(p: &Page) -> String {
     for (d, row) in h.cells.iter().enumerate() {
         let _ = write!(body, "<tr><th scope=\"row\">{}</th>", WEEKDAYS[d]);
         for (hour, c) in row.iter().enumerate() {
-            let text = esc(&cell_readout(p, d, hour, c));
+            let text = esc(&cell_readout(p, h, d, hour, c));
+            let v = h.intensity(c);
+            let fill = if v > 0.0 {
+                // At least a visible tint for any cell with requests.
+                format!(
+                    " style=\"background:color-mix(in oklab,var(--bar) {:.1}%,var(--wash))\"",
+                    (v * 100.0).max(6.0)
+                )
+            } else {
+                String::new()
+            };
             let _ = write!(
                 body,
-                "<td class=\"c\" data-level=\"{}\" tabindex=\"0\" aria-label=\"{text}\" data-readout=\"{text}\" title=\"{text}\"></td>",
-                h.level(c)
+                "<td class=\"c\"{fill} tabindex=\"0\" aria-label=\"{text}\" data-readout=\"{text}\" title=\"{text}\"></td>",
             );
         }
         let d_tot = day_totals[d];
@@ -518,9 +679,9 @@ fn activity(p: &Page) -> String {
         let d_cls = if d_tot == 0 { " class=\"zero\"" } else { "" };
         let _ = write!(
             body,
-            "<td class=\"day-bar\" title=\"{} &middot; {} tokens\"><span class=\"dbar\"><i{d_cls} style=\"width:{d_pct:.1}%\"></i></span></td></tr>",
+            "<td class=\"day-bar\" title=\"{} &middot; {} tokens a week\"><span class=\"dbar\"><i{d_cls} style=\"width:{d_pct:.1}%\"></i></span></td></tr>",
             WEEKDAYS[d],
-            fmt_int(d_tot)
+            weekly(d_tot)
         );
     }
     body.push_str("</tbody></table></div>");
@@ -529,6 +690,7 @@ fn activity(p: &Page) -> String {
             "Peak slot · {}",
             cell_readout(
                 p,
+                h,
                 peak_cell.0,
                 peak_cell.1,
                 &h.cells[peak_cell.0][peak_cell.1],
@@ -540,17 +702,18 @@ fn activity(p: &Page) -> String {
     let idle = esc(&idle_text);
     let _ = write!(
         body,
-        "<div class=\"row map-foot\"><p id=\"readout\" class=\"readout\" aria-live=\"polite\" data-idle=\"{idle}\">{idle}</p><p class=\"legend\" aria-label=\"Shade scale\"><span class=\"legend-name\">Less</span>"
+        "<div class=\"row map-foot\"><p id=\"readout\" class=\"readout\" aria-live=\"polite\" data-idle=\"{idle}\">{idle}</p>\
+        <div class=\"scale\"><span class=\"scale-name\">Tokens per week in one slot, square-root scale</span>\
+        <span class=\"ramp\" aria-hidden=\"true\"></span><span class=\"ticks\">"
     );
-    for (i, t) in h.thresholds.iter().enumerate() {
+    for k in 0..=4 {
         let _ = write!(
             body,
-            "<i class=\"c\" data-level=\"{}\" title=\"From {} tokens\"></i>",
-            i + 1,
-            fmt_int(*t)
+            "<span>{}</span>",
+            fmt_compact_tokens(h.value_at(k as f64 / 4.0).round() as i64)
         );
     }
-    body.push_str("<span class=\"legend-name\" style=\"margin-left:4px;margin-right:0\">More</span></p></div></div>");
+    body.push_str("</span></div></div></div>");
     body
 }
 
@@ -572,7 +735,7 @@ fn totals(p: &Page) -> String {
         return String::from("<p class=\"empty\">Nothing to add up in this window.</p>");
     }
     let mut body = String::from(
-        "<div class=\"table-wrap\"><table class=\"ledger\"><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\">Requests</th><th scope=\"col\">Uncached input</th><th scope=\"col\">Cache read</th><th scope=\"col\">Cache write</th><th scope=\"col\">Output</th><th scope=\"col\">Est. cost</th></tr></thead><tbody>",
+        "<div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"Token totals table\"><table class=\"ledger\"><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\">Requests</th><th scope=\"col\">Uncached input</th><th scope=\"col\">Cache read</th><th scope=\"col\">Cache write</th><th scope=\"col\">Output</th><th scope=\"col\">Est. cost</th></tr></thead><tbody>",
     );
     for row in &t.by_tool {
         let _ = write!(
@@ -726,12 +889,17 @@ fn models_panel(p: &Page) -> String {
         return nothing_here(p);
     }
     if m.labelled() == 0 {
-        return "<p class=\"empty\">No labels yet. Run <code>usage-habit-report rebuild</code> to classify existing sessions.</p>".into();
+        return if p.audience.is_public() {
+            "<p class=\"empty\">No request in this window has a task label yet.</p>".into()
+        } else {
+            "<p class=\"empty\">No labels yet. Run <code>usage-habit-report rebuild</code> to classify existing sessions.</p>".into()
+        };
     }
-    let mut body = super::radar::render(m);
-    body.push_str("<details class=\"model-counts\"><summary>Exact request counts by task kind</summary><div class=\"table-wrap\"><table class=\"ledger matrix\"><thead><tr><th scope=\"col\">Model</th>");
-    for k in &m.kinds {
-        let _ = write!(body, "<th scope=\"col\">{}</th>", esc(k));
+    let order = m.kind_order();
+    let mut body = super::mix::render(m);
+    body.push_str("<details class=\"model-counts\"><summary>Exact request counts by task kind</summary><div class=\"table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Exact request counts by task kind\"><table class=\"ledger matrix\"><thead><tr><th scope=\"col\">Model</th>");
+    for &k in &order {
+        let _ = write!(body, "<th scope=\"col\">{}</th>", esc(&m.kinds[k]));
     }
     body.push_str("<th scope=\"col\">Total</th></tr></thead><tbody>");
     for r in &m.rows {
@@ -741,41 +909,31 @@ fn models_panel(p: &Page) -> String {
             (None, _) => "<span class=\"untitled\">unknown model</span>".into(),
         };
         let _ = write!(body, "<tr><th scope=\"row\">{name}</th>");
-        for (k, n) in m.kinds.iter().zip(&r.counts) {
-            let figure = if *n == 0 {
+        for &k in &order {
+            let n = r.counts[k];
+            let figure = if n == 0 {
                 "<span class=\"zero\">0</span>".to_string()
             } else {
-                fmt_int(*n)
+                fmt_int(n)
             };
             let _ = write!(
                 body,
-                "<td title=\"{} requests, {}\"><i class=\"c\" data-level=\"{}\" aria-hidden=\"true\"></i>{figure}</td>",
-                fmt_int(*n),
-                esc(k),
-                m.level(*n)
+                "<td title=\"{} requests, {}\">{figure}</td>",
+                fmt_int(n),
+                esc(&m.kinds[k]),
             );
         }
         let _ = write!(body, "<td>{}</td></tr>", fmt_int(r.total));
     }
     body.push_str("<tr class=\"total\"><th scope=\"row\">Total</th>");
-    for n in &m.col_totals {
-        let _ = write!(body, "<td>{}</td>", fmt_int(*n));
+    for &k in &order {
+        let _ = write!(body, "<td>{}</td>", fmt_int(m.col_totals[k]));
     }
     let _ = write!(
         body,
-        "<td>{}</td></tr></tbody></table></div>",
+        "<td>{}</td></tr></tbody></table></div></details>",
         fmt_int(m.total)
     );
-    body.push_str("<p class=\"legend\" aria-label=\"Shade scale\"><span class=\"legend-name\">Requests from</span>");
-    for (i, t) in m.thresholds.iter().enumerate() {
-        let _ = write!(
-            body,
-            "<span class=\"step\"><i class=\"c\" data-level=\"{}\"></i>{}</span>",
-            i + 1,
-            fmt_int(*t)
-        );
-    }
-    body.push_str("</p></details>");
     body
 }
 
@@ -867,6 +1025,24 @@ fn agents_panel(p: &Page) -> String {
         ));
     }
 
+    // The figure the headline strip used to carry, now beside its definition.
+    let (sub, total) = tools.iter().fold((0i64, 0i64), |(s, t), b| {
+        (s + b.subagent_tokens, t + b.total_tokens)
+    });
+    let lead = if total > 0 {
+        format!(
+            "<p class=\"lead-figure\"><b>{}</b> of tokens, {}, went through subagent sessions{}.</p>",
+            whole_pct_compact(Some(sub as f64 / total as f64)),
+            window_span(p.window),
+            match p.tool {
+                Some(t) => format!(" in {}", esc(display_tool(t))),
+                None => String::new(),
+            }
+        )
+    } else {
+        String::new()
+    };
+
     let empty = nothing_here(p);
     let panel_html = |intro: &str, head: &str, rows: &str| {
         if rows.is_empty() {
@@ -876,21 +1052,22 @@ fn agents_panel(p: &Page) -> String {
         }
     };
     let mut body = format!(
-        "<figure class=\"chart-fig toggled handoff\">\
+        "{lead}<figure class=\"chart-fig toggled handoff\">\
         <input type=\"radio\" class=\"sr\" name=\"handoff\" id=\"handoff-tool\" checked>\
         <input type=\"radio\" class=\"sr\" name=\"handoff\" id=\"handoff-month\">\
-        <figcaption><div class=\"toggle\"><label for=\"handoff-tool\">By tool</label><label for=\"handoff-month\">By month</label></div></figcaption>\
+        <figcaption><div class=\"toggle\"><label for=\"handoff-tool\">By tool, {span}</label><label for=\"handoff-month\">By month, all time</label></div></figcaption>\
         {}{}</figure>",
         panel_html(
-            "Share of tokens in subagent threads and sessions with subagents.",
+            "Subagent share of tokens, and sessions that started at least one subagent out of all top-level sessions.",
             "<div class=\"bars bars-head\" aria-hidden=\"true\"><span>Tool</span><span></span><span>Share</span><span>Sessions</span></div>",
             &by_tool
         ),
         panel_html(
-            "Share of tokens in subagent threads across all recorded months.",
+            "Subagent share of tokens in each of the last twelve months. This view covers all time and does not follow the window selected above.",
             "<div class=\"bars bars-3 bars-head\" aria-hidden=\"true\"><span>Month</span><span></span><span>Share</span></div>",
             &by_month
         ),
+        span = window_span(p.window),
     );
 
     if p.audience.is_public() {
@@ -898,7 +1075,7 @@ fn agents_panel(p: &Page) -> String {
     } else if a.heaviest_fanouts.is_empty() {
         body.push_str("<p class=\"empty\">No session in this window spawned subagents.</p>");
     } else {
-        body.push_str("<div class=\"table-wrap\"><table class=\"ledger\"><caption>Heaviest fan-outs, by most subagents running at once</caption><thead><tr><th scope=\"col\">Session</th><th scope=\"col\" class=\"l\">Tool</th><th scope=\"col\">Subagents</th><th scope=\"col\">Max concurrent</th><th scope=\"col\">Subagent tokens</th><th scope=\"col\">Share of session</th></tr></thead><tbody>");
+        body.push_str("<div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"Heaviest fan-outs table\"><table class=\"ledger\"><caption>Heaviest fan-outs, by most subagents running at once</caption><thead><tr><th scope=\"col\">Session</th><th scope=\"col\" class=\"l\">Tool</th><th scope=\"col\">Subagents</th><th scope=\"col\">Max concurrent</th><th scope=\"col\">Subagent tokens</th><th scope=\"col\">Share of session</th></tr></thead><tbody>");
         for f in &a.heaviest_fanouts {
             let _ = write!(
                 body,
@@ -973,32 +1150,57 @@ fn public_project(name: &str, url: Option<&str>) -> String {
     }
 }
 
-fn project_rail(tools: &[(String, i64, Option<f64>)], width_pct: f64, public: bool) -> String {
-    let total: i64 = tools.iter().map(|t| t.1).sum();
-    if total == 0 {
+/// One project's bar: `width_pct` of the slot is its estimated cost against
+/// the costliest project, and each segment is one tool's part of that cost,
+/// so a segment's length reads in dollars like the bar's. Request shares go
+/// in the tooltip. With no priced request anywhere the bars fall back to
+/// request counts (`by_cost` false) and say so.
+fn project_rail(
+    p: &Page,
+    tools: &[(String, i64, Option<f64>)],
+    width_pct: f64,
+    by_cost: bool,
+) -> String {
+    let requests: i64 = tools.iter().map(|t| t.1).sum();
+    if requests == 0 {
         return String::new();
     }
-    let label = tools
+    let name = |t: &str| {
+        if p.audience.is_public() {
+            display_tool(t).to_owned()
+        } else {
+            t.to_owned()
+        }
+    };
+    let costs = tools
         .iter()
-        .map(|t| {
-            let pct = t.1 as f64 * 100.0 / total as f64;
-            if public {
-                format!("{} {pct:.0}%", display_tool(&t.0))
-            } else {
-                format!("{} {pct:.0} %", t.0)
-            }
-        })
+        .map(|t| format!("{} {}", name(&t.0), p.audience.usd(t.2, 0)))
         .collect::<Vec<_>>()
         .join(", ");
+    let shares = tools
+        .iter()
+        .map(|t| format!("{} {:.0}%", name(&t.0), t.1 as f64 * 100.0 / requests as f64))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let label = if by_cost {
+        format!("Estimated cost: {costs} · Share of requests: {shares}")
+    } else {
+        format!("Share of requests: {shares}")
+    };
     let mut s = format!(
-        "<div class=\"rail\" style=\"width:{width_pct:.1}%\" role=\"img\" aria-label=\"{0}\" title=\"Requests: {0}\">",
+        "<div class=\"rail\" style=\"width:{width_pct:.1}%\" role=\"img\" aria-label=\"{0}\" title=\"{0}\">",
         esc(&label)
     );
-    for (tool, reqs, _) in tools {
-        if *reqs > 0 {
+    for (tool, reqs, cost) in tools {
+        let weight = if by_cost {
+            cost.unwrap_or(0.0).max(0.0)
+        } else {
+            *reqs as f64
+        };
+        if weight > 0.0 {
             let _ = write!(
                 s,
-                "<i data-tool=\"{}\" style=\"flex:{reqs}\"></i>",
+                "<i data-tool=\"{}\" style=\"flex:{weight:.4}\"></i>",
                 esc(tool)
             );
         }
@@ -1082,7 +1284,7 @@ fn projects_panel(p: &Page) -> String {
             "<div class=\"{cls}\"><span class=\"row-label\">{name}</span>\
             <div class=\"bar-slot\">{}</div>\
             {active_col}<b>{cost}</b><b class=\"muted-num\" title=\"{}\">{}</b></div>",
-            project_rail(&l.tools, width_pct, public),
+            project_rail(p, &l.tools, width_pct, max_cost > 0.0),
             esc(&tok_tip),
             fmt_compact_tokens(toks)
         );
@@ -1099,9 +1301,9 @@ fn projects_panel(p: &Page) -> String {
         );
     }
     foot.push_str(if public {
-        "Token counts include cached tokens. Linked projects are public on GitHub. Other project names are pseudonyms shared across this export. Tool shares are percentages of requests."
+        "Token counts include cached tokens. Linked projects are public on GitHub. Other project names are pseudonyms shared across this export. Hover a bar for each tool's cost and its share of requests."
     } else {
-        "Hover a name for its full path. Bar length shows estimated cost; color segments show request shares."
+        "Hover a name for its full path. Bar length shows estimated cost and each segment a tool's part of it; hover a bar for request shares."
     });
     if pr.lines.iter().any(|l| l.row.tokens.unpriced_requests > 0) {
         foot.push_str(" * leaves out requests whose model has no price.");
@@ -1117,7 +1319,7 @@ fn session_table(p: &Page, caption: &str, rows: &[SessionLine]) -> String {
         "<th scope=\"col\">Session</th>"
     };
     let mut s = format!(
-        "<div class=\"table-wrap\"><table class=\"ledger\"><caption>{caption}</caption><thead><tr>{title_header}<th scope=\"col\" class=\"l\">Tool</th><th scope=\"col\" class=\"l\">Project</th><th scope=\"col\">Active time</th><th scope=\"col\">Requests</th><th scope=\"col\">Est. cost</th></tr></thead><tbody>"
+        "<div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"{caption}\"><table class=\"ledger\"><caption>{caption}</caption><thead><tr>{title_header}<th scope=\"col\" class=\"l\">Tool</th><th scope=\"col\" class=\"l\">Project</th><th scope=\"col\">Active time</th><th scope=\"col\">Requests</th><th scope=\"col\">Est. cost</th></tr></thead><tbody>"
     );
     for r in rows {
         let project = match (&r.project, &r.project_name) {
@@ -1177,7 +1379,7 @@ fn cache_panel(p: &Page) -> String {
         return nothing_here(p);
     }
     let mut body = String::from(
-        "<div class=\"table-wrap\"><table class=\"ledger\"><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\">Cache read</th><th scope=\"col\">All input</th><th scope=\"col\">Share</th><th scope=\"col\" class=\"l\"><span class=\"sr\">Bar</span></th></tr></thead><tbody>",
+        "<div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"Cache use table\"><table class=\"ledger\"><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\">Cache read</th><th scope=\"col\">All input</th><th scope=\"col\">Share</th><th scope=\"col\" class=\"l\"><span class=\"sr\">Bar</span></th></tr></thead><tbody>",
     );
     let row = |name: String, k: &Tokens, tool: Option<&str>, class: &str| {
         let ratio = super::data::cache_read_ratio(k);
@@ -1224,11 +1426,71 @@ fn short_period_label(label: &str, by_month: bool) -> String {
     }
 }
 
+/// One drawing of the cost chart for a band of viewport widths. The bands are
+/// in `dashboard.css`; each drawing is close to its band's column width, so
+/// its text comes out near the page's other small text.
+struct PlotSize {
+    /// Class of the wrapper that `dashboard.css` shows or hides.
+    class: &'static str,
+    /// Class of the drawing, which sets `font` in the stylesheet.
+    svg_class: &'static str,
+    /// Prefix of the title and description ids.
+    id: &'static str,
+    width: f64,
+    plot_h: f64,
+    /// Room above the plot: at least one line of values, two where columns
+    /// are close enough that the highest may have to clear the latest.
+    top: f64,
+    font: f64,
+    max_col: f64,
+}
+
+const PLOT_SIZES: [PlotSize; 4] = [
+    PlotSize { class: "wide", svg_class: "", id: "spend-w", width: 1184.0, plot_h: 276.0, top: 32.0, font: 14.0, max_col: 148.0 },
+    PlotSize { class: "medium", svg_class: "", id: "spend-m", width: 840.0, plot_h: 250.0, top: 46.0, font: 14.0, max_col: 110.0 },
+    PlotSize { class: "small", svg_class: "", id: "spend-s", width: 600.0, plot_h: 230.0, top: 46.0, font: 14.0, max_col: 84.0 },
+    PlotSize { class: "narrow", svg_class: "spend-narrow", id: "spend-n", width: 360.0, plot_h: 208.0, top: 42.0, font: 12.0, max_col: 56.0 },
+];
+
+/// Width of `text` in the monospace face at `font`, a little over the 0.60 to
+/// 0.62 em its characters take.
+pub(super) fn mono_width(text: &str, font: f64) -> f64 {
+    text.chars().count() as f64 * font * 0.625
+}
+
+/// A rectangle in a drawing's own units.
+#[derive(Clone, Copy)]
+struct Area {
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+}
+
+impl Area {
+    /// Centred text on `baseline`, with a hair of space on every side.
+    fn text(mid: f64, baseline: f64, width: f64, font: f64) -> Area {
+        Area {
+            x0: mid - width / 2.0 - 1.5,
+            x1: mid + width / 2.0 + 1.5,
+            y0: baseline - font * 0.8,
+            y1: baseline + font * 0.25,
+        }
+    }
+
+    fn meets(&self, o: &Area) -> bool {
+        self.x0 < o.x1 && o.x0 < self.x1 && self.y0 < o.y1 && o.y0 < self.y1
+    }
+}
+
 /// Stacked column chart for both weekly and monthly windows, with clean
 /// rounded gridlines, direct totals, and dashed pace projection on the
 /// partial current month.
 fn spend_chart(p: &Page) -> String {
-    let sp = &p.spend;
+    // One week alone would be a single column repeating the headline, so that
+    // window shows the last twelve weeks with its own week drawn in full.
+    let context = p.window == Window::OneWeek;
+    let sp = if context { &p.spend_context } else { &p.spend };
     if sp.periods.is_empty() {
         return String::new();
     }
@@ -1272,10 +1534,28 @@ fn spend_chart(p: &Page) -> String {
 
     let step = nice_step(peak, 4);
     let axis_max = step * 4.0;
+    // The table's totals: each is rounded on its own in the public export,
+    // where the sum of the rounded parts can sit a dollar off.
+    let row_totals = if context {
+        sp.totals().rows
+    } else {
+        p.spend_totals.rows.clone()
+    };
+    let totals: Vec<f64> = rows
+        .iter()
+        .enumerate()
+        .map(|(k, (_, c, _))| {
+            row_totals
+                .get(first + k)
+                .filter(|_| row_totals.len() == sp.periods.len())
+                .and_then(|r| r.0)
+                .unwrap_or_else(|| c.iter().sum())
+        })
+        .collect();
     let desc: String = rows
         .iter()
-        .map(|(per, costs, projected)| {
-            let total: f64 = costs.iter().sum();
+        .zip(&totals)
+        .map(|((per, _, projected), &total)| {
             let mut s = format!("{}: est. {}", per.label, fmt_usd_whole(total));
             if let Some(v) = projected {
                 let _ = write!(s, ", on pace for {}", fmt_usd_whole(*v));
@@ -1285,36 +1565,138 @@ fn spend_chart(p: &Page) -> String {
         .collect::<Vec<_>>()
         .join("; ");
 
-    let draw = |width: f64, plot_h: f64, narrow: bool| -> String {
-        let left = 68.0;
-        let top = 32.0;
+    // The dashed outline's value, where a projection rises above its column.
+    let outlines: Vec<Option<f64>> = rows
+        .iter()
+        .zip(&totals)
+        .map(|((_, _, proj), total)| proj.filter(|v| v > total))
+        .collect();
+    let newest = rows.len() - 1;
+    let highest = (0..rows.len())
+        .max_by(|a, b| totals[*a].total_cmp(&totals[*b]))
+        .unwrap_or(newest);
+
+    let draw = |size: &PlotSize| -> String {
+        let &PlotSize { svg_class, id, width, plot_h, top, font, max_col, .. } = size;
+        let widest = |labels: &[String]| {
+            labels.iter().map(|l| mono_width(l, font)).fold(0.0, f64::max)
+        };
+        let scale: Vec<String> = (0..=4).map(|j| fmt_usd_whole(step * j as f64)).collect();
+        let left = (widest(&scale) + 12.0).max(if font < 14.0 { 0.0 } else { 68.0 });
         let base = top + plot_h;
         let total_h = base + 38.0;
-        let plot_w = width - left - 12.0;
-        let dx = plot_w / rows.len() as f64;
-        let col_w = (dx * 0.62).min(if narrow { 56.0 } else { 148.0 }).max(12.0);
+        let n = rows.len() as f64;
+        let col = |dx: f64| (dx * 0.62).min(max_col).max(12.0);
+        // Right margin: the newest value starts clear of the column before it
+        // and must still end inside the drawing.
+        let newest_w = mono_width(&fmt_usd_whole(outlines[newest].unwrap_or(totals[newest])), font);
+        let dx = (width - left - 12.0) / n;
+        let right = (newest_w + 8.0 - 1.5 * dx + col(dx) / 2.0).max(12.0);
+        let plot_w = width - left - right;
+        let dx = plot_w / n;
+        let col_w = col(dx);
         let sy = plot_h / axis_max;
+        let mid = |i: usize| left + (i as f64 + 0.5) * dx;
+
+        // What a value may not touch: the scale, the columns, the outline.
+        let mut taken: Vec<Area> = scale
+            .iter()
+            .enumerate()
+            .map(|(j, l)| {
+                let w = mono_width(l, font);
+                Area::text(left - 8.0 - w / 2.0, base - step * j as f64 * sy + 4.5, w, font)
+            })
+            .collect();
+        for (i, total) in totals.iter().enumerate() {
+            let (x0, x1) = (mid(i) - col_w / 2.0, mid(i) + col_w / 2.0);
+            let y = base - total * sy;
+            taken.push(Area { x0, x1, y0: y, y1: base });
+            if let Some(v) = outlines[i] {
+                let y0 = base - v * sy;
+                for (x0, x1, y1) in [(x0 - 1.0, x0 + 1.0, y), (x1 - 1.0, x1 + 1.0, y), (x0, x1, y0 + 1.0)] {
+                    taken.push(Area { x0, x1, y0: y0 - 1.0, y1 });
+                }
+            }
+        }
+
+        // Values above the columns. The newest and the highest always show,
+        // moved aside or up a line if they must; the rest, largest first, show
+        // only where they fit centred. The table below the chart has them all.
+        let mut values: Vec<Vec<(f64, f64, String, bool)>> = vec![Vec::new(); rows.len()];
+        // A projection is set apart (lighter and slanted, as its outline is
+        // dashed), so it is not read as a month's cost beside the finished
+        // months.
+        let mut place = |i: usize, v: f64, lift: f64, keep: bool, projected: bool| {
+            let label = fmt_usd_whole(v);
+            let w = mono_width(&label, font);
+            let baseline = base - v * sy - lift;
+            let lines = if keep { 2 } else { 1 };
+            let nudges = if keep { w as usize } else { 0 };
+            for line in 0..lines {
+                let y = baseline - line as f64 * font * 1.15;
+                for nudge in 0..=nudges {
+                    for side in [1.0, -1.0] {
+                        let x = mid(i) + side * nudge as f64;
+                        let area = Area::text(x, y, w, font);
+                        if area.x0 >= 0.0
+                            && area.x1 <= width
+                            && area.y0 >= 0.0
+                            && !taken.iter().any(|t| t.meets(&area))
+                        {
+                            taken.push(area);
+                            values[i].push((x, y, label, projected));
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        place(
+            newest,
+            outlines[newest].unwrap_or(totals[newest]),
+            9.0,
+            true,
+            outlines[newest].is_some(),
+        );
+        if highest != newest {
+            place(highest, totals[highest], 9.0, true, false);
+        }
+        let mut rest: Vec<usize> = (0..rows.len())
+            .filter(|i| totals[*i] > 0.0 && *i != highest && *i != newest)
+            .collect();
+        rest.sort_by(|a, b| totals[*b].total_cmp(&totals[*a]));
+        if outlines[newest].is_some() && totals[newest] > 0.0 {
+            // The month so far, inside its outline.
+            rest.push(newest);
+        }
+        for i in rest {
+            place(i, totals[i], 9.0, false, false);
+        }
+
+        // Dates count back from the newest column in even steps wide enough
+        // for the longest one.
+        let ticks: Vec<String> = rows
+            .iter()
+            .map(|(per, ..)| short_period_label(&per.label, sp.by_month))
+            .collect();
+        let stride = ((widest(&ticks) + 5.0) / dx).ceil().max(1.0) as usize;
 
         let mut g = String::new();
-        for j in 0..=4 {
-            let v = step * j as f64;
-            let y = base - v * sy;
+        for (j, label) in scale.iter().enumerate() {
+            let y = base - step * j as f64 * sy;
             let _ = write!(
                 g,
-                "<path d=\"M{left:.0} {y:.1}L{:.0} {y:.1}\" class=\"grid\"/><text x=\"{:.0}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>",
+                "<path d=\"M{left:.0} {y:.1}L{:.0} {y:.1}\" class=\"grid\"/><text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{label}</text>",
                 width - 4.0,
                 left - 8.0,
                 y + 4.5,
-                fmt_usd_whole(v)
             );
         }
 
-        let stagger = narrow && rows.len() >= 6;
-        let dense_x = narrow && rows.len() >= 9;
         for (i, (per, costs, projected)) in rows.iter().enumerate() {
-            let mid = left + (i as f64 + 0.5) * dx;
+            let mid = mid(i);
             let x = mid - col_w / 2.0;
-            let total: f64 = costs.iter().sum();
+            let total = totals[i];
             let parts = sp
                 .tools
                 .iter()
@@ -1330,7 +1712,12 @@ fn spend_chart(p: &Page) -> String {
             if let Some(v) = projected {
                 let _ = write!(tip, ", on pace for {}", fmt_usd_whole(*v));
             }
-            let _ = write!(g, "<g><title>{}</title>", esc(&tip));
+            let faded = if context && i + 1 < rows.len() {
+                " class=\"ctx\""
+            } else {
+                ""
+            };
+            let _ = write!(g, "<g{faded}><title>{}</title>", esc(&tip));
 
             let mut y = base;
             for (t, c) in sp.tools.iter().zip(costs) {
@@ -1346,68 +1733,69 @@ fn spend_chart(p: &Page) -> String {
                 );
             }
 
-            if let Some(v) = projected.filter(|v| *v > total) {
+            if let Some(v) = outlines[i] {
                 let pz = base - v * sy;
                 let _ = write!(
                     g,
-                    "<path d=\"M{x:.1} {y:.1}V{pz:.1}h{col_w:.1}V{y:.1}\" stroke=\"currentColor\" stroke-width=\"2\" stroke-dasharray=\"5 4\" fill=\"none\"/>\
-                    <text x=\"{mid:.1}\" y=\"{:.1}\" text-anchor=\"middle\" class=\"num halo\">{}</text>",
-                    (pz - 9.0).max(14.0),
-                    fmt_usd_whole(v)
-                );
-                if (y - pz) > 22.0 && !narrow {
-                    let _ = write!(
-                        g,
-                        "<text x=\"{mid:.1}\" y=\"{:.1}\" text-anchor=\"middle\" class=\"num halo\">{}</text>",
-                        y - 8.0,
-                        fmt_usd_whole(total)
-                    );
-                }
-            } else if total > 0.0 {
-                let lift = if stagger && i % 2 == 1 { 20.0 } else { 9.0 };
-                let _ = write!(
-                    g,
-                    "<text x=\"{mid:.1}\" y=\"{:.1}\" text-anchor=\"middle\" class=\"num halo\">{}</text>",
-                    (y - lift).max(14.0),
-                    fmt_usd_whole(total)
+                    "<path d=\"M{x:.1} {y:.1}V{pz:.1}h{col_w:.1}V{y:.1}\" stroke=\"currentColor\" stroke-width=\"2\" stroke-dasharray=\"5 4\" fill=\"none\"/>"
                 );
             }
-
-            if !dense_x || i % 2 == 0 || i == rows.len() - 1 {
-                let tick = short_period_label(&per.label, sp.by_month);
+            for (x, y, label, projected) in &values[i] {
+                let cls = if *projected { "num halo proj" } else { "num halo" };
+                let _ = write!(
+                    g,
+                    "<text x=\"{x:.1}\" y=\"{y:.1}\" text-anchor=\"middle\" class=\"{cls}\">{label}</text>"
+                );
+            }
+            if (newest - i) % stride == 0 {
                 let _ = write!(
                     g,
                     "<text x=\"{mid:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
                     base + 22.0,
-                    esc(&tick)
+                    esc(&ticks[i])
                 );
             }
             g.push_str("</g>");
         }
 
-        let cls = if narrow { " class=\"spend-narrow\"" } else { "" };
-        let title_id = if narrow { "spend-n-title" } else { "spend-w-title" };
-        let desc_id = if narrow { "spend-n-desc" } else { "spend-w-desc" };
+        let cls = if svg_class.is_empty() {
+            String::new()
+        } else {
+            format!(" class=\"{svg_class}\"")
+        };
         format!(
-            "<svg{cls} viewBox=\"0 0 {width:.0} {total_h:.0}\" role=\"img\" aria-labelledby=\"{title_id} {desc_id}\">\
-            <title id=\"{title_id}\">Estimated API cost by {}</title>\
-            <desc id=\"{desc_id}\">{}</desc>{g}</svg>",
+            "<svg{cls} viewBox=\"0 0 {width:.0} {total_h:.0}\" role=\"img\" aria-labelledby=\"{id}-title {id}-desc\">\
+            <title id=\"{id}-title\">Estimated API cost by {}</title>\
+            <desc id=\"{id}-desc\">{}</desc>{g}</svg>",
             if sp.by_month { "month" } else { "week" },
             esc(&desc)
         )
     };
 
+    let public = matches!(p.audience, Audience::Public { .. });
+    // The public export is cut on whole weeks, so a column is a calendar week.
+    let column = if public {
+        "Each column covers one calendar week from the date shown."
+    } else {
+        "Each column covers seven days from the date shown."
+    };
     let mut out = tool_legend(&sp.tools);
-    let _ = write!(
-        out,
-        "<div class=\"plot wide\">{}</div><div class=\"plot narrow\">{}</div>",
-        draw(1184.0, 276.0, false),
-        draw(if sp.by_month { 440.0 } else { 400.0 }, 208.0, true),
-    );
-    if sp.by_month && sp.current.is_some() {
-        out.push_str("<p class=\"note\">The dashed outline projects the current month at each tool's pace so far.</p>");
+    for size in &PLOT_SIZES {
+        let _ = write!(out, "<div class=\"plot {}\">{}</div>", size.class, draw(size));
+    }
+    if context {
+        let _ = write!(out, "<p class=\"note\">{column} The last column is this window; the eleven weeks before it are drawn lighter for scale.</p>");
+    } else if sp.by_month && sp.current.is_some() {
+        // The public page projects every tool from the start of the month.
+        out.push_str(if public {
+            "<p class=\"note\">A month is the whole calendar weeks that fall mostly inside it: four or five weeks. The dashed outline and the slanted figure above it project the current month from its full weeks so far.</p>"
+        } else {
+            "<p class=\"note\">The dashed outline and the slanted figure above it project the current month at each tool's pace so far.</p>"
+        });
     } else if !sp.by_month {
-        out.push_str("<p class=\"note\">Each column covers seven days from the date shown.</p>");
+        let _ = write!(out, "<p class=\"note\">{column}</p>");
+    } else if public {
+        out.push_str("<p class=\"note\">A month is the whole calendar weeks that fall mostly inside it: four or five weeks.</p>");
     }
     out
 }
@@ -1417,11 +1805,20 @@ const BANDS_MIN_WINDOWS: i64 = 5;
 const BAND_NAMES: [&str; 4] = ["Under 25%", "25–75%", "75–99%", "Ran out"];
 const BAND_TONES: [&str; 4] = ["h1", "h2", "h3", "h5"];
 
-/// Every closed limit window as a full-width proportional bar per tool, split
-/// by how full the window got before it reset. Pure-CSS radio toggle switches
-/// between 5-hour and weekly windows.
+/// Every closed limit window as one bar per tool and window length, split by
+/// how full the window got before it reset. Five-hour and weekly rows share
+/// one grid and one 0 to 100 % axis, so the two lengths compare by eye.
 fn limits_panel(p: &Page) -> String {
-    let mut panels: Vec<(&str, i64, String)> = Vec::new();
+    let legend: String = BAND_NAMES
+        .iter()
+        .zip(BAND_TONES)
+        .map(|(name, tone)| {
+            format!("<span><i class=\"dot\" style=\"--tone:var(--{tone})\"></i>{name}</span>")
+        })
+        .collect();
+    let legend = format!("<div class=\"tools\">{legend}</div>");
+
+    let mut list = String::new();
     for window in ["session", "weekly"] {
         let rows: Vec<_> = p
             .limit_bands
@@ -1431,7 +1828,12 @@ fn limits_panel(p: &Page) -> String {
         let Some(first) = rows.first() else {
             continue;
         };
-        let mut list = String::from("<div class=\"bar-list\">");
+        let group = if window == "weekly" {
+            "Weekly windows".to_owned()
+        } else {
+            format!("{}-hour windows", first.window_hours)
+        };
+        let _ = write!(list, "<h3 class=\"bar-group\">{group}</h3>");
         for b in &rows {
             let desc = (0..4)
                 .map(|j| format!("{} of {} windows {}", b.bands[j], b.windows, BAND_NAMES[j]))
@@ -1453,7 +1855,7 @@ fn limits_panel(p: &Page) -> String {
             let _ = write!(
                 list,
                 "<div class=\"bars\"><span class=\"row-label\">{}</span>\
-                <div class=\"bar-slot\"><div class=\"rail\" role=\"img\" aria-label=\"{}: {desc}\" title=\"{desc}\">{segs}</div></div>\
+                <div class=\"bar-slot\"><div class=\"rail\" role=\"img\" aria-label=\"{}, {group}: {desc}\" title=\"{desc}\">{segs}</div></div>\
                 <b>{} of {}</b><small>ran out</small></div>",
                 tool_label(p, &b.tool),
                 esc(display_tool(&b.tool)),
@@ -1461,56 +1863,16 @@ fn limits_panel(p: &Page) -> String {
                 fmt_int(b.windows)
             );
         }
-        list.push_str("</div>");
-        panels.push((window, first.window_hours, list));
     }
-
-    let legend: String = BAND_NAMES
-        .iter()
-        .zip(BAND_TONES)
-        .map(|(name, tone)| {
-            format!("<span><i class=\"dot\" style=\"--tone:var(--{tone})\"></i>{name}</span>")
-        })
-        .collect();
-    let legend = format!("<div class=\"tools\">{legend}</div>");
-
-    if panels.is_empty() {
+    if list.is_empty() {
         return format!(
-            "<figure class=\"chart-fig limits\"><p class=\"empty\">No tool has {BANDS_MIN_WINDOWS} closed limit windows in this window yet, so none ran out.</p>{legend}</figure>"
+            "<figure class=\"chart-fig limits\"><p class=\"empty\">No tool has {BANDS_MIN_WINDOWS} closed limit windows in this window yet, which is too few to chart.</p></figure>"
         );
     }
-
-    let name = |w: &str, hours: i64| {
-        if w == "weekly" {
-            "Weekly".to_owned()
-        } else {
-            format!("{hours} hr")
-        }
-    };
-    let mut inputs = String::new();
-    let mut labels = String::new();
-    let mut bodies = String::new();
-    for (i, (w, hours, body)) in panels.iter().enumerate() {
-        if panels.len() > 1 {
-            let _ = write!(
-                inputs,
-                "<input type=\"radio\" class=\"sr\" name=\"limits\" id=\"limits-{w}\"{}>",
-                if i == 0 { " checked" } else { "" }
-            );
-            let _ = write!(
-                labels,
-                "<label for=\"limits-{w}\">{}</label>",
-                name(w, *hours)
-            );
-        }
-        let _ = write!(bodies, "<div class=\"panel\">{body}</div>");
-    }
-    let toggle = match panels.as_slice() {
-        [(w, hours, _)] => format!("<p class=\"note\">{}</p>", name(w, *hours)),
-        _ => format!("<div class=\"toggle\">{labels}</div>"),
-    };
     format!(
-        "<figure class=\"chart-fig toggled limits\">{inputs}<figcaption>{toggle}</figcaption>{bodies}{legend}</figure>"
+        "<figure class=\"chart-fig limits\"><div class=\"bar-list\">{list}\
+        <div class=\"bars bars-axis\" aria-hidden=\"true\"><span class=\"axis-name\">Share of closed windows</span><span class=\"bar-slot axis\"><i>0%</i><i>25%</i><i>50%</i><i>75%</i><i>100%</i></span><span></span><span></span></div>\
+        </div>{legend}</figure>"
     )
 }
 
@@ -1521,14 +1883,25 @@ fn spend_panel(p: &Page) -> String {
     }
     let period = if sp.by_month { "Month" } else { "Week" };
     let mut body = spend_chart(p);
-    let summary_label = if sp.by_month {
+    // The one-week chart shows twelve weeks, so its ledger lists the same
+    // twelve, without a total row: the window's total is the last row.
+    let context = p.window == Window::OneWeek && !p.spend_context.periods.is_empty();
+    let context_totals = p.spend_context.totals();
+    let (sp, row_totals) = if context {
+        (&p.spend_context, &context_totals.rows)
+    } else {
+        (sp, &p.spend_totals.rows)
+    };
+    let summary_label = if context {
+        "Exact weekly figures, last 12 weeks"
+    } else if sp.by_month {
         "Exact monthly figures"
     } else {
         "Exact weekly figures"
     };
     let _ = write!(
         body,
-        "<details class=\"spend-counts\"><summary>{summary_label}</summary><div class=\"table-wrap\"><table class=\"ledger quiet\"><thead><tr><th scope=\"col\">{period}</th>"
+        "<details class=\"spend-counts\"><summary>{summary_label}</summary><div class=\"table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"{summary_label}\"><table class=\"ledger quiet\"><thead><tr><th scope=\"col\">{period}</th>"
     );
     for t in &sp.tools {
         let _ = write!(body, "<th scope=\"col\">{}</th>", tool_label(p, t));
@@ -1538,7 +1911,7 @@ fn spend_panel(p: &Page) -> String {
         body.push_str("<th scope=\"col\">Total</th>");
     }
     body.push_str("</tr></thead><tbody>");
-    for (per, total) in sp.periods.iter().zip(&p.spend_totals.rows) {
+    for (per, total) in sp.periods.iter().zip(row_totals) {
         let _ = write!(body, "<tr><th scope=\"row\">{}</th>", esc(&per.label));
         for (cost, unpriced) in &per.cells {
             let _ = write!(body, "<td>{}</td>", p.audience.usd(*cost, *unpriced));
@@ -1548,15 +1921,18 @@ fn spend_panel(p: &Page) -> String {
         }
         body.push_str("</tr>");
     }
-    body.push_str("<tr class=\"total\"><th scope=\"row\">Total</th>");
-    for (cost, unpriced) in &p.spend_totals.columns {
-        let _ = write!(body, "<td>{}</td>", p.audience.usd(*cost, *unpriced));
-    }
     let all = p.spend_totals.all;
-    if multi {
-        let _ = write!(body, "<td>{}</td>", p.audience.usd(all.0, all.1));
+    if !context {
+        body.push_str("<tr class=\"total\"><th scope=\"row\">Total</th>");
+        for (cost, unpriced) in &p.spend_totals.columns {
+            let _ = write!(body, "<td>{}</td>", p.audience.usd(*cost, *unpriced));
+        }
+        if multi {
+            let _ = write!(body, "<td>{}</td>", p.audience.usd(all.0, all.1));
+        }
+        body.push_str("</tr>");
     }
-    body.push_str("</tr></tbody></table></div>");
+    body.push_str("</tbody></table></div>");
     if all.1 > 0 {
         let _ = write!(
             body,
@@ -1629,10 +2005,10 @@ fn models_section(p: &Page) -> String {
         "Model by task kind"
     };
     let note = if p.audience.is_public() {
-        "Up to six most requested models appear first. Each outer ring marks that model's largest task share; subagents inherit their parent's task.".to_string()
+        "Each cell is the share of that model's requests spent on a task kind, and every bar is drawn on the same 0 to 100% scale. Models run from most to fewest requests, task kinds from most to least common. A subagent counts under its parent's task.".to_string()
     } else {
         format!(
-            "{scope} Requests by canonical model and the session's task label; a subagent counts under its parent's label. Column totals match the label totals of <code>query summary --group-by label{since}</code>{tool_rows}."
+            "{scope} Each cell is the share of that model's requests under a task label, every bar on the same 0 to 100% scale; a subagent counts under its parent's label. Column totals of the exact counts match the label totals of <code>query summary --group-by label{since}</code>{tool_rows}."
         )
     };
     section("models", title, &note, &models_panel(p))
@@ -1646,15 +2022,15 @@ fn agents_section(p: &Page) -> String {
         None => String::new(),
     };
     let title = if p.audience.is_public() {
-        "Subagent activity"
+        "Work handed to subagents"
     } else {
         "How much of my work I hand to subagents"
     };
     let note = if p.audience.is_public() {
-        "Token shares count uncached input and output.".to_string()
+        "A subagent is a helper session that the main agent starts for one part of a task and that reports back when done. The share is subagent tokens over all tokens, counting uncached input and output.".to_string()
     } else {
         format!(
-            "{scope} Tokens are uncached input plus output. Figures match <code>query agents{since}</code>{tool_rows}."
+            "{scope} A subagent is a helper session the main agent starts for one part of a task. The share is subagent tokens over all tokens, uncached input plus output. Figures match <code>query agents{since}</code>{tool_rows}."
         )
     };
     section("agents", title, &note, &agents_panel(p))
@@ -1670,7 +2046,7 @@ fn projects_section(p: &Page) -> String {
         "Time and cost by project"
     };
     let note = if p.audience.is_public() {
-        "Bar length shows estimated API cost; each color shows a tool's share of requests.".to_string()
+        "Bar length is estimated API cost, and each coloured segment is the part of that cost from one tool.".to_string()
     } else {
         format!(
             "{scope} Sessions, tokens and cost match <code>query projects{since}</code>{}. Active time adds up top-level sessions after removing gaps longer than {idle_minutes} minutes. Linked child activity bridges their parent's gaps; unlinked children count separately.",
@@ -1691,9 +2067,9 @@ fn limits_section(p: &Page) -> String {
         "How often I exhaust a window limit"
     };
     let note = if p.audience.is_public() {
-        "Closed plan windows only. Each bar includes at least five windows and excludes model pools.".to_string()
+        "Closed plan windows only, by how full each got before it reset. A bar needs at least five windows; windows that were never opened and model pools are left out.".to_string()
     } else {
-        format!("{scope} Closed windows of each plan's own limits; pools are left out.")
+        format!("{scope} Closed windows of each plan's own limits, by how full each got; windows never opened and pools are left out.")
     };
     section("limits", title, &note, &limits_panel(p))
 }
@@ -1736,15 +2112,15 @@ fn panels(p: &Page) -> String {
 }
 
 pub fn render(p: &Page) -> String {
-    let mut s = String::with_capacity(64 * 1024);
-    s.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    s.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
-    s.push_str("<meta name=\"color-scheme\" content=\"light dark\">\n");
-    s.push_str("<meta name=\"referrer\" content=\"no-referrer\">\n");
-    s.push_str("<meta name=\"description\" content=\"AI coding tool usage habits: hourly activity, API-rate spend, model task mix, and subagent share.\">\n");
-    s.push_str("<title>Usage habits</title>\n<style>\n");
-    s.push_str(CSS);
-    s.push_str("</style>\n</head>\n<body>\n");
+    let mut s = head(
+        "Usage habits",
+        if p.audience.is_public() {
+            "AI coding tool usage: API-rate cost by week and month, task mix by model, subagent share, and cost by project."
+        } else {
+            "AI coding tool usage habits: hourly activity, API-rate spend, model task mix, and subagent share."
+        },
+        &p.audience,
+    );
 
     let value_href = if p.audience.is_public() {
         super::snapshot::VALUE_FILENAME
@@ -1752,14 +2128,14 @@ pub fn render(p: &Page) -> String {
         "/value"
     };
     let self_href = href(p, p.window, p.tool);
-    s.push_str(&masthead(&self_href, value_href, false));
+    s.push_str(&masthead(&self_href, value_href, false, &p.audience));
 
     s.push_str("<main>\n<div class=\"flex title-block\"><div><h1>Usage habits</h1>");
     let provenance = if p.facts.requests == 0 {
         "The store is empty.".to_string()
     } else {
         format!(
-            "{} sessions and {} requests{}.",
+            "All time: {} sessions and {} requests{}. The figures below cover the window selected.",
             fmt_int(p.facts.sessions),
             fmt_int(p.facts.requests),
             match &p.first_label {
@@ -1777,29 +2153,24 @@ pub fn render(p: &Page) -> String {
     s.push_str(&controls(p));
     s.push_str(&hero_metrics(p));
 
-    let activity_title = if p.audience.is_public() {
-        "Activity by hour"
-    } else {
-        "Activity by weekday and hour"
-    };
-    let activity_note = if p.audience.is_public() {
-        format!(
-            "Uncached input and output tokens, local time ({}).{}",
-            esc(&p.tz_label),
-            busiest_hour_sentence(&p.heatmap)
-        )
-    } else {
-        format!(
-            "{} Shade is uncached input plus output tokens{}.{}",
+    // Private pages only: the public model carries no heatmap to render.
+    if let Some(h) = &p.heatmap {
+        let activity_note = format!(
+            "{} Colour is uncached input plus output tokens per week{}.{}",
             window_sentence(p),
             match p.tool {
                 Some(t) => format!(" for {t}"),
                 None => String::new(),
             },
-            busiest_hour_sentence(&p.heatmap)
-        )
-    };
-    s.push_str(&section("activity", activity_title, &activity_note, &activity(p)));
+            busiest_hour_sentence(h)
+        );
+        s.push_str(&section(
+            "activity",
+            "Activity by weekday and hour",
+            &activity_note,
+            &activity(p, h),
+        ));
+    }
 
     let cmd = match p.window.since_arg() {
         Some(a) => format!("query summary --since {a}"),
@@ -1819,7 +2190,7 @@ pub fn render(p: &Page) -> String {
     if p.audience.is_public() {
         let _ = write!(
             s,
-            "De-identified export. Generated {}. Window: {}. Costs are estimates at API list prices, rounded to the nearest dollar{}.",
+            "De-identified export with nothing finer than weekly totals, in whole weeks to {}. Window: {}. Costs are estimates at API list prices, rounded to the nearest dollar{}.",
             esc(&p.now_label),
             p.window.label(),
             match &p.rates_fetched_at {
@@ -1840,20 +2211,17 @@ pub fn render(p: &Page) -> String {
     }
     s.push_str("</p>\n</footer>\n<script>\n");
     s.push_str(JS);
+    if p.heatmap.is_some() {
+        s.push_str(ACTIVITY_JS);
+    }
     s.push_str("</script>\n</body>\n</html>\n");
     s
 }
 
 /// The page when there is no store file yet.
 pub fn render_missing(db_path: &str) -> String {
-    let mut s = String::new();
-    s.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    s.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
-    s.push_str("<meta name=\"color-scheme\" content=\"light dark\">\n");
-    s.push_str("<title>Usage habits</title>\n<style>\n");
-    s.push_str(CSS);
-    s.push_str("</style>\n</head>\n<body>\n");
-    s.push_str(&masthead("/", "/value", false));
+    let mut s = head("Usage habits", "AI coding tool usage habits.", &Audience::Private);
+    s.push_str(&masthead("/", "/value", false, &Audience::Private));
     s.push_str("<main>\n<div class=\"flex title-block\"><div><h1>Usage habits</h1>\n");
     let _ = write!(
         s,
@@ -1908,6 +2276,250 @@ mod tests {
                 "<a href=\"https://github.com/demo/public-repo\" rel=\"noopener\">public-repo</a>"
             ));
             assert!(!public.contains("/home/demo/"));
+        }
+    }
+
+    /// A project's bar is as long as its cost, so each segment must be one
+    /// tool's part of that cost, and the parts must add up to the bar.
+    #[test]
+    fn project_segments_are_per_tool_cost_and_sum_to_the_bar() {
+        let store = crate::serve::data::tests::panel_fixture();
+        let page = super::super::routes::load_page(
+            &store.conn,
+            super::super::routes::Params {
+                window: Some(Window::All),
+                tool: None,
+            },
+            crate::serve::data::tests::NOW,
+            &chrono::Local,
+            None,
+        )
+        .unwrap();
+        let mut mixed = 0;
+        for line in &page.projects.lines {
+            let Some(total) = line.row.tokens.estimated_cost_usd else {
+                continue;
+            };
+            let rail = project_rail(&page, &line.tools, 50.0, true);
+            let flexes: Vec<f64> = rail
+                .split("style=\"flex:")
+                .skip(1)
+                .map(|s| s[..s.find('"').unwrap()].parse().unwrap())
+                .collect();
+            let costs: Vec<f64> = line
+                .tools
+                .iter()
+                .filter_map(|t| t.2.filter(|c| *c > 0.0))
+                .collect();
+            assert_eq!(flexes.len(), costs.len());
+            for (f, c) in flexes.iter().zip(&costs) {
+                assert!((f - c).abs() < 1e-3, "segment {f} is not cost {c}");
+            }
+            assert!((flexes.iter().sum::<f64>() - total).abs() < 1e-3);
+            assert!(rail.contains("Estimated cost: "));
+            assert!(rail.contains("Share of requests: "));
+            if line.tools.len() > 1 {
+                mixed += 1;
+                // Requests and cost split differently, so the old request
+                // weights would draw different segments.
+                let requests: i64 = line.tools.iter().map(|t| t.1).sum();
+                assert!(line.tools.iter().any(|t| {
+                    let by_requests = t.1 as f64 / requests as f64;
+                    let by_cost = t.2.unwrap_or(0.0) / total;
+                    (by_requests - by_cost).abs() > 0.01
+                }));
+            }
+        }
+        assert!(mixed > 0, "fixture has a project used from two tools");
+        // With no priced request anywhere the bars fall back to requests.
+        let fallback = project_rail(
+            &page,
+            &[("codex".into(), 3, None), ("claude-code".into(), 1, None)],
+            50.0,
+            false,
+        );
+        assert!(fallback.contains("flex:3.0000") && !fallback.contains("Estimated cost"));
+    }
+
+    /// A box in a plot's own units: x from, x to, y from, y to, and its text.
+    type PlotBox = (f64, f64, f64, f64, String);
+
+    fn attr(tag: &str, name: &str) -> Option<String> {
+        let from = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        Some(tag[from..].split('"').next()?.to_owned())
+    }
+
+    /// Every drawing in the cost chart: its size, text boxes and bars. A
+    /// character is taken as 0.6 of the font size, the advance of the page's
+    /// monospace fonts; a line is 0.75 above the baseline and 0.2 below.
+    fn plots(chart: &str) -> Vec<(f64, Vec<PlotBox>, Vec<PlotBox>)> {
+        chart
+            .split("<svg")
+            .skip(1)
+            .map(|svg| {
+                let head = svg.split('>').next().unwrap();
+                let size = if head.contains("spend-narrow") { 12.0 } else { 14.0 };
+                let view = attr(head, "viewBox").unwrap();
+                let width: f64 = view.split(' ').nth(2).unwrap().parse().unwrap();
+                let num = |tag: &str, name: &str| -> f64 { attr(tag, name).unwrap().parse().unwrap() };
+                let texts = svg
+                    .split("<text")
+                    .skip(1)
+                    .map(|t| {
+                        let (tag, rest) = t.split_once('>').unwrap();
+                        let words = rest.split('<').next().unwrap().to_owned();
+                        let w = words.chars().count() as f64 * size * 0.6;
+                        let (x, y) = (num(tag, "x"), num(tag, "y"));
+                        let left = match attr(tag, "text-anchor").as_deref() {
+                            Some("middle") => x - w / 2.0,
+                            Some("end") => x - w,
+                            _ => x,
+                        };
+                        (left, left + w, y - size * 0.75, y + size * 0.2, words)
+                    })
+                    .collect();
+                let bars = svg
+                    .split("<rect")
+                    .skip(1)
+                    .map(|t| {
+                        let tag = t.split('>').next().unwrap();
+                        let (x, y) = (num(tag, "x"), num(tag, "y"));
+                        (x, x + num(tag, "width"), y, y + num(tag, "height"), "bar".into())
+                    })
+                    .collect();
+                (width, texts, bars)
+            })
+            .collect()
+    }
+
+    fn hit(a: &PlotBox, b: &PlotBox) -> bool {
+        a.0 < b.1 && b.0 < a.1 && a.2 < b.3 && b.2 < a.3
+    }
+
+    /// No text on text, no text past the plot, no value on a bar.
+    fn assert_clear(name: &str, chart: &str) {
+        for (width, texts, bars) in plots(chart) {
+            for (i, a) in texts.iter().enumerate() {
+                assert!(a.0 >= 0.0 && a.1 <= width && a.2 >= 0.0, "{name} {width}: {a:?} is cut off");
+                for b in texts[..i].iter().chain(&bars) {
+                    assert!(!hit(a, b), "{name} {width}: {a:?} meets {b:?}");
+                }
+            }
+        }
+    }
+
+    fn cost_page(window: Window, labels: &[String], totals: &[f64], pace: Option<f64>) -> Page {
+        let store = crate::serve::data::tests::panel_fixture();
+        let mut page = super::super::routes::load_page(
+            &store.conn,
+            super::super::routes::Params { window: Some(window), tool: None },
+            crate::serve::data::tests::NOW,
+            &chrono::Local,
+            None,
+        )
+        .unwrap();
+        let spend = Spend {
+            by_month: window == Window::All,
+            tools: vec!["codex".into()],
+            periods: labels
+                .iter()
+                .zip(totals)
+                .map(|(l, c)| crate::serve::data::SpendPeriod { label: l.clone(), cells: vec![(Some(*c), 0)] })
+                .collect(),
+            current: pace.map(|covered| crate::serve::data::MonthSoFar { days: 31.0, elapsed: covered, covered: vec![covered] }),
+        };
+        page.spend_totals = spend.totals();
+        page.spend = spend.clone();
+        page.spend_context = spend;
+        page
+    }
+
+    const WEEKS: [&str; 12] = [
+        "30 Sep", "7 Oct", "14 Oct", "21 Oct", "28 Oct", "4 Nov", "11 Nov", "18 Nov", "25 Nov",
+        "2 Dec", "9 Dec", "16 Dec",
+    ];
+    const WEEK_TOTALS: [f64; 12] = [
+        86.0, 187.0, 1458.0, 844.0, 749.0, 1108.0, 2555.0, 3054.0, 2755.0, 2706.0, 3187.0, 2494.0,
+    ];
+
+    fn weeks() -> Vec<String> {
+        WEEKS.iter().map(|w| format!("from {w}")).collect()
+    }
+
+    #[test]
+    fn weekly_cost_labels_never_collide() {
+        for window in [Window::TwelveWeeks, Window::OneWeek] {
+            let chart = spend_chart(&cost_page(window, &weeks(), &WEEK_TOTALS, None));
+            for (width, texts, _) in plots(&chart) {
+                let find = |w: &str| texts.iter().find(|t| t.4 == w);
+                // The latest date stays; its neighbour goes when they would meet.
+                let last = find("16 Dec").expect("the latest week is dated");
+                assert!(
+                    find("9 Dec").is_none_or(|t| !hit(t, last)),
+                    "{width}: 9 Dec is drawn on 16 Dec"
+                );
+                assert!(find("$3,187").is_some(), "{width}: highest week has no value");
+                assert!(find("$2,494").is_some(), "{width}: latest week has no value");
+            }
+            assert_clear("12 weeks", &chart);
+        }
+    }
+
+    /// Shapes that press hardest on the values: level columns, a peak beside
+    /// the newest, six-figure totals, a projection above or below its peers.
+    #[test]
+    fn cost_labels_stay_clear_for_every_count_and_shape() {
+        let months = [
+            "Jan 2026", "Feb 2026", "Mar 2026", "Apr 2026", "May 2026", "Jun 2026", "Jul 2026",
+            "Aug 2026", "Sep 2026", "Oct 2026", "Nov 2026", "Dec 2026",
+        ]
+        .map(str::to_owned);
+        type Shape = fn(usize, usize) -> f64;
+        let shapes: [(&str, Shape); 7] = [
+            ("level", |_, _| 3187.0),
+            ("rising", |i, _| 100.0 + 900.0 * i as f64),
+            ("falling", |i, n| 100.0 + 900.0 * (n - i) as f64),
+            ("peak before the last", |i, n| if i + 2 == n { 3187.0 } else { 3170.0 }),
+            ("zigzag", |i, _| if i % 2 == 0 { 2999.0 } else { 40.0 }),
+            ("six figures", |i, _| 123_456.0 + 7.0 * i as f64),
+            ("only the last", |i, n| if i + 1 == n { 1234.0 } else { 0.0 }),
+        ];
+        for (name, shape) in shapes {
+            for n in 1..=12 {
+                let totals: Vec<f64> = (0..n).map(|i| shape(i, n)).collect();
+                let (last, top) = (totals[n - 1], totals.iter().copied().fold(0.0, f64::max));
+                let weekly = cost_page(Window::TwelveWeeks, &weeks()[12 - n..], &totals, None);
+                let mut pages = vec![(weekly, last)];
+                for covered in [2.0, 23.0, 30.5] {
+                    let page = cost_page(Window::All, &months[12 - n..], &totals, Some(covered));
+                    pages.push((page, last * 31.0 / covered));
+                }
+                for (page, latest) in pages {
+                    let chart = spend_chart(&page);
+                    let name = format!("{name}, {n} columns");
+                    assert_clear(&name, &chart);
+                    let drawn = plots(&chart);
+                    assert_eq!(drawn.len(), PLOT_SIZES.len());
+                    for (width, texts, _) in drawn {
+                        for v in [latest, top] {
+                            let label = fmt_usd_whole(v);
+                            // The month so far may give way to its projection.
+                            if v == last && latest > last {
+                                continue;
+                            }
+                            assert!(texts.iter().any(|t| t.4 == label), "{name} {width}: no {label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Exactly one drawing is on show in every band of widths, and in print.
+    #[test]
+    fn every_plot_size_has_a_rule_that_shows_it() {
+        for size in &PLOT_SIZES[1..] {
+            assert!(CSS.contains(&format!(".plot.{} {{\n    display: block;", size.class)));
         }
     }
 

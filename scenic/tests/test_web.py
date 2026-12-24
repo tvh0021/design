@@ -107,6 +107,35 @@ def test_moments_carry_minutes_from_the_start_in_drive_order():
     assert mins[1] == pytest.approx(3.5, abs=0.1)
 
 
+def test_payload_times_reasons_and_passes_follow_the_line():
+    ctx = ladder()
+    st, out = App(ctx=ctx, geocoder=FakeGeocoder()).api("POST", "/api/route", {"from": A, "to": B})
+    assert st == 200, out
+    for r in out["routes"]:
+        at = r["minutes_at"]
+        assert len(at) == len(r["line"]) and at == sorted(at)
+        assert at[0] == 0 and at[-1] == pytest.approx(r["minutes"], abs=0.1)
+        assert r["reasons"] is None  # scores without the four signals
+    fast, top = out["routes"]
+    assert fast["passes"] == [] and top["passes"] == ["Toy Lake"]
+    assert top["minutes_at"] == pytest.approx([0, 0.5, 4.5, 5.0])  # the straight middle is one segment
+
+    # with the signals, each run names its largest one; a water run also names its lake
+    ctx.parts = np.array([[0.0, 0.1, 0.0, 0.05]] * 4 + [[0.3, 0.1, 0.05, 0.1]] * 4)
+    out = App(ctx=ctx, geocoder=FakeGeocoder()).api("POST", "/api/route", {"from": A, "to": B})[1]
+    fast, top = out["routes"]
+    assert [len(r["reasons"]) for r in out["routes"]] == [len(r["runs"]) for r in out["routes"]]
+    assert fast["reasons"] == [["hills", None]] and top["reasons"] == [["water", "Toy Lake"]]
+
+
+def test_run_reasons_weigh_edges_by_drive_time():
+    ctx = ladder()
+    ctx.parts = np.zeros((8, 4))
+    ctx.parts[4] = [0.4, 0, 0, 0]  # 30 s of water
+    ctx.parts[5] = [0, 0, 0.15, 0]  # 120 s of views
+    assert web.run_reasons(ctx, np.array([4, 5, 6, 7]), [(0, 2), (0, 1)]) == [["views", None], ["water", None]]
+
+
 def test_routes_carry_role_index_and_mean_s_percentile(app):
     _, out = app.api("POST", "/api/route", {"from": A, "to": B})
     fast, top = out["routes"]
@@ -278,6 +307,17 @@ def test_display_geometry_is_simplified_and_runs_stay_exact():
     # the class boundary is the shared node of edges 19 and 20, exactly
     assert d["line"][d["runs"][0][1]] == [43.0, round(-76.0 + 0.2, 5)]
     assert d["line"][0] == [43.0, -76.0] and d["line"][-1] == [43.0, round(-76.0 + 0.4, 5)]
+
+
+def test_minutes_survive_simplification_and_are_exact_at_junctions():
+    g = zigzag_graph()
+    d = route_display(g, np.where(np.arange(40) < 20, 0.1, 0.9), _SR(g.route(0, 40)), [0.2, 0.4, 0.6, 0.8],
+                      max_points=500)
+    at = d["minutes_at"]
+    assert len(at) == len(d["line"]) and at == sorted(at)
+    assert at[0] == 0 and at[-1] == pytest.approx(400 / 60, abs=0.006)
+    assert at[d["runs"][0][1]] == pytest.approx(200 / 60, abs=0.006)
+    assert d["spans"] == [(0, 20), (20, 40)]
 
 
 def test_small_routes_are_not_simplified_beyond_half_a_metre():
@@ -515,6 +555,15 @@ def test_server_binds_to_loopback_only(live):
     assert "host" not in inspect.signature(web.serve).parameters
 
 
+def test_server_binds_without_a_reverse_dns_lookup(app, monkeypatch):
+    def lookup(*a):
+        raise AssertionError("reverse DNS lookup")
+
+    monkeypatch.setattr("socket.getfqdn", lookup)
+    srv = make_server(app, 0)
+    srv.server_close()
+
+
 def test_http_round_trip(live):
     st, _, data = request(live, "GET", "/api/health")
     assert st == 200 and json.loads(data)["status"] == "ready"
@@ -529,6 +578,8 @@ def test_http_round_trip(live):
     assert st == 200 and data[:4] == b"\x89PNG"
     st, _, data = request(live, "GET", "/static/app.js")
     assert st == 200 and b"/api/route" in data
+    st, hdr, data = request(live, "GET", "/static/favicon.svg")
+    assert st == 200 and hdr["Content-Type"] == "image/svg+xml" and data.startswith(b"<svg ")
 
 
 def test_http_refuses_foreign_hosts_forms_and_traversal(live):
@@ -581,6 +632,13 @@ def test_csp_allows_the_three_base_layers_and_nothing_else():
     # every https host the page loads images from is in img-src
     for host in set(re.findall(r"L\.tileLayer\(\s*\"https://([^/]+)/", js)):
         assert "https://" + host in web.CSP
+
+
+def test_base_maps_are_shown_as_the_provider_draws_them():
+    js, css = ((web.STATIC_DIR / n).read_text() for n in ("app.js", "app.css"))
+    for word in ("createTile", "getImageData", "canvas"):
+        assert word not in js
+    assert "filter:" not in css
 
 
 def test_self_hosted_leaflet_matches_its_integrity_hashes():
@@ -739,7 +797,7 @@ def test_demo_html_uses_relative_self_hosted_assets_only(demo_site):
     html = (demo_site / "index.html").read_text()
     assert '<html lang="en" data-mode="demo">' in html
     assert 'http-equiv="Content-Security-Policy"' in html and "frame-ancestors" not in html
-    assert "Preset demo routes. The interactive planner runs locally" in html
+    assert "These drives were computed ahead of time" in html
     refs = re.findall(r'<(?:script|link)[^>]+(?:src|href)="([^"]+)"', html)
     assert refs and all(r.startswith("static/") or r.startswith("data:") for r in refs), refs
     for r in refs:
@@ -755,21 +813,25 @@ def test_demo_html_uses_relative_self_hosted_assets_only(demo_site):
 
 
 def test_demo_mode_makes_no_api_calls():
-    """The page's only network calls are `api()` (live mode, /api/*) and
-    `demoFetch()` (demo mode, relative data/ paths). In demo mode `api()`
-    throws before fetching, and nothing that calls it is wired up."""
+    """The page's only network calls are `api()` (/api/*) and `demoFetch()`
+    (relative data/ paths). On a static page `api()` throws before fetching
+    unless the build names a live router, and nothing that calls it is wired up."""
     js = (web.STATIC_DIR / "app.js").read_text()
     assert len(re.findall(r"\bfetch\(", js)) == 2
-    assert re.search(r"async function api\(path, body\) \{\s*if \(DEMO\) throw", js)
+    assert re.search(r"async function api\(path, body, signal\) \{\s*if \(STATIC && !LIVE\) throw", js)
     assert re.search(r"async function demoFetch\(file\) \{[^}]*\bfetch\(file", js)
     for m in re.finditer(r"demoFetch\(([^)]*)\)", js):
         assert m.group(1) in ("file", '"data/presets.json"', "p.file"), m.group(0)
     assert not re.search(r"XMLHttpRequest|sendBeacon|WebSocket|EventSource", js)
-    # the live wiring (search, Find routes, health polling) sits in the non-demo branch only
-    demo_branch = js[js.index("if (DEMO) {\n    startDemo();"):]
-    live = demo_branch[demo_branch.index("} else {"):]
-    for call in ("pollHealth();", 'wireSearch("a");', 'addEventListener("click", findRoutes)'):
-        assert js.count(call) == 1 and call in live, call
+    # the planner is wired up by `scenic serve`, or by the planner's view of a page with a live router
+    wiring = _js_function(js, "function wirePlanner(")
+    for call in ('wireSearch("a");', 'addEventListener("click", findRoutes)'):
+        assert js.count(call) == 1 and call in wiring, call
+    static, local = js[js.index("  if (STATIC) {\n    startDemo();"):].split("} else {", 1)
+    assert "wirePlanner" not in static and "wirePlanner();" in local and "pollHealth();" in local
+    assert js.count("wirePlanner()") == 3 and js.count("pollHealth();") == 1
+    assert "wirePlanner();" in _js_function(js, "function setView(")
+    assert "if (LIVE) startLive();" in _js_function(js, "async function startDemo(") and js.count("startLive()") == 2
     assert "if (!s || DEMO) return;" in js  # getWaypoints
 
 
@@ -841,21 +903,37 @@ def test_app_js_has_no_unused_source_url():
     assert "SOURCE_URL" not in (web.STATIC_DIR / "app.js").read_text()
 
 
-# ---- page design: self-hosted Spectral (docs/WEB.md, "Design") ----------------------
+# ---- page design: self-hosted fonts (docs/WEB.md, "Design") ----------------------
+
+def test_scenery_ramp_is_the_same_in_css_and_js_and_only_gets_lighter():
+    css, js = ((web.STATIC_DIR / n).read_text() for n in ("app.css", "app.js"))
+    ramp = re.findall(r"--s[0-4]: (#[0-9a-f]{6});", css)
+    assert len(ramp) == 5
+    assert re.findall(r"#[0-9a-f]{6}", re.search(r"const S_COLORS = \[(.*?)\]", js)[1]) == ramp
+
+    def luminance(colour):
+        v = [int(colour[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+        v = [c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4 for c in v]
+        return 0.2126 * v[0] + 0.7152 * v[1] + 0.0722 * v[2]
+
+    light = [luminance(c) + 0.05 for c in ramp]
+    assert all(b > 1.25 * a for a, b in zip(light, light[1:]))
+
 
 def test_vendored_fonts_referenced_by_app_css_exist():
     css = (web.STATIC_DIR / "app.css").read_text()
     urls = re.findall(r'url\(\s*"?([^")]+)"?\s*\)', css)
     fonts = [u for u in urls if u.endswith(".woff2")]
-    assert len(fonts) == 6 and len(set(fonts)) == 6
+    assert len(fonts) == 2 and len(set(fonts)) == 2
     for u in urls:
         assert not re.match(r"(?:https?:|data:)?//", u), u  # self-hosted only (CSP default-src 'self')
         f = web.STATIC_DIR / u
         assert f.is_file(), u
         if u.endswith(".woff2"):
             assert f.read_bytes()[:4] == b"wOF2", u
-    assert css.count("font-display: swap") == 6
-    assert (web.STATIC_DIR / "vendor/spectral/OFL.txt").is_file()
+    assert css.count("font-display: swap") == 2
+    for u in fonts:  # each font travels with its license
+        assert (web.STATIC_DIR / u).with_name("OFL.txt").is_file(), u
     html = (web.STATIC_DIR / "index.html").read_text()
     assert "fonts.googleapis" not in html + css and "fonts.gstatic" not in html + css
     for pre in re.findall(r'<link rel="preload" href="([^"]+)"', html):
@@ -870,6 +948,14 @@ def test_page_carries_the_site_nav_and_no_email():
     assert "mailto:" not in html and not re.search(r"[\w.+-]+@[\w-]+\.[\w.]+", html)
 
 
+def test_page_head_has_a_local_icon_a_description_and_a_scripts_off_note():
+    html = (web.STATIC_DIR / "index.html").read_text()
+    icon = re.search(r'<link rel="icon" href="([^"]+)"', html)
+    assert icon and icon[1].startswith("static/") and (web.STATIC_DIR.parent / icon[1]).is_file()  # the CSP allows no other host
+    assert '<meta name="description" content="Scenic drives across New York State.">' in html
+    assert re.search(r"<noscript>.*This map needs JavaScript\..*</noscript>", html)
+
+
 def test_demo_html_still_finds_its_markers():
     from scenic.web.demo import demo_html
 
@@ -879,11 +965,65 @@ def test_demo_html_still_finds_its_markers():
     assert out.index('<meta charset="utf-8">') < out.index("Content-Security-Policy") < out.index("<title>")
 
 
+def test_live_url_adds_a_meta_tag_and_one_csp_source_and_nothing_else():
+    from scenic.web.demo import demo_html, live_origin
+
+    src = (web.STATIC_DIR / "index.html").read_text()
+    plain = demo_html(src)
+    assert "wanderers-live" not in plain and "connect-src 'self';" in plain
+    url = live_origin("https://Wanderers.Tail1234.ts.net/")
+    assert url == "https://wanderers.tail1234.ts.net"
+    out = demo_html(src, url)
+    assert f"connect-src 'self' {url};" in out and f'<meta name="wanderers-live" content="{url}">' in out
+    assert out.count(url) == 2
+    back = out.replace(f"connect-src 'self' {url};", "connect-src 'self';")
+    assert back.replace(f'\n<meta name="wanderers-live" content="{url}">', "") == plain
+
+
+@pytest.mark.parametrize("url, want", [
+    ("https://a.ts.net", "https://a.ts.net"), ("https://a.ts.net:443/", "https://a.ts.net"),
+    ("https://a.ts.net:8443", "https://a.ts.net:8443"), ("http://127.0.0.1:8045", "http://127.0.0.1:8045"),
+    ("http://a.ts.net", None), ("https://a.ts.net/api", None), ("https://u:p@a.ts.net", None), ("a.ts.net", None),
+    ("https://a.ts.net; script-src *", None), ('https://a.ts.net"><script>', None), ("https://a.ts.net?x", None),
+    ("https://a.ts.net:99999", None), ("", None)])
+def test_live_url_must_be_a_bare_https_origin(url, want):
+    from scenic.web.demo import DemoError, live_origin
+
+    if want is None:
+        with pytest.raises(DemoError):
+            live_origin(url)
+    else:
+        assert live_origin(url) == want
+
+
+def test_build_site_with_a_live_url_changes_only_index_html(tmp_path, demo_site):
+    from scenic.web.demo import DemoError, build_site
+
+    presets = tmp_path / "demo.toml"
+    presets.write_text(DEMO_TOML)
+    args = dict(presets_path=presets, ctx=ladder(two_moments=True), log=lambda s: None)
+    with pytest.raises(DemoError):
+        build_site(out=tmp_path / "bad", live_url="ftp://x", **args)
+    assert not (tmp_path / "bad").exists()
+    a, b = build_site(out=tmp_path / "a", **args), build_site(out=tmp_path / "b", live_url="https://a.ts.net", **args)
+    files = sorted(f.relative_to(a) for f in a.rglob("*") if f.is_file())
+    assert files == sorted(f.relative_to(b) for f in b.rglob("*") if f.is_file())
+
+    def same(f):
+        x, y = (a / f).read_bytes(), (b / f).read_bytes()
+        if f.suffix == ".json":  # waypoint answers carry their own timing, and the index lists file sizes that move with it
+            x, y = (re.sub(rb'"(seconds|bytes)":[0-9.e-]+', b"", t) for t in (x, y))
+        return x == y
+
+    assert [str(f) for f in files if not same(f)] == ["index.html"]
+
+
 def test_demo_site_carries_the_fonts(demo_site):
     css = (demo_site / "static/app.css").read_text()
     for u in re.findall(r'url\(\s*"?([^")]+)"?\s*\)', css):
         assert (demo_site / "static" / u).is_file(), u
-    assert (demo_site / "static/vendor/spectral/OFL.txt").is_file()
+    for d in ("instrument-serif", "plus-jakarta-sans"):
+        assert (demo_site / "static/vendor" / d / "OFL.txt").is_file(), d
 
 
 # ---- Mode 2: /api/loop and /api/loop/features -------------------------------------
@@ -1226,8 +1366,7 @@ def test_loop_static_markup_demo_hiding_and_live_wiring():
 
     assert 'html[data-mode="demo"] #panel-loop' in css
 
-    demo_branch = js[js.index("if (DEMO) {\n    startDemo();"):]
-    live = demo_branch[demo_branch.index("} else {"):]
+    live = _js_function(js, "function wirePlanner(")
     for call in ('wireSearch("h");', "wireAnchorSearch();", 'addEventListener("click", findLoops)'):
         assert js.count(call) == 1 and call in live, call
 

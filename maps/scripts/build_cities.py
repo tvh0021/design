@@ -10,7 +10,7 @@ import json
 import os
 import sys
 
-SOURCE_CSV = "/Volumes/T7/MacbookProM1/Documents/Data_Science/worldcities.csv"
+SOURCE_CSV = "worldcities.csv"   # or pass the path as the first argument
 OUTPUT_JSON = os.path.join(os.path.dirname(__file__), "..", "data", "cities10k.json")
 CURATED_JSON = os.path.join(os.path.dirname(__file__), "..", "data", "curated_locations.json")
 

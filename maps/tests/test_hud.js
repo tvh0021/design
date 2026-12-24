@@ -2,7 +2,7 @@
  * Test suite for maps/src/hud.js and maps/src/style.css
  *
  * Verifies:
- * 1. Helper formatting functions: formatCoordinate, formatDistance, formatDuration, formatWindPenalty.
+ * 1. Helper formatting functions: formatDistance, formatDuration, describeWind, describeAntipodal.
  * 2. HUD Component instantiation and DOM element hierarchy.
  * 3. Combobox search, autocomplete rendering, and keyboard navigation (ArrowDown, ArrowUp, Enter, Escape).
  * 4. 1-click Swap Cities button functionality and visual feedback.
@@ -18,12 +18,15 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import {
-  formatCoordinate,
   formatDistance,
   formatDuration,
   formatWindPenalty,
+  describeWind,
+  describeAntipodal,
   FlightHUD,
   createFlightHUD,
+  positionLabel,
+  LEGEND_TEXT,
   ANTIPODAL_CALLOUT_TEXT
 } from '../src/hud.js';
 
@@ -329,30 +332,24 @@ async function runAsyncTest(name, fn) {
 console.log('Running HUD & Frontend Styling Test Suite...\n');
 
 // 1. Verify CSS Asset File
-test('style.css exists, contains cosmic theme tokens and responsive rules', () => {
+test('style.css carries the shared site tokens, the app accents and the responsive rules', () => {
   const cssPath = resolve(__dirname, '../src/style.css');
   assert.ok(existsSync(cssPath), 'maps/src/style.css must exist');
 
   const css = readFileSync(cssPath, 'utf-8');
-  assert.ok(css.includes('#070a13'), 'Must contain obsidian deep space background #070a13');
-  assert.ok(css.includes('#06b6d4'), 'Must contain cyan accent #06b6d4');
-  assert.ok(css.includes('#f59e0b'), 'Must contain amber origin accent #f59e0b');
-  assert.ok(css.includes('#10b981'), 'Must contain emerald destination accent #10b981');
-  assert.ok(css.includes('backdrop-filter: var(--blur-glass)'), 'Must contain glassmorphism backdrop-filter');
+  for (const token of ['#0d1922', '#152532', '#294052', '#47637a', '#eef3f6', '#90a8ba', '#58b9d6']) {
+    assert.ok(css.includes(token), `Must contain the shared site token ${token}`);
+  }
+  assert.ok(css.includes('#f59e0b'), 'Must contain the amber origin accent');
+  assert.ok(css.includes('#fb4a5c'), 'Must contain the rose destination accent');
+  assert.ok(css.includes('"Instrument Serif"') && css.includes('"Plus Jakarta Sans"'), 'Must name both typefaces');
   assert.ok(css.includes('@media (max-width: 639px)'), 'Must contain mobile responsive breakpoint');
+  assert.ok(css.includes('@media (prefers-reduced-motion: reduce)'), 'Must respect reduced motion');
   assert.ok(css.includes('tabular-nums'), 'Must utilize tabular numerals for metrics');
+  assert.ok(!/border-radius:\s*(?!0|50%)[0-9]/.test(css), 'Controls are square: no rounded corners');
 });
 
 // 2. Unit Tests for Formatting Functions
-test('formatCoordinate formats lat/lng with hemisphere symbols', () => {
-  assert.equal(formatCoordinate(48.8566, 2.3522), '48.86° N, 2.35° E');
-  assert.equal(formatCoordinate(-33.8688, 151.2093), '33.87° S, 151.21° E');
-  assert.equal(formatCoordinate(37.7749, -122.4194), '37.77° N, 122.42° W');
-  assert.equal(formatCoordinate(-41.2865, -174.7762), '41.29° S, 174.78° W');
-  assert.equal(formatCoordinate(NaN, 0), '—');
-  assert.equal(formatCoordinate(undefined, null), '—');
-});
-
 test('formatDistance produces formatted km and miles with thousands separators', () => {
   const d1 = formatDistance(5570.4, 3461.2);
   assert.equal(d1.km, '5,570 km');
@@ -376,23 +373,42 @@ test('formatDuration converts decimal hours to "Xh Ym"', () => {
   assert.equal(formatDuration(13.0), '13h 00m');
 });
 
-test('formatWindPenalty details prevailing jet stream effects', () => {
-  // Westbound flight with penalty
+test('describeWind words the jet stream effect by its sign and calls it typical', () => {
+  const head = describeWind(0.55, 7.5);
+  assert.equal(head.type, 'headwind');
+  assert.equal(head.text, '33 min slower into the typical jet stream');
+
+  const tail = describeWind(-29 / 60, 10);
+  assert.equal(tail.type, 'tailwind');
+  assert.equal(tail.text, '29 min faster with the typical jet stream');
+  assert.equal(describeWind(-66 / 60, 21).text, '1 h 06 min faster with the typical jet stream');
+
+  // A small headwind is still a headwind (it used to be labelled "Optimal Tailwind").
+  const paris = { name: 'Paris', lat: 48.8567, lng: 2.3522 };
+  const london = { name: 'London', lat: 51.5072, lng: -0.1275 };
+  const short = computeGeodesic(paris, london);
+  assert.ok(short.prevailingWindAdjustmentHours > 0 && short.prevailingWindAdjustmentHours < 0.05);
+  const small = describeWind(short.prevailingWindAdjustmentHours, short.nominalFlightTimeHours);
+  assert.equal(small.type, 'headwind');
+  assert.equal(small.text, '1 min slower into the typical jet stream');
+
+  // Only an effect that rounds to zero minutes is called none; never a tailwind.
+  const none = describeWind(0.004, 6.2);
+  assert.equal(none.type, 'neutral');
+  assert.ok(!/tailwind|faster|slower/i.test(none.text));
+  assert.equal(describeWind(0, 0).text, '');
+  for (const w of [head, tail, small, none]) assert.ok(!/live|current|today/i.test(w.text), 'never implies live wind');
+});
+
+test('formatWindPenalty keeps its shape and follows describeWind', () => {
   const headwind = formatWindPenalty(0.85, 7.5);
   assert.equal(headwind.type, 'headwind');
-  assert.ok(headwind.penaltyMinutes > 0);
-  assert.ok(headwind.text.includes('headwind delay'));
-  assert.ok(headwind.text.includes('westerly jet stream'));
-
-  // Eastbound flight with no penalty
-  const tailwind = formatWindPenalty(0, 6.2);
-  assert.equal(tailwind.type, 'tailwind');
-  assert.equal(tailwind.penaltyMinutes, 0);
-  assert.ok(tailwind.text.includes('tailwind') || tailwind.text.includes('optimal'));
-
-  // Degenerate/empty
-  const empty = formatWindPenalty(0, 0);
-  assert.equal(empty.type, 'neutral');
+  assert.equal(headwind.penaltyMinutes, 51);
+  assert.ok(headwind.penaltyPercent > 11 && headwind.penaltyPercent < 12);
+  assert.equal(formatWindPenalty(-0.5, 10).penaltyMinutes, -30);
+  assert.equal(formatWindPenalty(0.02, 1).type, 'headwind', 'a 1.2 min headwind is not a tailwind');
+  assert.equal(formatWindPenalty(0, 6.2).type, 'neutral');
+  assert.equal(formatWindPenalty(0, 0).type, 'neutral');
 });
 
 // 3. HUD Component Initialization & DOM Element Generation
@@ -611,6 +627,29 @@ await runAsyncTest('Combobox shows non-selectable hints and marks curated places
   hud.destroy();
 });
 
+await runAsyncTest('Results that share a name and a country show where each one is', async () => {
+  const { doc, container } = createTestEnvironment();
+  const directory = new CityDirectory();
+  directory.load([
+    ['Springfield', 'United States', 37.1943, -93.2916],
+    ['Springfield', 'United States', 42.1155, -72.5395],
+    ['Springvale', 'Australia', -37.95, 145.15]
+  ]);
+  const hud = createFlightHUD(container, { document: doc, directory });
+  const box = hud.originCombobox;
+  box.input.value = 'Spring';
+  box.input.dispatchEvent({ type: 'input' });
+  await new Promise(r => setTimeout(r, 120));
+  const tags = box.dropdown.querySelectorAll('.option-country-tag').map(tag => tag.textContent);
+  assert.deepEqual(tags, [
+    'United States · 37.2°N 93.3°W',
+    'United States · 42.1°N 72.5°W',
+    'Australia'
+  ]);
+  assert.equal(positionLabel({ lat: -33.87, lng: 151.21 }), '33.9°S 151.2°E');
+  hud.destroy();
+});
+
 // 6. Keyboard Navigation in Combobox
 await runAsyncTest('Combobox handles ArrowDown, ArrowUp, Enter, and Escape', async () => {
   const { doc, container } = createTestEnvironment();
@@ -722,69 +761,122 @@ test('Recenter button calls onRecenter callback', () => {
   hud.destroy();
 });
 
-// 9. Telemetry HUD Card Updating
-test('updateTelemetry renders distance, flight times, wind effect, and coordinates', () => {
+// 9. Caption text
+test('updateTelemetry writes the caption: names, distance, time and one wind line', () => {
   const { doc, container } = createTestEnvironment();
   const origin = { name: 'London', country: 'United Kingdom', lat: 51.5074, lng: -0.1278 };
   const dest = { name: 'New York', country: 'United States', lat: 40.7128, lng: -74.0060 };
 
   const geodesic = computeGeodesic(origin, dest);
-  const hud = createFlightHUD(container, {
-    document: doc,
-    initialOrigin: origin,
-    initialDest: dest
-  });
+  const hud = createFlightHUD(container, { document: doc, initialOrigin: origin, initialDest: dest });
 
   hud.updateTelemetry(geodesic, origin, dest);
   const el = hud.getElements();
 
-  // Distance verification
-  assert.ok(el.distanceKm.textContent.includes('5,570 km') || el.distanceKm.textContent.includes('5,571 km'));
-  assert.ok(el.distanceMiles.textContent.includes('3,461 mi') || el.distanceMiles.textContent.includes('3,462 mi'));
-
-  // Flight duration
-  assert.ok(el.durationEffective.textContent.includes('h '));
-  assert.ok(el.durationNominal.textContent.includes('Nominal '));
-
-  assert.ok(el.durationNominal.textContent.endsWith(' · 910 km/h'));
-  assert.ok(readFileSync(resolve(__dirname, '../src/hud.js'), 'utf-8').includes('<div class="metric-label">FLIGHT TIME</div>'));
-
-  // Jet stream westbound headwind penalty
-  assert.ok(el.windBadge.textContent.includes('Headwind'));
-  assert.ok(el.windDesc.textContent.includes('westerly jet stream'));
-
-  // Coordinates
-  assert.ok(el.originCoord.textContent.includes('51.51° N'));
-  assert.ok(el.destCoord.textContent.includes('40.71° N'));
-  assert.ok(el.midpointCoord.textContent.includes('N'));
-
-  // Not antipodal
+  assert.equal(el.originBtn.textContent, 'London');
+  assert.equal(el.destBtn.textContent, 'New York');
+  assert.ok(el.distanceKm.textContent === '5,570 km' || el.distanceKm.textContent === '5,571 km');
+  assert.ok(/\(3,46[12] mi\)/.test(el.distanceMiles.textContent));
+  assert.ok(/^, \dh \d\dm in the\u00a0air$/.test(el.durationEffective.textContent), el.durationEffective.textContent);
+  assert.ok(/^\d+ min slower into the typical jet stream$/.test(el.windLine.textContent), el.windLine.textContent);
   assert.equal(el.antipodalBadge.style.display, 'none');
 
+  // Removed from the caption: coordinates, the nominal time, the wind card.
+  const all = el.hud.textContent;
+  assert.ok(!/°|Nominal|Tailwind|Headwind|km\/h/.test(all), all);
+  for (const gone of ['windBadge', 'windDesc', 'originCoord', 'midpointCoord', 'destCoord', 'durationNominal']) {
+    assert.equal(el[gone], undefined, `${gone} is no longer part of the HUD`);
+  }
+
+  // The key names only the shade the route is drawn in.
+  const key = hud.getElements().windKey;
+  const shown = () => key.children.filter(part => part.style.display !== 'none').map(part => part.textContent);
+  hud.updateTelemetry({ ...geodesic, alongTrackWindKmh: [-40, -12, 0] }, origin, dest);
+  assert.deepEqual(shown(), ['route into the wind']);
+  hud.updateTelemetry({ ...geodesic, alongTrackWindKmh: [3, 30] }, origin, dest);
+  assert.deepEqual(shown(), ['route with the wind']);
+  hud.updateTelemetry({ ...geodesic, alongTrackWindKmh: [-30, 30] }, origin, dest);
+  assert.equal(shown().length, 2);
+  hud.updateTelemetry({ ...geodesic, alongTrackWindKmh: [2, -3] }, origin, dest);
+  assert.equal(key.style.display, 'none');
+
+  // The same place at both ends gets a prompt, not "0 km".
   hud.updateTelemetry(computeGeodesic(origin, origin), origin, origin);
-  assert.equal(el.durationNominal.textContent, 'Cruise 910 km/h');
+  assert.ok(el.distanceKm.textContent.includes('same place'), el.distanceKm.textContent);
+  assert.equal(el.distanceMiles.textContent, '');
+  assert.equal(el.windLine.textContent, '');
+
+  hud.updateTelemetry(null);
+  assert.equal(el.windLine.textContent, '');
+  assert.ok(el.distanceKm.textContent.includes('Choose two places'));
   hud.destroy();
 });
 
-// 10. Antipodal Educational Warning Badge
-test('updateTelemetry displays educational warning badge for antipodal pair', () => {
+test('Each city in the caption opens its own search box', () => {
+  const { doc, container } = createTestEnvironment();
+  const hud = createFlightHUD(container, {
+    document: doc,
+    initialOrigin: { name: 'Los Angeles', country: 'United States', lat: 34.11, lng: -118.41 },
+    initialDest: { name: 'London', country: 'United Kingdom', lat: 51.51, lng: -0.13 }
+  });
+  const el = hud.getElements();
+  assert.equal(el.originBtn.textContent, 'Los Angeles');
+  assert.equal(el.destBtn.textContent, 'London');
+  assert.equal(hud.originCombobox.container.style.display, 'none', 'search boxes start closed');
+  assert.equal(hud.destCombobox.container.style.display, 'none');
+
+  el.destBtn.dispatchEvent({ type: 'click' });
+  assert.equal(hud.destCombobox.container.style.display, '');
+  assert.equal(el.destBtn.getAttribute('aria-expanded'), 'true');
+  assert.equal(doc.activeElement, el.destInput, 'the search box takes focus');
+
+  el.originBtn.dispatchEvent({ type: 'click' });
+  assert.equal(hud.destCombobox.container.style.display, 'none', 'only one search box is open at a time');
+  assert.equal(hud.originCombobox.container.style.display, '');
+
+  el.originInput.blur();
+  assert.equal(hud.originCombobox.container.style.display, 'none', 'leaving the box closes it');
+  assert.equal(el.originBtn.getAttribute('aria-expanded'), 'false');
+
+  hud.swapCities();
+  assert.equal(el.originBtn.textContent, 'London');
+  assert.equal(el.destBtn.textContent, 'Los Angeles');
+  hud.destroy();
+});
+
+// 10. Antipodal note
+test('The antipodal note agrees with the route that is drawn', () => {
   const { doc, container } = createTestEnvironment();
   const madrid = { name: 'Madrid', country: 'Spain', lat: 40.4168, lng: -3.7038 };
   const wellington = { name: 'Wellington', country: 'New Zealand', lat: -41.2865, lng: 174.7762 };
 
-  const antipodalGeodesic = computeGeodesic(madrid, wellington);
-  assert.ok(antipodalGeodesic.isAntipodal, 'Madrid/Wellington must be detected as antipodal');
-
+  // 1.4 degrees short of antipodal: one shortest path exists and is drawn.
+  const near = computeGeodesic(madrid, wellington);
+  assert.equal(near.isAntipodal, false);
   const hud = createFlightHUD(container, { document: doc });
-  hud.updateTelemetry(antipodalGeodesic, madrid, wellington);
-
+  hud.updateTelemetry(near, madrid, wellington);
   const { antipodalBadge } = hud.getElements();
-  assert.equal(antipodalBadge.style.display, 'block', 'Antipodal badge must be visible');
-  assert.ok(antipodalBadge.textContent.includes(ANTIPODAL_CALLOUT_TEXT), 'Must contain exact required educational callout text');
+  assert.equal(antipodalBadge.style.display, 'block');
+  assert.ok(antipodalBadge.textContent.includes('178.6°'));
+  assert.ok(antipodalBadge.textContent.includes('one shortest path'));
+  assert.ok(!/several|multiple|North Pole/i.test(antipodalBadge.textContent), 'must not claim several shortest paths');
+  const extra = Number(antipodalBadge.textContent.match(/only ([\d,]+) km longer/)[1].replace(',', ''));
+  assert.ok(Math.abs(extra - (40030.2 - 2 * near.distanceKm)) < 2, `other way round is ${extra} km longer`);
 
-  // Clearing route hides badge
+  // Exactly opposite: every great circle is equally short; the polar route is shown.
+  const a = { name: 'A', lat: 10, lng: 20 };
+  const b = { name: 'B', lat: -10, lng: -160 };
+  const exact = computeGeodesic(a, b);
+  assert.equal(exact.isAntipodal, true);
+  hud.updateTelemetry(exact, a, b);
+  assert.equal(antipodalBadge.textContent, ANTIPODAL_CALLOUT_TEXT);
+  assert.equal(describeAntipodal(exact), ANTIPODAL_CALLOUT_TEXT);
+  assert.ok(/North Pole/.test(ANTIPODAL_CALLOUT_TEXT));
+
+  // An ordinary route has no note; clearing the route hides it.
+  assert.equal(describeAntipodal(computeGeodesic(madrid, a)), '');
   hud.updateTelemetry(null);
-  assert.equal(antipodalBadge.style.display, 'none', 'Antipodal badge must hide when route is cleared');
+  assert.equal(antipodalBadge.style.display, 'none');
 
   hud.destroy();
 });
@@ -807,74 +899,6 @@ test('Programmatic setters update values and clean up on destroy', () => {
 });
 
 
-// 12. Collapsible Drawer & Minimize State
-test('FlightHUD supports collapse, expand, toggleCollapse, and onCollapseChange', () => {
-  const { doc, container } = createTestEnvironment();
-  let collapseState = null;
-
-  const hud = createFlightHUD(container, {
-    document: doc,
-    onCollapseChange: (isCollapsed) => {
-      collapseState = isCollapsed;
-    }
-  });
-
-  const { hud: hudEl, floatingTrigger, toggleBtn } = hud.getElements();
-
-  assert.equal(hud.getIsCollapsed(), false, 'HUD should initially be expanded');
-  assert.equal(hudEl.classList.contains('is-minimized'), false);
-  assert.ok(floatingTrigger.classList.contains('hidden'));
-
-  // Collapse
-  hud.collapse();
-  assert.equal(hud.getIsCollapsed(), true);
-  assert.ok(hudEl.classList.contains('is-minimized'));
-  assert.equal(floatingTrigger.classList.contains('hidden'), false);
-  assert.equal(collapseState, true);
-
-  // Expand
-  hud.expand();
-  assert.equal(hud.getIsCollapsed(), false);
-  assert.equal(hudEl.classList.contains('is-minimized'), false);
-  assert.ok(floatingTrigger.classList.contains('hidden'));
-  assert.equal(collapseState, false);
-
-  // Toggle Collapse
-  hud.toggleCollapse();
-  assert.equal(hud.getIsCollapsed(), true);
-  hud.toggleCollapse();
-  assert.equal(hud.getIsCollapsed(), false);
-
-  hud.destroy();
-});
-
-// 13. Mobile Drawer Controls & Floating Pill Interaction
-test('Drawer handle, toggle button, and floating trigger fire collapse/expand', () => {
-  const { doc, container } = createTestEnvironment();
-  const hud = createFlightHUD(container, { document: doc });
-  const { hud: hudEl, handleBar, toggleBtn, floatingTrigger } = hud.getElements();
-
-  // Click on Toggle Button in header
-  toggleBtn.dispatchEvent({ type: 'click' });
-  assert.equal(hud.getIsCollapsed(), true, 'Clicking toggle button should collapse HUD');
-  assert.ok(hudEl.classList.contains('is-minimized'));
-
-  // Click on Floating Trigger Pill
-  floatingTrigger.dispatchEvent({ type: 'click' });
-  assert.equal(hud.getIsCollapsed(), false, 'Clicking floating trigger should expand HUD');
-  assert.equal(hudEl.classList.contains('is-minimized'), false);
-
-  // Click on Handle Bar
-  handleBar.dispatchEvent({ type: 'click' });
-  assert.equal(hud.getIsCollapsed(), true, 'Clicking handle bar should collapse HUD');
-
-  // Enter key on Handle Bar
-  handleBar.dispatchEvent({ type: 'keydown', key: 'Enter' });
-  assert.equal(hud.getIsCollapsed(), false, 'Enter key on handle bar should expand HUD');
-
-  hud.destroy();
-});
-
 test('Projection toggle switches between Globe and Robinson and triggers callback', () => {
   const { doc, container } = createTestEnvironment();
   let changedProj = null;
@@ -887,8 +911,6 @@ test('Projection toggle switches between Globe and Robinson and triggers callbac
   const elements = hud.getElements();
   assert.ok(elements.projToggle, 'Projection toggle group must exist');
   assert.ok(elements.projToggle.parentElement === container, 'Projection switch must live outside the console');
-  hud.collapse();
-  assert.ok(elements.projToggle.parentElement === container, 'Hiding the console must leave projection controls mounted');
   assert.ok(elements.orthoBtn, 'Ortho button must exist');
   assert.ok(elements.robinsonBtn, 'Robinson button must exist');
 
@@ -907,8 +929,6 @@ test('Projection toggle switches between Globe and Robinson and triggers callbac
   elements.orthoBtn.dispatchEvent({ type: 'click' });
   assert.equal(hud.getProjection(), 'orthographic');
   assert.equal(changedProj, 'orthographic');
-  hud.expand();
-  assert.ok(elements.projToggle.parentElement === container);
 
   hud.destroy();
   assert.equal(container.children.length, 0, 'Destroy must remove the independent projection switch');
@@ -988,6 +1008,97 @@ test('Clicking the eclipse switch on shows a description card; off or dismiss hi
 
   hud.destroy();
   assert.equal(container.children.length, 0, 'Destroy must remove the card');
+});
+
+test('With a scrubber the eclipse card is one line: name, readout, play and a time slider', () => {
+  const { doc, container } = createTestEnvironment();
+  const seen = { input: [], play: [] };
+  const hud = createFlightHUD(container, {
+    document: doc,
+    eclipseToggle: {
+      visible: false,
+      onToggle: () => {},
+      getDescription: () => ({ title: 'unused', lines: ['unused'] }),
+      scrubber: {
+        title: 'Total solar eclipse, 2 August 2027',
+        min: 30300, max: 42480, step: 20, value: 36420,
+        startLabel: '08:25', endLabel: '11:48',
+        format: (v) => `${v} s`,
+        onInput: (v) => seen.input.push(v),
+        onPlay: (on) => seen.play.push(on)
+      }
+    }
+  });
+  hud.getElements().eclipseBtn.dispatchEvent({ type: 'click' });
+  const { eclipseCard, eclipseRange, eclipseReadout, eclipsePlayBtn } = hud.getElements();
+  assert.equal(eclipseCard.querySelectorAll('.hud-eclipse-card-line').length, 0, 'no paragraphs in the event card');
+  assert.equal(eclipseRange.min, '30300');
+  assert.equal(eclipseRange.max, '42480');
+  assert.equal(eclipseReadout.textContent, '36420 s');
+  eclipseRange.value = '31000';
+  eclipseRange.dispatchEvent({ type: 'input' });
+  assert.deepEqual(seen.input, [31000]);
+  assert.equal(eclipseReadout.textContent, '31000 s');
+  assert.equal(eclipseRange.getAttribute('aria-valuetext'), '31000 s');
+  eclipsePlayBtn.dispatchEvent({ type: 'click' });
+  assert.equal(seen.play.length, 1);
+  assert.equal(eclipsePlayBtn.getAttribute('aria-pressed'), String(seen.play[0]));
+  hud.setEclipseTime(40000);
+  assert.equal(eclipseRange.value, '40000');
+  hud.destroy();
+});
+
+test('The legend is one line about the jet stream streaks', () => {
+  const { doc, container } = createTestEnvironment();
+  const hud = createFlightHUD(container, { document: doc });
+  const { legend } = hud.getElements();
+  assert.ok(legend, 'the legend is built');
+  assert.equal(legend.className, 'map-legend');
+  assert.equal(legend.children.length, 2, 'a mark and its text');
+  assert.ok(legend.children[0].className.includes('legend-mark'));
+  assert.equal(legend.children[1].textContent, LEGEND_TEXT);
+  assert.match(LEGEND_TEXT, /^Jet stream/);
+  assert.ok(container.children.indexOf(legend) < container.children.indexOf(hud.getElements().hud),
+    'the legend comes before the caption, so the caption is drawn over it');
+  hud.destroy();
+  assert.equal(container.children.length, 0, 'destroy() removes the legend too');
+});
+
+test('The compass shows only while the globe is rolled, points north and asks to realign', () => {
+  const { doc, container } = createTestEnvironment();
+  let aligned = 0;
+  const hud = createFlightHUD(container, { document: doc, onAlignNorth: () => { aligned += 1; } });
+  const { compassBtn, compassNeedle } = hud.getElements();
+  assert.ok(compassBtn, 'the compass is built');
+  assert.equal(compassBtn.style.display, 'none', 'put away on a north-up globe');
+
+  hud.setCompass(30);
+  assert.equal(compassBtn.style.display, '', 'shown once the globe is rolled');
+  assert.equal(compassNeedle.style.transform, 'rotate(-30.0deg)', 'the needle turns against the roll');
+
+  hud.setCompass(-120.26);
+  assert.equal(compassNeedle.style.transform, 'rotate(120.3deg)');
+
+  compassBtn.dispatchEvent({ type: 'click' });
+  assert.equal(aligned, 1, 'pressing it asks for north up');
+
+  hud.setCompass(0.2);
+  assert.equal(compassBtn.style.display, 'none', 'a roll too small to see puts it away');
+  hud.setCompass(NaN);
+  assert.equal(compassBtn.style.display, 'none');
+  hud.destroy();
+});
+
+test('The caption links back to the Projects page; the pointer-only search buttons leave the Tab order', () => {
+  const { doc, container } = createTestEnvironment();
+  const hud = createFlightHUD(container, { document: doc });
+  const { backLink, originClearBtn, destClearBtn } = hud.getElements();
+  assert.ok(backLink, 'the link is built');
+  assert.equal(backLink.getAttribute('href'), '../', 'one folder up, from /map/ and from /maps/');
+  assert.equal(backLink.textContent, 'Back to Projects');
+  assert.equal(originClearBtn.getAttribute('tabindex'), '-1');
+  assert.equal(destClearBtn.getAttribute('tabindex'), '-1');
+  hud.destroy();
 });
 
 console.log(`\nTest results: ${passed} passed, ${failed} failed.`);

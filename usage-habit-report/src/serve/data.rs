@@ -67,6 +67,25 @@ impl Window {
         }
     }
 
+    /// Lower bound on `ts_ms` for a page: `since_ms`, except that a "now"
+    /// closing a local day steps back by calendar days (`value::days_back`).
+    pub fn since(self, now_ms: i64, tz: &impl TimeZone) -> Option<i64> {
+        let days = match self {
+            Window::OneWeek => 7,
+            Window::FourWeeks => 28,
+            Window::TwelveWeeks => 84,
+            Window::All => return None,
+        };
+        // `days_back` of a day's close is the close of an earlier day; the
+        // window begins with the midnight after it, as the pace does.
+        let back = crate::value::days_back(now_ms, days, tz);
+        Some(if crate::value::closes_day(now_ms, tz) {
+            back + 1
+        } else {
+            back
+        })
+    }
+
     /// Lower bound on `ts_ms`, matching `query::parse_since` arithmetic.
     pub fn since_ms(self, now_ms: i64) -> Option<i64> {
         let week = 7 * 24 * 3_600_000i64;
@@ -105,31 +124,103 @@ impl Cell {
     }
 }
 
-/// 7 weekdays (Monday first) by 24 local hours.
+/// 7 weekdays (Monday first) by 24 local hours. Shown on the private
+/// dashboard only; the public snapshot holds nothing finer than a week.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Heatmap {
     pub cells: [[Cell; 24]; 7],
-    /// Token value at which each shade level 1..=5 begins (quintiles of the
-    /// non-empty cells). Empty when every cell is empty.
-    pub thresholds: Vec<i64>,
+    /// Weeks the window covers, so a cell reads as tokens per week and a
+    /// one-week and a twelve-week map share one scale.
+    pub weeks: f64,
+    /// Tokens per week at the top of the colour scale: the busiest cell of
+    /// any window of this tool filter (see [`heatmap_scale`]), rounded up.
+    pub scale_max: f64,
 }
 
 impl Heatmap {
-    /// Shade level 0..=5 for a cell (0 = empty).
-    pub fn level(&self, cell: &Cell) -> usize {
-        if cell.requests == 0 {
-            return 0;
+    /// Tokens per week in one weekday-hour slot.
+    pub fn per_week(&self, cell: &Cell) -> f64 {
+        cell.tokens as f64 / self.weeks.max(1e-9)
+    }
+
+    /// Position 0..=1 of a cell on the square-root colour scale.
+    pub fn intensity(&self, cell: &Cell) -> f64 {
+        if cell.requests == 0 || self.scale_max <= 0.0 {
+            return 0.0;
         }
-        self.thresholds
-            .iter()
-            .filter(|t| cell.tokens >= **t)
-            .count()
-            .clamp(1, 5)
+        (self.per_week(cell) / self.scale_max).clamp(0.0, 1.0).sqrt()
+    }
+
+    /// Tokens per week at position `t` (0..=1) of the colour scale.
+    pub fn value_at(&self, t: f64) -> f64 {
+        self.scale_max * t * t
     }
 
     pub fn is_empty(&self) -> bool {
-        self.thresholds.is_empty()
+        self.cells.iter().flatten().all(|c| c.requests == 0)
     }
+
+    fn peak_per_week(&self) -> f64 {
+        self.cells
+            .iter()
+            .flatten()
+            .map(|c| self.per_week(c))
+            .fold(0.0, f64::max)
+    }
+}
+
+/// Weeks a window covers: its own length, or for all time the span from the
+/// first request to now (at least one week).
+pub fn window_weeks(window: Window, now_ms: i64, first_ts_ms: Option<i64>) -> f64 {
+    let week = 7.0 * 24.0 * 3_600_000.0;
+    match window.since_ms(now_ms) {
+        Some(since) => (now_ms - since) as f64 / week,
+        None => first_ts_ms.map_or(1.0, |f| ((now_ms - f) as f64 / week).max(1.0)),
+    }
+}
+
+/// The activity map for `window` with a colour scale shared by all four
+/// windows: the busiest tokens-per-week cell of any of them, rounded up to a
+/// clean step. Switching the window then changes the cells, not the scale.
+pub fn heatmap_scaled(
+    conn: &Connection,
+    window: Window,
+    now_ms: i64,
+    first_ts_ms: Option<i64>,
+    tool: Option<&str>,
+    tz: &impl TimeZone,
+) -> Result<Heatmap> {
+    let mut wanted = None;
+    let mut peak: f64 = 0.0;
+    for w in Window::ALL {
+        let h = heatmap(
+            conn,
+            w.since_ms(now_ms),
+            tool,
+            tz,
+            window_weeks(w, now_ms, first_ts_ms),
+        )?;
+        peak = peak.max(h.peak_per_week());
+        if w == window {
+            wanted = Some(h);
+        }
+    }
+    let mut h = wanted.expect("window is one of Window::ALL");
+    h.scale_max = nice_ceiling(peak);
+    Ok(h)
+}
+
+/// `v` rounded up to 1, 2 or 5 times a power of ten.
+fn nice_ceiling(v: f64) -> f64 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let mag = 10f64.powf(v.log10().floor());
+    [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * mag)
+        .find(|c| *c >= v)
+        .unwrap_or(10.0 * mag)
 }
 
 pub const WEEKDAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -158,12 +249,14 @@ fn quintiles(mut values: Vec<i64>) -> Vec<i64> {
 /// bucketed by local weekday and hour. Requests are grouped into
 /// 15-minute UTC buckets in SQL first, which every real zone offset divides
 /// evenly, so the per-row conversion stays correct across DST changes while
-/// the row count stays small.
+/// the row count stays small. `weeks` is the window's length; the scale tops
+/// out at this map's own busiest cell until [`heatmap_scaled`] widens it.
 pub fn heatmap(
     conn: &Connection,
     since_ms: Option<i64>,
     tool: Option<&str>,
     tz: &impl TimeZone,
+    weeks: f64,
 ) -> Result<Heatmap> {
     let mut stmt = conn.prepare(
         r#"SELECT (ts_ms / 900000) * 900000, COUNT(*),
@@ -189,15 +282,13 @@ pub fn heatmap(
             cells[d][h].add(requests, tokens, cost, unpriced);
         }
     }
-    let thresholds = quintiles(
-        cells
-            .iter()
-            .flatten()
-            .filter(|c| c.requests > 0)
-            .map(|c| c.tokens)
-            .collect(),
-    );
-    Ok(Heatmap { cells, thresholds })
+    let mut h = Heatmap {
+        cells,
+        weeks,
+        scale_max: 0.0,
+    };
+    h.scale_max = nice_ceiling(h.peak_per_week());
+    Ok(h)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -334,6 +425,20 @@ pub struct ModelMatrix {
 }
 
 impl ModelMatrix {
+    /// Column indexes with the most requested task kind first, so the columns
+    /// read in order of overall share; `unlabelled` always comes last.
+    pub fn kind_order(&self) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..self.kinds.len()).collect();
+        order.sort_by_key(|&i| {
+            (
+                self.kinds[i] == crate::labels::UNLABELLED,
+                std::cmp::Reverse(self.col_totals.get(i).copied().unwrap_or(0)),
+                i,
+            )
+        });
+        order
+    }
+
     /// Shade level 0..=5 for a cell's request count.
     pub fn level(&self, n: i64) -> usize {
         if n == 0 {
@@ -670,6 +775,8 @@ pub struct Spend {
 pub struct MonthSoFar {
     /// Days in the whole month.
     pub days: f64,
+    /// Days from the start of the month to now.
+    pub elapsed: f64,
     /// Days of history in the month so far per tool, in `Spend::tools`
     /// order: from the later of the month's start and the tool's first
     /// request, to now.
@@ -719,6 +826,7 @@ pub fn spend(
     now_ms: i64,
     tool: Option<&str>,
     tz: &impl TimeZone,
+    detail: crate::value::Detail,
 ) -> Result<Spend> {
     let tools: Vec<String> = match tool {
         Some(t) => vec![t.to_string()],
@@ -733,14 +841,18 @@ pub fn spend(
     };
     let col = |t: &str| tools.iter().position(|x| x == t);
     let week = 7 * 24 * 3_600_000i64;
-    if let Some(since) = window.since_ms(now_ms) {
-        let n = ((now_ms - since) / week) as usize;
+    if let Some(since) = window.since(now_ms, tz) {
+        let n = ((now_ms - since + week / 2) / week) as usize;
+        // Period k (0 is the latest) runs from just after `edge(k + 1)` to
+        // `edge(k)`. A window that closes with the day (a public export) is
+        // cut on local midnights, so each period is seven whole days.
+        let edge = |k: usize| crate::value::days_back(now_ms, 7 * k as i64, tz);
         let mut periods: Vec<SpendPeriod> = (0..n)
             .rev()
             .map(|k| SpendPeriod {
                 label: format!(
                     "from {}",
-                    tz.timestamp_millis_opt(now_ms - (k as i64 + 1) * week)
+                    tz.timestamp_millis_opt(edge(k + 1) + 1)
                         .single()
                         .map(|t| t.fixed_offset().format("%-d %b").to_string())
                         .unwrap_or_default()
@@ -749,16 +861,21 @@ pub fn spend(
             })
             .collect();
         let mut stmt = conn.prepare(
-            r#"SELECT tool, MAX(0, (?3 - ts_ms) / ?4), SUM(cost_usd), COUNT(*) - COUNT(cost_usd)
-               FROM requests WHERE ts_ms >= ?1 AND (?2 IS NULL OR tool = ?2)
-               GROUP BY 1, 2"#,
+            r#"SELECT tool, SUM(cost_usd), COUNT(*) - COUNT(cost_usd)
+               FROM requests WHERE ts_ms >= ?1 AND ts_ms <= ?2 AND (?3 IS NULL OR tool = ?3)
+               GROUP BY 1"#,
         )?;
-        let mut rows = stmt.query(params![since, tool, now_ms, week])?;
-        while let Some(r) = rows.next()? {
-            let t: String = r.get(0)?;
-            let back = (r.get::<_, i64>(1)? as usize).min(n - 1);
-            if let Some(c) = col(&t) {
-                add_cost(&mut periods[n - 1 - back].cells[c], r.get(2)?, r.get(3)?);
+        for back in 0..n {
+            // The oldest period takes the window's first instant, the
+            // latest anything stamped after now.
+            let lo = if back == n - 1 { since } else { edge(back + 1) + 1 };
+            let hi = if back == 0 { i64::MAX } else { edge(back) };
+            let mut rows = stmt.query(params![lo, hi, tool])?;
+            while let Some(r) = rows.next()? {
+                let t: String = r.get(0)?;
+                if let Some(c) = col(&t) {
+                    add_cost(&mut periods[n - 1 - back].cells[c], r.get(1)?, r.get(2)?);
+                }
             }
         }
         return Ok(Spend {
@@ -779,11 +896,11 @@ pub fn spend(
     while let Some(r) = rows.next()? {
         let start: i64 = r.get(0)?;
         let t: String = r.get(1)?;
-        let (Some(local), Some(c)) = (tz.timestamp_millis_opt(start).single(), col(&t)) else {
+        let (Some(month), Some(c)) = (detail.month_of(start, tz), col(&t)) else {
             continue;
         };
         let cells = months
-            .entry((local.year(), local.month()))
+            .entry(month)
             .or_insert_with(|| vec![(None, 0); tools.len()]);
         add_cost(&mut cells[c], r.get(2)?, r.get(3)?);
     }
@@ -806,7 +923,7 @@ pub fn spend(
             (y, m) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
         }
     }
-    let current = month_so_far(conn, now_ms, &tools, tz, months_last)?;
+    let current = month_so_far(conn, now_ms, &tools, tz, months_last, detail)?;
     Ok(Spend {
         by_month: true,
         tools,
@@ -823,23 +940,21 @@ fn month_so_far(
     tools: &[String],
     tz: &impl TimeZone,
     last: Option<(i32, u32)>,
+    detail: crate::value::Detail,
 ) -> Result<Option<MonthSoFar>> {
-    let Some(now) = tz.timestamp_millis_opt(now_ms).single() else {
+    let Some((y, m)) = detail.month_of(now_ms, tz) else {
         return Ok(None);
     };
-    let (y, m) = (now.year(), now.month());
     if last != Some((y, m)) {
         return Ok(None);
     }
-    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
-    let start_of = |y, m| {
-        tz.with_ymd_and_hms(y, m, 1, 0, 0, 0)
-            .earliest()
-            .map(|t| t.timestamp_millis())
-    };
-    let (Some(start), Some(end)) = (start_of(y, m), start_of(ny, nm)) else {
+    let Some((start, end)) = detail.month_bounds(&format!("{y:04}-{m:02}"), tz) else {
         return Ok(None);
     };
+    // A month that has run its whole length is not "so far".
+    if now_ms + 1 >= end {
+        return Ok(None);
+    }
     let day = 86_400_000.0;
     let mut first: std::collections::HashMap<String, i64> = conn
         .prepare("SELECT tool, MIN(ts_ms) FROM requests GROUP BY tool")?
@@ -854,6 +969,7 @@ fn month_so_far(
         .collect();
     Ok(Some(MonthSoFar {
         days: (end - start) as f64 / day,
+        elapsed: (now_ms - start).max(0) as f64 / day,
         covered,
     }))
 }
@@ -912,7 +1028,7 @@ pub(crate) mod tests {
                 )
                 .unwrap();
         }
-        let h = heatmap(&store.conn, None, None, &tz).unwrap();
+        let h = heatmap(&store.conn, None, None, &tz, 1.0).unwrap();
         let c = h.cells[0][3];
         assert_eq!(
             c,
@@ -923,28 +1039,23 @@ pub(crate) mod tests {
                 unpriced: 1
             }
         );
-        assert_eq!(h.level(&c), 5);
-        assert_eq!(h.level(&Cell::default()), 0);
-        // Eleven non-empty cells: tokens 1..=10 and 300. Quintile starts at
-        // sorted indexes 0, 2, 4, 6, 8.
-        assert_eq!(h.thresholds, vec![1, 3, 5, 7, 9]);
-        let one = h.cells[0][4]; // Monday 04:00: tokens 1
-        assert_eq!(one.tokens, 1);
-        assert_eq!(h.level(&one), 1);
-        assert_eq!(
-            h.level(&Cell {
-                tokens: 8,
-                requests: 1,
-                ..Cell::default()
-            }),
-            4
-        );
+        // One week: 300 tokens a week tops the scale, rounded up to 500.
+        assert_eq!((h.weeks, h.scale_max), (1.0, 500.0));
+        assert!((h.intensity(&c) - (300.0f64 / 500.0).sqrt()).abs() < 1e-12);
+        assert_eq!(h.intensity(&Cell::default()), 0.0);
+        assert_eq!(h.value_at(0.5), 125.0);
+        // The same requests over four weeks are a quarter as busy per week.
+        let four = heatmap(&store.conn, None, None, &tz, 4.0).unwrap();
+        assert_eq!(four.per_week(&four.cells[0][3]), 75.0);
+        assert_eq!(four.scale_max, 100.0);
+        assert_eq!(nice_ceiling(0.0), 0.0);
+        assert_eq!([1.0, 1.2, 4.9, 5.0, 73.0].map(nice_ceiling), [1.0, 2.0, 5.0, 5.0, 100.0]);
 
         // The tool filter drops the Claude Code request.
-        let codex = heatmap(&store.conn, None, Some("codex"), &tz).unwrap();
+        let codex = heatmap(&store.conn, None, Some("codex"), &tz, 1.0).unwrap();
         assert_eq!(codex.cells[0][3].requests, 2);
         // A since bound drops the three 03:00 requests.
-        let later = heatmap(&store.conn, Some(base + hour), None, &tz).unwrap();
+        let later = heatmap(&store.conn, Some(base + hour), None, &tz, 1.0).unwrap();
         assert_eq!(later.cells[0][3].requests, 0);
         assert_eq!(later.cells[0][4].requests, 1);
 
@@ -1580,7 +1691,7 @@ pub(crate) mod tests {
         let tz = FixedOffset::west_opt(4 * 3600).unwrap();
         for (w, tool) in scopes() {
             let since = w.since_ms(NOW);
-            let sp = spend(&store.conn, w, NOW, tool, &tz).unwrap();
+            let sp = spend(&store.conn, w, NOW, tool, &tz, crate::value::Detail::Exact).unwrap();
             assert_eq!(sp.by_month, w == Window::All);
             if w == Window::OneWeek {
                 assert_eq!(sp.periods.len(), 1);
@@ -1609,7 +1720,7 @@ pub(crate) mod tests {
             }
         }
         // All time runs from the Antigravity month to now, gaps filled.
-        let sp = spend(&store.conn, Window::All, NOW, None, &tz).unwrap();
+        let sp = spend(&store.conn, Window::All, NOW, None, &tz, crate::value::Detail::Exact).unwrap();
         assert_eq!(
             sp.periods
                 .iter()
@@ -1624,7 +1735,7 @@ pub(crate) mod tests {
         assert_eq!(cur.covered.len(), 3);
         assert!(cur.covered.iter().all(|d| *d > 0.0 && *d <= cur.days));
         // The latest week holds the requests of the last seven days.
-        let sp = spend(&store.conn, Window::FourWeeks, NOW, Some("codex"), &tz).unwrap();
+        let sp = spend(&store.conn, Window::FourWeeks, NOW, Some("codex"), &tz, crate::value::Detail::Exact).unwrap();
         assert!(close(sp.periods[3].cells[0].0, Some(1.5 + 0.2 + 0.01)));
         assert_eq!(sp.periods[3].cells[0].1, 1);
     }

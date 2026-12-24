@@ -478,6 +478,14 @@ def test_anchor_loops_always_pass_their_anchor():
     for p in res_f.picks:
         assert set(p.passed) & mset
 
+        # the place pin sits where this loop meets the feature
+        geo = np.asarray(p.route.geometry)
+        lat, lon = p.anchor_at
+        assert np.min(np.hypot((geo[:, 0] - lon) * 0.73, geo[:, 1] - lat)) * 111_000 < 3000
+        assert any(np.hypot((ctx.moments.lon[m] - lon) * 0.73, ctx.moments.lat[m] - lat) * 111_000 < 150
+                   for m in mset & set(p.passed))
+    assert res_f.anchor.point == res_f.picks[0].anchor_at
+
     # Point anchor
     n_target = coords[(2, 3)]
     pt = (float(ctx.g.node_lat[n_target]), float(ctx.g.node_lon[n_target]))

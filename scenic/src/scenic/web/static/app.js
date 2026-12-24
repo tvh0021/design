@@ -1,8 +1,10 @@
 /* Maps for Wanderers: one page, Leaflet, no build step. The server is scenic/web/server.py.
  *
- * Two modes. Live (default): the page talks to `scenic serve` through /api/*. Demo
- * (<html data-mode="demo">, written by `scenic demo build`): read-only preset A-to-B routes and
- * precomputed Drive-around loops from data/*.json by relative path; no /api calls, no geocoding.
+ * Local (default): the page talks to `scenic serve` through /api/*. Static (<html data-mode="demo">,
+ * written by `scenic demo build`): ready-made A-to-B routes and Drive-around loops from data/*.json by
+ * relative path; no /api calls, no geocoding. A static page built with `--live-url` also has the
+ * planner: "Plan my own" switches it to the local mode's forms, with /api/* on the live router
+ * (`scenic serve --public`, docs/PI.md), and back.
  *
  * Text from OpenStreetMap or Nominatim (moment labels, road names, place names) goes into
  * the page only through textContent or DOM nodes, never as an HTML string: Leaflet treats a
@@ -10,19 +12,35 @@
 "use strict";
 
 (function () {
-  // Route colours by role index (server `role`: 0 fastest, k = k-th budget). Okabe-Ito blue,
-  // orange and reddish purple for the budgets; the fastest route is a dashed grey line.
-  const ROLE_COLORS = ["#6b6b6b", "#0072B2", "#E69F00", "#CC79A7"];
-  const S_COLORS = ["#ffffcc", "#a1dab4", "#41b6c4", "#2c7fb8", "#253494"]; // YlGnBu, light = low S
-  const S_WORDS = ["bottom fifth", "second fifth", "middle fifth", "fourth fifth", "top fifth"];
-  const MOMENT_NAMES = { water: "Water", vista: "Vista", gorge: "Gorge or cliff", osm: "Mapped viewpoint or landmark",
-    town: "Town center" };
+  // Scenery classes, least to most: dusk blue through mauve and apricot to gold and pale
+  // gold (--s0 to --s4 in app.css). Each step is also lighter than the last, so the order reads
+  // without the hue. On the map the line lies on a dark casing, so it reads the same as in the ribbon.
+  const S_COLORS = ["#69759f", "#9f7fa9", "#d99284", "#f5bd62", "#ffefab"];
+  const S_WORDS = ["Bottom fifth", "Second fifth", "Middle fifth", "Fourth fifth", "Top fifth"];
+  const GROUND = "#0d1922", QUIET = "#40566a", HALO = "#ffffff";
+  const REASON_WORDS = { water: "water", hills: "hills", views: "open views", countryside: "countryside" };
+  const REASON_MIN_CLASS = 2; // a stretch in the bottom two fifths is not scenic, so no reason is given for it
+  const MOMENT_NAMES = { water: "Water", vista: "Vista", gorge: "Gorge", osm: "Landmark", town: "Town center" };
+  const GLYPHS = { // 16 x 16, stroked
+    water: "M1.5 6.2c1.6-1.7 2.9-1.7 4.3 0s2.8 1.7 4.4 0 2.8-1.7 4.3 0M1.5 10.8c1.6-1.7 2.9-1.7 4.3 0s2.8 1.7 4.4 0 2.8-1.7 4.3 0",
+    vista: "M1.5 12.5 6 5l2.7 4.4 1.9-2.6 3.9 5.7z",
+    gorge: "M1.5 3.5h3.2L7 12.5h2l2.3-9h3.2",
+    osm: "M4.5 14V2.5h8L10.3 5.2l2.2 2.7h-8",
+    town: "M3 13.5V7l5-4 5 4v6.5z",
+  };
   const COORD_RE = /^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/;
   const HOME_KEY = "scenic.home"; // {lat, lon, label}; generic so a loop mode can start from it too
   const UNITS_KEY = "scenic.units"; // "mi" | "km"
   const KM_PER_MI = 1.609344;
   const SNAP_NOTE_M = 500;
-  const DEMO = document.documentElement.dataset.mode === "demo";
+  const STATIC = document.documentElement.dataset.mode === "demo"; // built by `scenic demo build`
+  const LIVE = STATIC ? liveOrigin() : null; // the live router's origin, when the build names one
+  let DEMO = STATIC; // showing ready-made drives; false in the planner's view of a static page (setView)
+
+  function liveOrigin() {
+    const m = document.querySelector('meta[name="wanderers-live"]');
+    try { return m ? new URL(m.content).origin : null; } catch (e) { return null; }
+  }
 
   const $ = (id) => document.getElementById(id);
   const el = (tag, cls, text) => {
@@ -54,7 +72,7 @@
   };
 
   function emptySlot() {
-    return { search: null, selected: null, visible: {}, waypoints: {}, lastError: null };
+    return { search: null, selected: null, waypoints: {}, lastError: null };
   }
 
   const state = {
@@ -65,16 +83,21 @@
     byMode: { ab: emptySlot(), loop: emptySlot() },
     gen: 0, // bumped whenever A or B changes; a search answer for an older generation is dropped
     loopGen: 0, // bumped whenever loop inputs change
-    search: null, selected: null, visible: {}, waypoints: {},
+    search: null, selected: null, waypoints: {},
+    at: null, atFrom: null, // the ribbon cursor, in the ribbon's own unit, and what put it there
+    showWaypoints: false, // while a Google Maps button is hovered or focused
     busy: false, lastError: null, presets: null, preset: null, pendingSampleRun: null,
     units: store.get(UNITS_KEY) === "km" ? "km" : "mi",
   };
   let searchToken = 0; // the latest route request; older answers are dropped
   let chipToken = 0;
-  let busyTimer = null;
+  let busyTimer = null, busyShow = null;
 
   // ---- map -------------------------------------------------------------------
 
+  const PHONE = window.matchMedia("(max-width: 900px)");
+  // a phone on its side: too short for a sheet under the map, so the sheet stands beside it (app.css)
+  const SHORT = window.matchMedia("(max-width: 900px) and (max-height: 480px)");
   const map = L.map("map", { zoomControl: true, preferCanvas: false }).setView([42.9, -75.8], 7);
   // Base layers and their terms: docs/PUBLISH.md. No API keys. Tiles send the page's origin as
   // Referer (OSM's tile policy asks for one); the page itself never sends a full URL off-site.
@@ -93,45 +116,70 @@
     "https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}", {
       ...TILE_OPTS, maxNativeZoom: 16, attribution: USGS_ATTR,
     });
-  const BASES = { streets, topo, satellite };
-  streets.addTo(map);
-  L.control.layers({ "Streets (OpenStreetMap)": streets, "Terrain (USGS Topo)": topo,
-    "Satellite (USGS Imagery)": satellite }, null, { position: "topright", collapsed: window.matchMedia("(max-width: 900px)").matches }).addTo(map);
+  const BASES = { topo, satellite, streets };
+
+  topo.addTo(map);
+
+  // The routes, ribbon and stops need no tiles, so a map background that will not load is only
+  // said, in the map's credit line, and unsaid as soon as a tile arrives.
+  let tilesFailed = 0;
+  function tilesNote(on) {
+    map.attributionControl.setPrefix(on ? "The map background could not load" : false);
+  }
+  for (const layer of [streets, topo, satellite]) {
+    layer.on("tileerror", () => { tilesFailed += 1; if (tilesFailed === 4) tilesNote(true); });
+    layer.on("tileload", () => { if (tilesFailed >= 4) tilesNote(false); tilesFailed = 0; });
+  }
+
   // the routes, stops and place names are OpenStreetMap data whatever the base layer (ODbL)
+  map.attributionControl.setPrefix(false);
   map.attributionControl.addAttribution('Routes: <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> data');
   L.control.scale({ imperial: true, metric: true }).addTo(map);
 
+  // base layer switch: on the map on a wide screen, in the sheet on a phone
+  const baseSwitch = el("div", "segmented bases");
+  baseSwitch.setAttribute("role", "group");
+  baseSwitch.setAttribute("aria-label", "Base map");
+  for (const [name, word] of [["topo", "Terrain"], ["satellite", "Satellite"], ["streets", "Streets"]]) {
+    const b = el("button", null, word);
+    b.type = "button";
+    b.dataset.base = name;
+    b.addEventListener("click", () => setBase(name));
+    baseSwitch.appendChild(b);
+  }
+  const baseCorner = L.control({ position: "topright" });
+  baseCorner.onAdd = () => { const d = el("div"); L.DomEvent.disableClickPropagation(d); return d; };
+  baseCorner.addTo(map);
+  function placeBaseSwitch() {
+    if (PHONE.matches) document.querySelector(".tools").prepend(baseSwitch);
+    else baseCorner.getContainer().appendChild(baseSwitch);
+  }
+  placeBaseSwitch();
+
+  function setBase(name) {
+    for (const [n, layer] of Object.entries(BASES)) {
+      if (n === name) { if (!map.hasLayer(layer)) layer.addTo(map); } else if (map.hasLayer(layer)) map.removeLayer(layer);
+    }
+    for (const b of baseSwitch.children) b.setAttribute("aria-pressed", String(b.dataset.base === name));
+    if (DEMO ? state.search : hashDone) writeHash(); // not before the link has been read
+  }
+
   const routeLayer = L.layerGroup().addTo(map);
   const scenicLayer = L.layerGroup().addTo(map);
+  const labelLayer = L.layerGroup().addTo(map);
   const momentLayer = L.layerGroup().addTo(map);
   const waypointLayer = L.layerGroup().addTo(map);
 
-  // small key for the marks drawn over the routes, shown with results
-  let splitKeyRow = null, splitKeyPin = null;
-  const mapKey = L.control({ position: "bottomleft" });
-  mapKey.onAdd = () => {
-    const div = el("div", "map-key");
-    const row = (mark, text) => {
-      const r = el("div", "row");
-      r.appendChild(mark);
-      r.appendChild(el("span", null, text));
-      div.appendChild(r);
-      return r;
-    };
-    row(el("span", "k-stop"), "Scenic stop");
-    row(el("span", "wp-pin", "1"), "Google Maps waypoint");
-    splitKeyPin = el("span", "wp-pin split", "7");
-    splitKeyRow = row(splitKeyPin, "Part handoff waypoint");
-    splitKeyRow.hidden = true;
-    row(el("span", "wp-pin weak", "2"), "Weaker waypoint (near a junction)");
-    L.DomEvent.disableClickPropagation(div);
-    return div;
+  const svgEl = (tag, attrs) => {
+    const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+    return e;
   };
-  let mapKeyShown = false;
-  function showMapKey(on) {
-    if (on && !mapKeyShown) mapKey.addTo(map);
-    if (!on && mapKeyShown) mapKey.remove();
-    mapKeyShown = on;
+  const glyphPath = (type) => svgEl("path", { d: GLYPHS[type] || GLYPHS.osm });
+  function glyph(type) {
+    const g = svgEl("svg", { viewBox: "0 0 16 16", class: "glyph", "aria-hidden": "true" });
+    g.appendChild(glyphPath(type));
+    return g;
   }
 
   function pinIcon(which) {
@@ -238,6 +286,7 @@
 
   function onPointsChanged() {
     state.gen += 1;
+    hideOffer();
     state.pendingSampleRun = null;
     if (state.mode === "ab") {
       if (state.busy) { searchToken += 1; setBusy(false); } // the pending search is for the old points
@@ -253,13 +302,19 @@
     syncMapCursor();
     // keep the link in step with the points (not before a #from=…&to=… link has been read)
     if (DEMO || hashDone) writeHash();
+    updateHint();
+  }
+
+  function updateHint() {
     $("hint").textContent = !state.a ? "Click the map to set the start, then the end."
       : !state.b ? "Click the map to set the end."
       : "Drag the markers to adjust, or press Find routes.";
+    syncPlanBar();
   }
 
   function onLoopChanged(refreshAnchorChips) {
     state.loopGen += 1;
+    hideOffer();
     state.pendingSampleRun = null;
     if (state.mode === "loop") {
       if (state.busy) { searchToken += 1; setBusy(false); }
@@ -287,8 +342,11 @@
   }
 
   function updateFind() {
-    $("find").disabled = !(state.ready && state.a && state.b && !state.busy);
-    $("find-loop").disabled = !(state.ready && state.h && steerReady() && !state.busy);
+    // on a static page Find also works while the router is offline: it looks again, then offers a ready-made drive
+    const ready = (state.ready || STATIC) && !state.busy && !cooling();
+    $("find").disabled = !(ready && state.a && state.b);
+    $("find-loop").disabled = !(ready && state.h && steerReady());
+    syncPlanBar();
   }
 
   function updateLoopHint() {
@@ -298,9 +356,11 @@
         ? "Pick a scenic feature chip, search a place, or click the map (water is fine)."
       : state.loop.steer === "anchor" ? "Click the map or drag P to move the place, or press Find loops."
       : "Drag S to adjust the start, or press Find loops.";
+    syncPlanBar();
   }
 
   map.on("click", (e) => {
+    if (cursorNear(e.latlng)) return; // a tap on the selected drive moves the dot there
     if (DEMO) return; // read-only: the presets set A and B
     if (state.mode === "loop") {
       if (!state.h) setPoint("h", e.latlng);
@@ -325,9 +385,9 @@
     store.set(UNITS_KEY, u);
     $("u-mi").setAttribute("aria-pressed", String(u === "mi"));
     $("u-km").setAttribute("aria-pressed", String(u === "km"));
-    $("dist-head").textContent = u;
-    if (state.search) { renderTable(); renderDetail(); }
+    if (state.search) { renderRoutes(); renderDetail(); renderRibbon(); }
     if (state.lastError) showError(state.lastError); // distances in errors follow the units too
+    if (offer) showOffer(offer);
   }
 
   // ---- home ----------------------------------------------------------------------
@@ -372,15 +432,19 @@
 
   // ---- API -------------------------------------------------------------------
 
-  async function api(path, body) {
-    if (DEMO) throw new Error("The demo has no server."); // never reached: demo code paths read data/*.json
+  async function api(path, body, signal) {
+    if (STATIC && !LIVE) throw new Error("The demo has no server."); // never reached: demo code paths read data/*.json
     const opts = body === undefined ? {} : {
       method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+    if (LIVE) Object.assign(opts, { cache: "no-store", credentials: "omit", signal });
     let r;
     try {
-      r = await fetch(path, opts);
+      r = await fetch(LIVE ? LIVE + path : path, opts);
     } catch (e) {
-      throw new Error("The server is not responding. If you run it, check that `scenic serve` is still running.");
+      const err = new Error(LIVE ? "The live planner is not responding."
+        : "The server is not responding. If you run it, check that `scenic serve` is still running.");
+      err.network = true;
+      throw err;
     }
     let data = null;
     try { data = await r.json(); } catch (e) { /* not JSON */ }
@@ -388,8 +452,11 @@
       const err = new Error(cap((data && data.error) || `HTTP ${r.status}. Try again.`));
       err.point = (data && POINT_PINS[data.point]) || null;
       err.data = data; // raw numbers (snap_m, limit_m) for messages in the page's units
+      err.status = r.status;
+      err.code = (data && data.code) || null;
       throw err;
     }
+    if (LIVE && !data) throw Object.assign(new Error("The live planner is not responding."), { network: true }); // cut off mid-answer
     return data;
   }
 
@@ -408,6 +475,12 @@
       return `That place is at least ${Math.round(d.round_trip_min)} min out and back from the start. ` +
         `Try ${Math.round(d.needed_min)} min or more, or pick a closer place.`;
     }
+    if (LIVE && d && d.code === "too_far" && Number.isFinite(d.limit_km)) {
+      return `Live planning covers drives up to ${dist(d.limit_km)} in a straight line. ` +
+        "Move A and B closer, or pick a ready-made drive.";
+    }
+    if (LIVE && d && d.code === "rate_limited") return `Too many searches. Try again in ${d.retry_after || 15} s.`;
+    if (LIVE && d && d.code === "bad_minutes" && Number.isFinite(d.max)) return `Pick a loop between ${d.min} and ${d.max} minutes.`;
     return err && err.message !== undefined ? err.message : err || "";
   }
 
@@ -418,19 +491,30 @@
     const e = $("error");
     e.textContent = cap(msg || "");
     e.hidden = !msg;
+    if (msg && PHONE.matches) $("panel").scrollTop = 0; // it heads the sheet, which may be scrolled past it
     setBadPin(msg ? pin || (err && err.point) || null : null);
   }
 
   function setBusy(on, text) {
     state.busy = on;
+    if (!on) stopSearch(); // done, cancelled, or for points that have changed
     if (busyTimer) { clearInterval(busyTimer); busyTimer = null; }
-    $("busy").hidden = !on;
+    if (busyShow) { clearTimeout(busyShow); busyShow = null; }
+    if (on && DEMO && !PHONE.matches) {
+      // a ready-made drive is usually there at once: the notice waits, so the list does not jump down and back
+      $("busy").hidden = true;
+      busyShow = setTimeout(() => { $("busy").hidden = false; }, 250);
+    } else {
+      $("busy").hidden = !on;
+    }
+    if (LIVE) $("busy-secs").textContent = "";
     if (on && text) {
       const t0 = Date.now();
       $("busy-text").textContent = text;
       busyTimer = setInterval(() => {
         const s = Math.floor((Date.now() - t0) / 1000);
-        if (s >= 2) $("busy-text").textContent = `${text} (${s} s)`;
+        if (s >= 2 && LIVE) $("busy-secs").textContent = `${s} s`; // apart from the announced text, which stays put
+        else if (s >= 2) $("busy-text").textContent = `${text} (${s} s)`;
       }, 500);
     } else if (text) {
       $("busy-text").textContent = text;
@@ -479,17 +563,39 @@
 
   // ---- geocoding ---------------------------------------------------------------
 
+  // the live router's place search: "off", "local" (its own list of towns) or "nominatim"
+  const geocoder = () => (state.health && state.health.geocoder) || "off";
+  const placeCredit = () => (LIVE && geocoder() === "local" ? "Place names: © OpenStreetMap contributors"
+    : "Place search: Nominatim, © OpenStreetMap contributors");
+  function placeItem(r) {
+    const li = el("li", null, r.name); // OSM text: textContent only
+    if (LIVE && geocoder() === "local" && r.type) li.appendChild(el("span", "meta", `, ${r.type}`));
+    return li;
+  }
+
+  // both ends in view once both are set (on the public page, where there is no list of samples to do it)
+  function showPins() {
+    if (LIVE && state.mode === "ab" && state.a && state.b) fitTo(L.latLngBounds([state.a, state.b]), false);
+  }
+
   function wireSearch(which) {
+    let asked = 0; // the newest search in this field; a slower reply to an older one is dropped
     $("form-" + which).addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const q = $("q-" + which).value.trim();
       const list = $("res-" + which);
       if (!q) return;
+      const mine = ++asked;
       const m = COORD_RE.exec(q);
       if (m) {
         const lat = parseFloat(m[1]), lon = parseFloat(m[2]);
         setPoint(which, [lat, lon]);
         map.panTo([lat, lon]);
+        showPins();
+        return;
+      }
+      if (LIVE && geocoder() === "off") {
+        showError("Place search is off here. Click the map, or type a latitude and longitude such as 43.1566, -77.6088.");
         return;
       }
       showError("");
@@ -497,21 +603,26 @@
       list.replaceChildren(el("li", "none", "Searching…"));
       try {
         const data = await api("/api/geocode", { q });
+        if (mine !== asked) return;
         list.replaceChildren();
         if (!data.results.length) {
-          list.appendChild(el("li", "none", "No places in New York State match that name. Try a town or county name."));
+          list.appendChild(el("li", "none", LIVE && geocoder() === "local"
+            ? "No town by that name. This search knows New York's cities, towns, villages and hamlets; for a lake or a park, click the map."
+            : "No places in New York State match that name. Try a town or county name."));
           return;
         }
         for (const r of data.results) {
-          const li = el("li", null, r.name); // Nominatim text: textContent only
+          const li = placeItem(r);
           li.addEventListener("click", () => {
             setPoint(which, [r.lat, r.lon], r.name);
             map.setView([r.lat, r.lon], Math.max(map.getZoom(), 11));
+            showPins();
           });
           list.appendChild(li);
         }
-        list.appendChild(el("li", "none attr", "Place search: Nominatim, © OpenStreetMap contributors"));
+        list.appendChild(el("li", "none attr", placeCredit()));
       } catch (e) {
+        if (mine !== asked) return;
         list.hidden = true;
         showError(e);
       }
@@ -528,13 +639,14 @@
     }
     state.byMode[state.mode] = {
       search: state.search, selected: state.selected,
-      visible: state.visible, waypoints: state.waypoints, lastError: state.lastError,
+      waypoints: state.waypoints, lastError: state.lastError,
     };
+    leaveDrive();
+    hideOffer(); // an offer made after a failed search belongs to the tab it was made in
     state.mode = mode;
     for (const [m, tabId] of [["ab", "tab-ab"], ["loop", "tab-loop"]]) {
-      const on = m === mode;
-      $(tabId).classList.toggle("active", on);
-      $(tabId).setAttribute("aria-selected", String(on));
+      $(tabId).setAttribute("aria-selected", String(m === mode));
+      $(tabId).tabIndex = m === mode ? 0 : -1;
     }
     $("presets").hidden = !(DEMO && mode === "ab");
     $("panel-ab").hidden = DEMO || mode !== "ab";
@@ -549,7 +661,6 @@
     const slot = state.byMode[mode] || emptySlot();
     state.search = slot.search;
     state.selected = slot.selected;
-    state.visible = slot.visible;
     state.waypoints = slot.waypoints;
     state.lastError = slot.lastError;
     if (DEMO) {
@@ -606,7 +717,7 @@
     }
     const m = clampMinutes(mins);
     state.loop.minutes = m;
-    for (const b of document.querySelectorAll("#budget .seg button")) {
+    for (const b of document.querySelectorAll("#budget .segmented button")) {
       b.setAttribute("aria-pressed", String(!fromCustom && Number(b.dataset.min) === m));
     }
     $("min-custom").value = fromCustom || ![60, 120, 180].includes(m) ? String(m) : "";
@@ -622,7 +733,7 @@
       return;
     }
     state.loop.steer = steer;
-    for (const b of document.querySelectorAll("#steer > .seg button")) {
+    for (const b of document.querySelectorAll("#steer > .segmented button")) {
       b.setAttribute("aria-pressed", String(b.dataset.steer === steer));
     }
     $("rose").hidden = steer !== "compass";
@@ -719,7 +830,8 @@
       const featCall = state.ready && state.h
         ? api("/api/loop/features", { start: state.h, minutes: state.loop.minutes, q, limit: 8 })
         : Promise.resolve({ features: [] });
-      const [fr, gr] = await Promise.allSettled([featCall, api("/api/geocode", { q })]);
+      const placeCall = LIVE && geocoder() === "off" ? Promise.resolve({ results: [] }) : api("/api/geocode", { q });
+      const [fr, gr] = await Promise.allSettled([featCall, placeCall]);
       if (tok !== anchorSearchToken) return;
       const feats = fr.status === "fulfilled" && fr.value && Array.isArray(fr.value.features) ? fr.value.features : [];
       const places = gr.status === "fulfilled" && gr.value && Array.isArray(gr.value.results) ? gr.value.results : [];
@@ -749,46 +861,50 @@
       if (places.length) {
         list.appendChild(el("li", "none group-head", "Places"));
         for (const r of places) {
-          const li = el("li", null, r.name); // Nominatim text: textContent only
+          const li = placeItem(r);
           li.addEventListener("click", () => {
             setPoint("x", [r.lat, r.lon], r.name);
             map.setView([r.lat, r.lon], Math.max(map.getZoom(), 11));
           });
           list.appendChild(li);
         }
-        list.appendChild(el("li", "none attr", "Place search: Nominatim, © OpenStreetMap contributors"));
+        list.appendChild(el("li", "none attr", placeCredit()));
       }
     });
   }
 
   // ---- routes and loops --------------------------------------------------------
 
-  function roleColor(r) { return ROLE_COLORS[r.role] || "#444"; }
   function routeName(r) { return r.labels.join(" = "); }
-  function extraMin(r) {
+  const isLoop = () => !!state.search && state.search.mode === "loop";
+  const selectedRoute = () => (state.search && state.search.routes.find((r) => r.key === state.selected)) || null;
+  // "+19 min" over the fastest drive, or the whole time for the fastest drive and for loops
+  function timeText(r) {
     const x = Math.round(r.minutes - state.search.t0_min);
-    return r.role === 0 || x <= 0 ? "—" : `+${x}`;
+    return isLoop() || r.role === 0 || !(x > 0) ? `${Math.round(r.minutes)} min` : `+${x} min`;
   }
 
   function revealResults() {
     if (DEMO || $("results").hidden) return;
+    if (PHONE.matches) setSheet(false);
     const panel = $("panel"), res = $("results");
     const pr = panel.getBoundingClientRect(), rr = res.getBoundingClientRect();
-    if (rr.top > pr.bottom - 72) res.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    if (PHONE.matches || rr.top > pr.bottom - 72) res.scrollIntoView({ block: PHONE.matches ? "start" : "nearest" });
   }
 
   async function findRoutes() {
-    if (!state.ready || !state.a || !state.b) return;
+    if (!(state.ready || STATIC) || !state.a || !state.b) return;
     const token = ++searchToken, gen = state.gen;
     showError("");
-    setBusy(true, "Searching for scenic routes… (a few seconds)");
+    hideOffer();
+    setBusy(true, LIVE ? planning : "Searching for scenic routes… (a few seconds)");
     try {
-      const data = await api("/api/route", { from: state.a, to: state.b });
+      const body = { from: state.a, to: state.b };
+      const data = await (LIVE ? askRouter("/api/route", body, sayBusy) : api("/api/route", body));
       if (token !== searchToken || gen !== state.gen || state.mode !== "ab") return; // points changed or a newer search started
       state.search = data;
+      if (LIVE) data.request = body; // to ask again if the router has forgotten this search
       state.waypoints = {};
-      state.visible = {};
-      for (const r of data.routes) state.visible[r.key] = true;
       const pick = data.routes.find((r) => r.labels.includes("+30%")) || data.routes[data.routes.length - 1];
       state.selected = pick.key;
       writeHash();
@@ -796,18 +912,19 @@
       revealResults();
     } catch (e) {
       if (token !== searchToken || gen !== state.gen || state.mode !== "ab") return;
-      showError(e, e.point);
+      if (LIVE) searchFailed(e); else showError(e, e.point);
     } finally {
       if (token === searchToken) setBusy(false);
     }
   }
 
   async function findLoops() {
-    if (!state.ready || !state.h || !steerReady()) return;
+    if (!(state.ready || STATIC) || !state.h || !steerReady()) return;
     const token = ++searchToken, gen = state.loopGen;
     showError("");
+    hideOffer();
     $("anchor-note").hidden = true;
-    setBusy(true, "Looking for loops… (a few seconds)");
+    setBusy(true, LIVE ? planning : "Looking for loops… (a few seconds)");
     const body = { start: state.h, minutes: state.loop.minutes, steer: state.loop.steer };
     if (state.loop.steer === "compass") {
       body.direction = state.loop.dir;
@@ -816,7 +933,7 @@
       else body.anchor = state.x;
     }
     try {
-      const data = await api("/api/loop", body);
+      const data = await (LIVE ? askRouter("/api/loop", body, sayBusy) : api("/api/loop", body));
       if (token !== searchToken || gen !== state.loopGen || state.mode !== "loop") return;
       if (data.steer && data.steer.mode === "anchor") {
         if (data.steer.kind === "shore" && data.steer.name) {
@@ -837,320 +954,563 @@
         }
       }
       state.search = data;
+      if (LIVE) data.request = body;
       state.waypoints = {};
-      state.visible = {};
-      for (const r of data.routes) state.visible[r.key] = true;
       state.selected = data.routes[0].key;
       writeHash();
       renderAll(true);
       revealResults();
     } catch (e) {
       if (token !== searchToken || gen !== state.loopGen || state.mode !== "loop") return;
-      showError(e, e.point);
+      if (LIVE) searchFailed(e); else showError(e, e.point);
     } finally {
       if (token === searchToken) setBusy(false);
     }
   }
 
   function clearResults() {
-    state.search = null; state.selected = null; state.waypoints = {}; state.visible = {};
-    routeLayer.clearLayers(); scenicLayer.clearLayers(); momentLayer.clearLayers(); waypointLayer.clearLayers();
+    state.search = null; state.selected = null; state.waypoints = {};
+    setCursor(null);
+    renderMap(false);
+    renderRibbon();
     $("results").hidden = true;
-    showMapKey(false);
     syncStarters();
   }
 
+  // On a phone the drives, places and choices sit in short scrolling rows: show the chosen ones.
+  function showChosen() {
+    if (!PHONE.matches) return;
+    for (const b of document.querySelectorAll("#preset-list [aria-pressed=true], #chips [aria-pressed=true]")) {
+      const row = b.closest("#preset-list, .anchor-box"), a = b.getBoundingClientRect(), c = row.getBoundingClientRect();
+      row.scrollLeft += a.left - c.left - 16;
+    }
+    const on = $("routes").querySelector("[aria-checked=true]"), panel = $("panel");
+    if (!on || document.body.classList.contains("sheet-tall")) return;
+    const a = on.getBoundingClientRect(), c = panel.getBoundingClientRect();
+    if (a.top < c.top || a.bottom > c.bottom) panel.scrollTop += a.top - c.top - 8;
+  }
+
   function renderAll(fit) {
-    renderTable();
-    renderMap(fit);
+    renderRoutes();
     renderDetail();
+    renderRibbon(); // before the map: it takes its height from the map
+    map.invalidateSize({ pan: false });
+    renderMap(fit);
+    showChosen();
+    syncPlanBar();
   }
 
   function textNode(s) { return el("span", null, s); }
 
+  // ---- the map -----------------------------------------------------------------
+
+  // room for what lies over the map: controls on a wide screen, the top rows and the sheet on a phone
+  function fitPadding() {
+    if (!PHONE.matches) return { paddingTopLeft: [64, 62], paddingBottomRight: [40, 48] };
+    let top = $("mode-tabs").getBoundingClientRect().bottom;
+    for (const id of ["presets", "panel-loop"]) {
+      if (DEMO && !$(id).hidden) for (const c of $(id).querySelectorAll("*")) top = Math.max(top, c.getBoundingClientRect().bottom);
+    }
+    if (LIVE && !$("plan-bar").hidden) top = Math.max(top, $("plan-bar").getBoundingClientRect().bottom);
+    const low = SHORT.matches ? 0 : Math.min(292, 0.46 * window.innerHeight); // --sheet in app.css
+    const box = $("map").getBoundingClientRect();
+    let above = Math.max(0, top - box.top) + 22, below = low + (SHORT.matches ? 30 : 58);
+    // never more room set aside than the map has: the fit would then go to street level
+    const spare = Math.max(0, box.height - Math.max(110, 0.3 * box.height));
+    if (above + below > spare) {
+      const k = spare / (above + below);
+      above *= k;
+      below *= k;
+    }
+    return { paddingTopLeft: [30, above], paddingBottomRight: [30, below] };
+  }
+
+  function fitTo(bounds, animate) {
+    if (bounds.isValid()) map.fitBounds(bounds, { ...fitPadding(), animate });
+  }
+
+  function routeBounds(r) {
+    const b = L.latLngBounds(r.line);
+    if (isLoop() && state.loop.steer === "anchor" && (state.x || state.loop.featurePoint)) b.extend(state.x || state.loop.featurePoint);
+    return b;
+  }
+
+  // Bring a route into view unless all of it already is.
+  function showWhole(r) {
+    if (!r.line.length) return;
+    const b = routeBounds(r), pad = fitPadding(), size = map.getSize();
+    const nw = map.latLngToContainerPoint(b.getNorthWest()), se = map.latLngToContainerPoint(b.getSouthEast());
+    const inside = nw.x >= 8 && nw.y >= pad.paddingTopLeft[1] - 24 && se.x <= size.x - 8 && se.y <= size.y - pad.paddingBottomRight[1] + 24;
+    if (!inside) fitTo(b, true);
+  }
+
   function renderMap(fit) {
-    routeLayer.clearLayers(); scenicLayer.clearLayers(); momentLayer.clearLayers(); waypointLayer.clearLayers();
+    routeLayer.clearLayers(); scenicLayer.clearLayers(); momentLayer.clearLayers(); labelLayer.clearLayers();
+    drawWaypoints();
     const s = state.search;
-    showMapKey(!!s);
-    if (splitKeyRow) splitKeyRow.hidden = true;
     if (!s) return;
-    const bySel = $("by-s").checked;
-    const bounds = L.latLngBounds([]);
-    // unselected first, so the selected route is drawn on top
-    const order = s.routes.filter((r) => r.key !== state.selected).concat(s.routes.filter((r) => r.key === state.selected));
-    for (const r of order) {
-      if (!state.visible[r.key] || !r.line.length) continue;
-      const sel = r.key === state.selected;
-      const color = roleColor(r);
-      const dashed = r.role === 0;
-      bounds.extend(L.latLngBounds(r.line));
-      const tip = () => textNode(`${routeName(r)} · ${Math.round(r.minutes)} min`);
-      if (!sel) {
-        L.polyline(r.line, { color, weight: 3, opacity: 0.8, lineJoin: "round", dashArray: dashed ? "6 6" : null })
-          .on("click", (ev) => { L.DomEvent.stopPropagation(ev); select(r.key); })
-          .bindTooltip(tip(), { sticky: true })
-          .addTo(routeLayer);
-        continue;
-      }
-      if (bySel) {
-        // the route's own colour as a casing, scenery classes inside it
-        L.polyline(r.line, { color, weight: 12, opacity: 1, lineJoin: "round" })
-          .bindTooltip(tip(), { sticky: true }).addTo(routeLayer);
-        drawScenery(r);
-      } else {
-        L.polyline(r.line, { color: "#ffffff", weight: 11, opacity: 0.9, interactive: false }).addTo(routeLayer);
-        L.polyline(r.line, { color, weight: 7, opacity: 1, lineJoin: "round", dashArray: dashed ? "10 8" : null })
-          .bindTooltip(tip(), { sticky: true }).addTo(routeLayer);
-      }
+    if (fit) {
+      const bounds = L.latLngBounds([]);
+      for (const r of s.routes) if (r.line.length) bounds.extend(routeBounds(r));
+      fitTo(bounds, false);
     }
-    const sel = s.routes.find((r) => r.key === state.selected);
-    if (sel && state.visible[sel.key]) {
+    for (const r of s.routes) if (r.key !== state.selected && r.line.length) drawAlternative(r);
+    const sel = selectedRoute();
+    if (sel && sel.line.length) {
+      drawScenery(sel);
       drawMoments(sel);
-      drawWaypoints(sel);
     }
-    if (fit && bounds.isValid()) {
-      if (state.mode === "loop" && state.loop.steer === "anchor") {
-        const xp = state.x || state.loop.featurePoint;
-        if (xp) bounds.extend(xp);
+    drawLabels();
+  }
+
+  // the other choices: thin slate lines, unscored (the pale edge shows only on satellite), named by their time where they part from the rest
+  function drawAlternative(r) {
+    L.polyline(r.line, { color: HALO, weight: 5, opacity: 0.75, lineJoin: "round", interactive: false }).addTo(routeLayer);
+    const line = L.polyline(r.line, { color: QUIET, weight: 2.5, lineJoin: "round", interactive: false }).addTo(routeLayer);
+    line.routeKey = r.key;
+    L.polyline(r.line, { weight: 18, opacity: 0, lineJoin: "round" }) // easier to hit than 2 px
+      .on("click", (ev) => { L.DomEvent.stopPropagation(ev); select(r.key); })
+      .on("mouseover", () => highlight(r.key, true)).on("mouseout", () => highlight(r.key, false))
+      .addTo(routeLayer);
+  }
+
+  function highlight(key, on) {
+    routeLayer.eachLayer((l) => {
+      if (l.routeKey === key) l.setStyle(on ? { color: GROUND, weight: 4 } : { color: QUIET, weight: 2.5 });
+    });
+    labelLayer.eachLayer((l) => { if (l.routeKey === key) l.labelNode.classList.toggle("hot", on); });
+  }
+
+  // One label per alternative, at the point of its line farthest from every other line and label.
+  function drawLabels() {
+    labelLayer.clearLayers();
+    const s = state.search;
+    if (!s || s.routes.length < 2) return;
+    const view = map.getSize(), pad = fitPadding();
+    const px = new Map(s.routes.map((r) => [r.key, r.line.map((p) => map.latLngToContainerPoint(p))]));
+    const taken = [];
+    const sel = selectedRoute();
+    if (sel) for (const m of sel.moments) taken.push(map.latLngToContainerPoint([m.lat, m.lon]));
+    for (const w of ["a", "b", "h", "x"]) {
+      const m = state.markers[w];
+      if (m && map.hasLayer(m)) taken.push(map.latLngToContainerPoint(m.getLatLng()));
+    }
+    for (const r of s.routes) {
+      if (r.key === state.selected || !r.line.length) continue;
+      const others = s.routes.filter((o) => o.key !== r.key).map((o) => px.get(o.key));
+      const mine = px.get(r.key), skip = Math.max(1, Math.floor(mine.length / 90));
+      let best = null, bestD = 14; // closer than this to another line, a label would name both
+      for (let i = 0; i < mine.length; i += skip) {
+        const p = mine[i];
+        if (p.x < 36 || p.x > view.x - 36 || p.y < pad.paddingTopLeft[1] - 8 || p.y > view.y - pad.paddingBottomRight[1] + 12) continue;
+        let d = 160;
+        for (const line of others) for (let k = 0; k < line.length && d > bestD; k += 4) d = Math.min(d, Math.hypot(line[k].x - p.x, line[k].y - p.y));
+        for (const q of taken) d = Math.min(d, Math.max(Math.abs(q.x - p.x) - 34, 2 * (Math.abs(q.y - p.y) - 12)));
+        if (d > bestD) { bestD = d; best = i; }
       }
-      map.fitBounds(bounds, { padding: [30, 30] });
+      if (best === null) continue;
+      taken.push(mine[best]);
+      const node = el("div", "alt-label", timeText(r));
+      const box = el("div");
+      box.appendChild(node);
+      const mk = L.marker(r.line[best], { icon: L.divIcon({ className: "", html: box, iconSize: [0, 0] }), keyboard: false, zIndexOffset: 200 })
+        .on("click", (ev) => { L.DomEvent.stopPropagation(ev); select(r.key); })
+        .on("mouseover", () => highlight(r.key, true)).on("mouseout", () => highlight(r.key, false));
+      mk.routeKey = r.key;
+      mk.labelNode = node;
+      mk.addTo(labelLayer);
     }
   }
+  map.on("zoomend", () => { const r = selectedRoute(); if (r) { drawMoments(r); drawLabels(); } });
 
   function drawScenery(r) {
+    // the casing gives the ramp the same dark ground on every base map that it has in the ribbon
+    L.polyline(r.line, { color: GROUND, weight: 9.5, lineJoin: "round", interactive: false }).addTo(routeLayer);
     for (const [a, b, c] of r.runs) {
-      L.polyline(r.line.slice(a, b + 1), { color: S_COLORS[Math.min(c, S_COLORS.length - 1)], weight: 6,
-        opacity: 1, lineJoin: "round", lineCap: "butt" })
-        .on("click", (ev) => L.DomEvent.stopPropagation(ev))
-        .bindTooltip(textNode(sClassText(c)), { sticky: true })
-        .addTo(scenicLayer);
+      L.polyline(r.line.slice(a, b + 1), { color: S_COLORS[Math.min(c, S_COLORS.length - 1)], weight: 4 + 0.5 * c,
+        opacity: 1, lineJoin: "round", lineCap: "butt", interactive: false }).addTo(scenicLayer);
     }
   }
 
-  function sClassText(c) {
-    return `${cap(S_WORDS[Math.min(c, S_WORDS.length - 1)])} of NY roads for scenery`;
-  }
-
-  function minText(m) { return m.min_along === null || m.min_along === undefined ? "" : `min ${Math.round(m.min_along)} · `; }
+  const whenText = (m) => (Number.isFinite(m.min_along) ? `${Math.round(m.min_along)} min` : "");
 
   function momentPopup(m) {
     const div = el("div");
-    div.appendChild(el("strong", null, m.label));
-    const when = m.min_along === null || m.min_along === undefined ? "" : ` · ${Math.round(m.min_along)} min into the drive`;
-    div.appendChild(el("div", "ptype", `${MOMENT_NAMES[m.type] || cap(m.type)}${when}`));
-    const a = el("a", null, "Satellite view in Google Maps ↗");
+    div.appendChild(el("strong", null, cap(m.label)));
+    const when = whenText(m);
+    div.appendChild(el("div", "ptype", `${MOMENT_NAMES[m.type] || cap(m.type)}${when ? `, ${when} into the drive` : ""}`));
+    const a = el("a", null, "Satellite view in Google Maps");
     a.href = `https://www.google.com/maps/search/?api=1&query=${m.lat},${m.lon}`;
     a.target = "_blank"; a.rel = "noopener noreferrer";
-    const p = el("div"); p.appendChild(a); div.appendChild(p);
+    div.appendChild(a);
     return div;
   }
 
+  // Stops too close together to tell apart at this zoom share the first one's glyph.
   function drawMoments(r) {
+    momentLayer.clearLayers();
+    const shown = [];
     for (const m of r.moments) {
-      // white with a dark ring: reads on every base layer, and against every route and scenery colour
-      L.circleMarker([m.lat, m.lon], { radius: 7, color: "#0b0b0b", weight: 3, fillColor: "#ffffff",
-        fillOpacity: 1 }).bindPopup(momentPopup(m)).bindTooltip(textNode(minText(m) + m.label)).addTo(momentLayer);
+      const p = map.latLngToLayerPoint([m.lat, m.lon]);
+      if (shown.some((q) => q.distanceTo(p) < 20)) continue;
+      shown.push(p);
+      const pin = el("div", "stop-pin");
+      pin.appendChild(glyph(m.type));
+      L.marker([m.lat, m.lon], { icon: L.divIcon({ className: "", html: pin, iconSize: [24, 24] }), keyboard: false, zIndexOffset: 400 })
+        .bindPopup(() => momentPopup(m)).bindTooltip(textNode(cap(m.label)), { direction: "top", offset: [0, -14] })
+        .addTo(momentLayer);
     }
   }
 
-  function drawWaypoints(r) {
-    const w = state.waypoints[r.key];
+  // Google Maps waypoints are only the means of keeping Google on the route, so they show
+  // only while its button is hovered or focused.
+  function drawWaypoints() {
+    waypointLayer.clearLayers();
+    const w = state.showWaypoints && state.waypoints[state.selected];
     if (!w || !w.data) return;
-    const splitAt = new Map();
-    if (Array.isArray(w.data.parts)) {
-      for (const pt of w.data.parts) {
-        if (pt.handoff_n) splitAt.set(pt.handoff_n, pt.part);
+    for (const p of w.data.waypoints) {
+      const cls = "wp-pin" + (p.split ? " split" : "") + (p.tier > 1 ? " weak" : "");
+      L.marker([p.lat, p.lon], { icon: L.divIcon({ className: "", html: el("div", cls, String(p.n)), iconSize: [20, 20] }),
+        interactive: false, keyboard: false, zIndexOffset: 600 }).addTo(waypointLayer);
+    }
+  }
+
+  function setWaypointsShown(on) {
+    if (state.showWaypoints === on) return;
+    state.showWaypoints = on;
+    drawWaypoints();
+  }
+
+  // ---- along the drive: one axis for the strips, the ribbon and the dot on the road --------
+
+  // Drive time at every point of the line (`minutes_at`, from the edge times), or distance when a
+  // payload has none. Everything drawn from it labels itself with the same unit.
+  function axis(r) {
+    if (r._axis) return r._axis;
+    let v = r.minutes_at, time = true;
+    if (!Array.isArray(v) || v.length !== r.line.length) {
+      time = false;
+      v = new Array(r.line.length).fill(0);
+      for (let i = 1; i < v.length; i++) {
+        const [la1, lo1] = r.line[i - 1], [la2, lo2] = r.line[i];
+        const kx = 111.32 * Math.cos(((la1 + la2) / 2) * Math.PI / 180);
+        v[i] = v[i - 1] + Math.hypot((lo2 - lo1) * kx, (la2 - la1) * 110.57);
       }
     }
-    let firstSplitN = 0;
-    for (const p of w.data.waypoints) {
-      if (p.split && !firstSplitN) firstSplitN = p.n;
-      const partEnd = splitAt.get(p.n) || (p.split ? 1 : 0);
-      const cls = "wp-pin" + (p.split ? " split" : "") + (p.tier > 1 ? " weak" : "");
-      const icon = L.divIcon({ className: "", html: el("div", cls, String(p.n)),
-        iconSize: [22, 22], iconAnchor: [11, 11] });
-      const splitNote = partEnd ? `, Part ${partEnd} ends and Part ${partEnd + 1} starts here` : "";
-      const weakNote = p.tier > 1 ? ", weaker spot near a junction" : "";
-      L.marker([p.lat, p.lon], { icon, zIndexOffset: p.split ? 550 : 500, title: `Waypoint ${p.n}` })
-        .bindTooltip(textNode(`Waypoint ${p.n} on ${p.road}${splitNote}${weakNote}`))
-        .addTo(waypointLayer);
+    r._axis = { v, time, total: v[v.length - 1] || 1 };
+    return r._axis;
+  }
+
+  function stopPlace(r, m) { // a stop's position on the axis
+    const ax = axis(r);
+    if (ax.time && Number.isFinite(m.min_along)) return m.min_along;
+    let best = 0, bd = Infinity;
+    r.line.forEach((p, i) => { const d = Math.hypot(p[0] - m.lat, (p[1] - m.lon) * 0.74); if (d < bd) { bd = d; best = i; } });
+    return ax.v[best];
+  }
+
+  function pointAt(r, at) {
+    const { v } = axis(r);
+    let lo = 0, hi = v.length - 1;
+    while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (v[mid] <= at) lo = mid; else hi = mid; }
+    const f = v[hi] > v[lo] ? Math.min(1, Math.max(0, (at - v[lo]) / (v[hi] - v[lo]))) : 0;
+    const p = r.line[lo], q = r.line[hi];
+    return { latlng: [p[0] + f * (q[0] - p[0]), p[1] + f * (q[1] - p[1])], index: lo };
+  }
+
+  function runAt(r, index) {
+    const k = r.runs.findIndex(([a, b]) => index >= a && index < b);
+    return k < 0 ? r.runs.length - 1 : k;
+  }
+
+  // "Top fifth, mostly water: Keuka Lake". "Mostly", because the score also has smoothing and penalties.
+  function runText(r, k) {
+    const c = r.runs[k][2], why = r.reasons && r.reasons[k];
+    const cls = S_WORDS[Math.min(c, S_WORDS.length - 1)];
+    if (!why || c < REASON_MIN_CLASS) return `${cls} for scenery`;
+    return `${cls}, mostly ${REASON_WORDS[why[0]] || why[0]}${why[1] ? `: ${why[1]}` : ""}`;
+  }
+
+  function axisText(r, at) { return axis(r).time ? `${Math.round(at)} min` : dist(at, 1); }
+
+  function nearestStop(r, at) {
+    let best = null, bd = Infinity;
+    for (const m of r.moments) { const d = Math.abs(stopPlace(r, m) - at); if (d < bd) { bd = d; best = m; } }
+    return best;
+  }
+
+  function stopText(r, m, at) {
+    const gap = stopPlace(r, m) - at, far = axis(r).time ? Math.round(Math.abs(gap)) : Math.abs(gap);
+    if (axis(r).time ? far < 1 : far < 0.5) return cap(m.label);
+    const amount = axis(r).time ? `${far} min` : dist(far, 1);
+    return `${cap(m.label)}, ${gap > 0 ? `in ${amount}` : `${amount} back`}`;
+  }
+
+  // ---- the ribbon -------------------------------------------------------------------
+
+  let plot = null; // { x(at), at(x), cursor, dot } of the ribbon on screen
+  const hereIcon = L.divIcon({ className: "", html: el("div", "here"), iconSize: [18, 18] });
+  const here = L.marker([0, 0], { icon: hereIcon, interactive: false, keyboard: false, zIndexOffset: 1200 });
+
+  function renderRibbon() {
+    const r = selectedRoute(), box = $("ribbon"), host = $("profile");
+    box.hidden = !r || !r.line.length;
+    host.replaceChildren();
+    plot = null;
+    if (box.hidden) return;
+    const ax = axis(r), W = Math.max(200, host.clientWidth), phone = PHONE.matches;
+    const STOPS = 22, BARS = phone ? 52 : 68, TOP = STOPS + BARS, H = TOP + (phone ? 40 : 44); // 90 px of profile, then reasons and axis
+    const x = (at) => (at / ax.total) * W;
+    const svg = svgEl("svg", { class: "plot", width: W, height: H, viewBox: `0 0 ${W} ${H}`, "aria-hidden": "true" });
+    r.runs.forEach(([a, b, c]) => {
+      const x0 = x(ax.v[a]), x1 = x(ax.v[b]), h = BARS * (0.2 + 0.2 * Math.min(c, 4));
+      svg.appendChild(svgEl("rect", { x: x0.toFixed(2), y: (TOP - h).toFixed(1), width: Math.max(0.3, x1 - x0 + 0.25).toFixed(2), height: h.toFixed(1),
+        fill: S_COLORS[Math.min(c, 4)] }));
+    });
+    svg.appendChild(svgEl("line", { class: "base", x1: 0, x2: W, y1: TOP + 0.5, y2: TOP + 0.5 }));
+    drawReasons(svg, r, x, TOP);
+    drawTicks(svg, r, x, W, TOP, H);
+    let last = -99; // stops closer than a glyph's width share one
+    for (const m of r.moments) {
+      const cx = Math.min(W - 8, Math.max(8, x(stopPlace(r, m))));
+      if (cx - last < 17) continue;
+      last = cx;
+      const g = svgEl("g", { transform: `translate(${(cx - 8).toFixed(1)} 2)`, class: "glyph", stroke: "#eef3f6", fill: "none", "stroke-width": 1.5,
+        "stroke-linejoin": "round", "stroke-linecap": "round" });
+      g.appendChild(glyphPath(m.type));
+      svg.appendChild(g);
     }
-    if (splitKeyRow && firstSplitN) {
-      splitKeyPin.textContent = String(firstSplitN);
-      splitKeyRow.hidden = false;
+    const cursor = svgEl("g", {});
+    cursor.appendChild(svgEl("line", { class: "cursor", x1: 0, x2: 0, y1: 0, y2: TOP }));
+    cursor.appendChild(svgEl("circle", { class: "cursor-dot", cx: 0, cy: TOP, r: 5 }));
+    svg.appendChild(cursor);
+    host.appendChild(svg);
+    host.setAttribute("aria-valuemin", "0");
+    host.setAttribute("aria-valuemax", String(Math.round(ax.total)));
+    plot = { x, at: (px) => Math.min(ax.total, Math.max(0, (px / W) * ax.total)), cursor, W };
+    setCursor(state.at, state.atFrom);
+  }
+
+  // The thin band under the profile: what each scenic stretch is mostly scored for.
+  function drawReasons(svg, r, x, top) {
+    if (!Array.isArray(r.reasons)) return;
+    const ax = axis(r), gap = 0.012 * ax.total, segs = [];
+    r.runs.forEach(([a, b, c], k) => {
+      if (c < REASON_MIN_CLASS || !r.reasons[k]) return;
+      const [why, name] = r.reasons[k], from = ax.v[a], to = ax.v[b], prev = segs[segs.length - 1];
+      if (prev && prev.why === why && from - prev.to <= gap) prev.to = to;
+      else segs.push({ why, from, to, names: {} });
+      if (name) { const n = segs[segs.length - 1].names; n[name] = (n[name] || 0) + to - from; }
+    });
+    for (const g of segs) {
+      const x0 = x(g.from), x1 = x(g.to), room = x1 - x0;
+      if (room < 3) continue;
+      svg.appendChild(svgEl("line", { class: "reason-rule", x1: (x0 + 1).toFixed(1), x2: (x1 - 1).toFixed(1), y1: top + 5.5, y2: top + 5.5 }));
+      const word = cap(REASON_WORDS[g.why] || g.why), name = Object.keys(g.names).sort((p, q) => g.names[q] - g.names[p])[0];
+      const fits = [name && `${word}: ${name}`, word].find((t) => t && t.length * 6.6 + 4 <= room);
+      if (!fits) continue;
+      const t = svgEl("text", { class: "reason", x: (x0 + 1).toFixed(1), y: top + 19 });
+      t.textContent = fits; // OSM names: textContent only
+      svg.appendChild(t);
     }
   }
 
-  // cumulative distance (km) along a [[lat, lon], ...] line, for the scenery strip
-  function cumKm(line) {
-    const out = new Float64Array(line.length);
-    for (let i = 1; i < line.length; i++) {
-      const [la1, lo1] = line[i - 1], [la2, lo2] = line[i];
-      const kx = 111.32 * Math.cos(((la1 + la2) / 2) * Math.PI / 180);
-      out[i] = out[i - 1] + Math.hypot((lo2 - lo1) * kx, (la2 - la1) * 110.57);
+  function drawTicks(svg, r, x, W, top, H) {
+    const ax = axis(r), k = ax.time || state.units === "km" ? 1 : KM_PER_MI, total = ax.total / k;
+    const step = (ax.time ? [5, 10, 15, 30, 60, 120] : [1, 2, 5, 10, 20, 50, 100]).find((n) => (n / total) * W >= 74) || 120;
+    const word = (n) => !ax.time ? `${n} ${state.units}` : n < 60 ? `${n} min` : `${Math.floor(n / 60)} h${n % 60 ? ` ${n % 60}` : ""}`;
+    const put = (at, text, anchor) => {
+      const t = svgEl("text", { x: x(at * k).toFixed(1), y: H - 3, "text-anchor": anchor });
+      t.textContent = text;
+      svg.appendChild(t);
+    };
+    put(0, ax.time ? "Drive time" : "Distance", "start");
+    const end = ax.time ? `${Math.round(total)} min` : dist(ax.total);
+    for (let n = step; n < total; n += step) {
+      if (x(n * k) < 96 || W - x(n * k) < 66) continue;
+      put(n, word(n), "middle");
+    }
+    put(total, end, "end");
+  }
+
+  function setCursor(at, from) {
+    const r = selectedRoute();
+    const on = Number.isFinite(at) && !!plot && !!r;
+    state.at = on ? at : null;
+    state.atFrom = on ? from : null;
+    $("ribbon").classList.toggle("scrubbing", on);
+    $("ribbon-tip").hidden = !on;
+    for (const b of document.querySelectorAll(".stop.near")) b.classList.remove("near");
+    if (!on) {
+      if (plot) plot.cursor.setAttribute("visibility", "hidden");
+      if (map.hasLayer(here)) map.removeLayer(here);
+      $("profile").setAttribute("aria-valuenow", "0");
+      $("profile").setAttribute("aria-valuetext", "Start of the drive");
+      return;
+    }
+    const px = plot.x(at), { latlng, index } = pointAt(r, at);
+    plot.cursor.setAttribute("visibility", "visible");
+    plot.cursor.setAttribute("transform", `translate(${px.toFixed(1)} 0)`);
+    const what = runText(r, runAt(r, index)), stop = nearestStop(r, at), tip = $("ribbon-tip");
+    tip.replaceChildren(el("strong", null, axisText(r, at)), document.createTextNode(what)); // OSM names: DOM text only
+    if (PHONE.matches && stop) tip.appendChild(document.createTextNode(`. ${stopText(r, stop, at)}`));
+    tip.style.left = PHONE.matches ? "0" : `${Math.max(0, Math.min(plot.W - tip.offsetWidth, px - tip.offsetWidth / 2)).toFixed(0)}px`;
+    here.setLatLng(latlng);
+    if (!map.hasLayer(here)) here.addTo(map);
+    here.unbindTooltip();
+    if (stop && !PHONE.matches) here.bindTooltip(textNode(stopText(r, stop, at)), { permanent: true, direction: "top", offset: [0, -14] });
+    if (from !== "map") keepInView(latlng);
+    if (stop) {
+      const b = document.querySelector(`.stop[data-stop="${r.moments.indexOf(stop)}"]`);
+      if (b) b.classList.add("near");
+    }
+    $("profile").setAttribute("aria-valuenow", String(Math.round(at)));
+    $("profile").setAttribute("aria-valuetext", `${axisText(r, at)}. ${what}.${stop ? ` ${stopText(r, stop, at)}.` : ""}`);
+  }
+
+  function keepInView(latlng) { // only matters when the map is zoomed in past the whole drive
+    const p = map.latLngToContainerPoint(latlng), size = map.getSize(), pad = fitPadding();
+    const top = pad.paddingTopLeft[1] - 10, bottom = size.y - pad.paddingBottomRight[1] + 24;
+    if (p.x < 20 || p.x > size.x - 20 || p.y < top || p.y > bottom) {
+      map.panBy([p.x < 20 || p.x > size.x - 20 ? p.x - size.x / 2 : 0, p.y < top || p.y > bottom ? p.y - (top + bottom) / 2 : 0], { animate: false });
+    }
+  }
+
+  // The place on the selected drive under the pointer, if it is on or beside the road.
+  function cursorNear(latlng) {
+    const r = selectedRoute();
+    if (!r || !r.line.length) return false;
+    const q = map.latLngToLayerPoint(latlng), { v } = axis(r);
+    if (!r._px || r._pxZoom !== map.getZoom() || r._pxOrigin !== map.getPixelOrigin()) {
+      r._px = r.line.map((p) => map.latLngToLayerPoint(p));
+      r._pxZoom = map.getZoom();
+      r._pxOrigin = map.getPixelOrigin();
+    }
+    let bd = PHONE.matches ? 26 : 18, at = null;
+    for (let i = 1; i < r._px.length; i++) {
+      const a = r._px[i - 1], b = r._px[i], dx = b.x - a.x, dy = b.y - a.y, n = dx * dx + dy * dy;
+      const f = n ? Math.max(0, Math.min(1, ((q.x - a.x) * dx + (q.y - a.y) * dy) / n)) : 0;
+      const d = Math.hypot(a.x + f * dx - q.x, a.y + f * dy - q.y);
+      if (d < bd) { bd = d; at = v[i - 1] + f * (v[i] - v[i - 1]); }
+    }
+    if (at === null) return false;
+    setCursor(at, "map");
+    return true;
+  }
+
+  // ---- the choices: what each drive costs and what it adds ----------------------------------
+
+  // OSM names one river several ways ("Niagara River – Tonawanda Channel"); compare the first part
+  const bodyName = (n) => n.split(" – ")[0];
+
+  // Named stops on `r` that the fastest drive does not pass, best first. "Adds" is against the
+  // fastest drive only: another choice may pass the same lake.
+  function addedNames(r, fastest) {
+    const seen = new Set((fastest ? fastest.passes || fastest.moments.map((m) => m.parent_feature || m.feature).filter(Boolean) : []).map(bodyName));
+    const out = [];
+    for (const m of [...r.moments].sort((p, q) => q.m - p.m)) {
+      const name = m.parent_feature || m.feature;
+      if (!name || seen.has(bodyName(name))) continue;
+      seen.add(bodyName(name));
+      out.push(name);
     }
     return out;
   }
 
-  function sceneryStrip(r) {
-    const div = el("div", "strip");
-    div.title = "Scenery along this route, start to end";
-    if (!r.line.length || !r.runs.length) return div;
-    const cum = r._cum || (r._cum = cumKm(r.line));
-    const total = cum[cum.length - 1] || 1;
-    const stops = r.runs.map(([a, b, c]) => {
-      const p0 = (100 * cum[a] / total).toFixed(2), p1 = (100 * cum[b] / total).toFixed(2);
-      return `${S_COLORS[Math.min(c, S_COLORS.length - 1)]} ${p0}% ${p1}%`;
-    });
-    div.style.background = `linear-gradient(to right, ${stops.join(", ")})`;
-    return div;
+  // Under 2 more scenic minutes than the next quicker drive buys almost nothing.
+  const POOR_GAIN = 2;
+  function quicker(r) {
+    const less = state.search.routes.filter((o) => o.minutes < r.minutes).sort((p, q) => q.minutes - p.minutes);
+    return isLoop() ? null : less[0] || null;
+  }
+  function isPoor(r) { const q = quicker(r); return !!q && r.scenic_minutes - q.scenic_minutes < POOR_GAIN; }
+
+  function choiceText(r) {
+    const names = addedNames(r, isLoop() ? null : state.search.routes.find((o) => o.role === 0)).slice(0, 3);
+    if (isLoop()) return `${r.labels[0]}${names.length ? `, past ${names.join(", ")}` : ""}`;
+    if (r.role === 0 && state.search.partial && r.labels.length > 1) return "Fastest; no better detour turned up in the time allowed";
+    if (r.role === 0) return `Fastest${r.labels.length > 1 ? `, and the most scenic within ${r.labels.slice(1).join(" and ")}` : ""}`;
+    const text = names.length ? `Adds ${names.join(", ")}` : "More scenic road past the same places";
+    if (!isPoor(r)) return text;
+    const q = quicker(r), than = q.role === 0 ? "the fastest" : `the ${timeText(q)} drive`;
+    return `${names.length ? `${text}; hardly` : "Hardly"} more scenic road than ${than}`;
   }
 
-  function roadsText(r) {
-    const top = r.roads.slice(0, 3).map(([n, km]) => `${n} ${dist(km)}`);
-    return top.join(", ") + (r.roads.length > 3 ? ", …" : "");
+  function sceneryStrip(r, longest) {
+    const track = el("span", "track"), strip = el("span", "strip"), ax = axis(r);
+    const span = (o) => (ax.time ? o.minutes : o.km);
+    const top = Math.max(...longest.map(span));
+    strip.style.width = `${(100 * span(r) / top).toFixed(2)}%`;
+    strip.style.background = `linear-gradient(to right, ${r.runs.map(([a, b, c]) =>
+      `${S_COLORS[Math.min(c, S_COLORS.length - 1)]} ${(100 * ax.v[a] / ax.total).toFixed(2)}% ${(100 * ax.v[b] / ax.total).toFixed(2)}%`).join(", ")})`;
+    track.appendChild(strip);
+    const fastest = !isLoop() && longest.find((o) => o.role === 0);
+    if (fastest) {
+      const mark = el("span", "mark");
+      mark.style.left = `${(100 * span(fastest) / top).toFixed(2)}%`;
+      track.appendChild(mark);
+    }
+    return track;
   }
 
-  function swatch(r) {
-    const sw = el("span", "swatch" + (r.role === 0 ? " dashed" : ""));
-    if (r.role !== 0) sw.style.background = roleColor(r);
-    return sw;
-  }
-
-  function selectFromKeyboard(key) {
-    select(key);
-    const row = $("routes").querySelector(`tr.route[data-key="${key}"]`);
-    if (row) row.focus();
-  }
-
-  function renderTable() {
+  function renderRoutes() {
     const s = state.search;
     $("results").hidden = !s;
     syncStarters();
     if (!s) return;
-    const isLoop = s.mode === "loop";
-    $("route-head").textContent = isLoop ? "Loop" : "Route";
-    $("extra-head").hidden = isLoop;
-    $("caption").textContent = isLoop
-      ? "Scenic min: drive time on roads scenier than a typical New York road, weighted by how much scenier they are."
-      : "Scenic min: drive time on roads scenier than the fastest route’s average, weighted by how much scenier they are.";
-    const tb = $("routes").querySelector("tbody");
-    tb.replaceChildren();
+    const box = $("routes"), hadFocus = box.contains(document.activeElement);
+    box.setAttribute("aria-label", isLoop() ? "Loop" : "Route");
+    box.replaceChildren();
     for (const r of s.routes) {
-      const selCls = r.key === state.selected ? " selected" : "";
-      const tr = el("tr", "route" + selCls);
-      tr.dataset.key = r.key;
-      tr.tabIndex = 0;
-      tr.setAttribute("aria-selected", String(r.key === state.selected));
-      const name = el("td", "name");
-      const cb = el("input"); cb.type = "checkbox"; cb.checked = !!state.visible[r.key];
-      cb.title = "Show on map";
-      cb.addEventListener("click", (ev) => { ev.stopPropagation(); state.visible[r.key] = cb.checked; renderMap(false); });
-      name.appendChild(cb);
-      name.appendChild(swatch(r));
-      name.appendChild(el("span", "labels", routeName(r)));
-      tr.appendChild(name);
-      tr.appendChild(el("td", "num", r.minutes.toFixed(0)));
-      if (!isLoop) tr.appendChild(el("td", "num", extraMin(r)));
-      tr.appendChild(el("td", "num", dist(r.km).split(" ")[0]));
-      tr.appendChild(el("td", "num", r.scenic_minutes.toFixed(0)));
-      const sub = el("tr", "sub" + selCls);
-      const td = el("td");
-      td.colSpan = isLoop ? 4 : 5;
-      td.appendChild(sceneryStrip(r));
-      td.appendChild(el("div", "roads", roadsText(r))); // OSM road names: textContent only
-      sub.appendChild(td);
-      for (const row of [tr, sub]) row.addEventListener("click", () => select(r.key));
-      tr.addEventListener("keydown", (ev) => {
-        if (ev.target !== tr) return;
-        if (ev.key === "Enter" || ev.key === " ") {
-          ev.preventDefault();
-          selectFromKeyboard(r.key);
-        } else if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
-          ev.preventDefault();
-          const idx = s.routes.findIndex((x) => x.key === r.key);
-          const next = s.routes[idx + (ev.key === "ArrowDown" ? 1 : -1)];
-          if (next) selectFromKeyboard(next.key);
-        }
-      });
-      tb.appendChild(tr);
-      tb.appendChild(sub);
+      const on = r.key === state.selected;
+      const b = el("button", "choice" + (isPoor(r) ? " poor" : ""));
+      b.type = "button";
+      b.dataset.key = r.key;
+      b.setAttribute("role", "radio");
+      b.setAttribute("aria-checked", String(on));
+      b.tabIndex = on ? 0 : -1;
+      b.appendChild(el("span", "t", timeText(r)));
+      b.appendChild(sceneryStrip(r, s.routes));
+      b.appendChild(el("span", "adds", choiceText(r))); // OSM names: textContent only
+      b.addEventListener("click", () => select(r.key));
+      b.addEventListener("pointerenter", () => highlight(r.key, true));
+      b.addEventListener("pointerleave", () => highlight(r.key, false));
+      box.appendChild(b);
+      if (on && hadFocus) b.focus({ preventScroll: true });
     }
-    if (isLoop) {
-      let det = `Details: ${s.kept} loops compared in ${s.search_s} s.`;
-      if (Array.isArray(s.snap_m) && s.snap_m[0] > SNAP_NOTE_M) {
-        det += ` Start is ${dist(s.snap_m[0] / 1000, 1)} from the nearest road.`;
-      }
-      if (s.note) det += ` ${s.note}`;
-      const sel = s.routes.find((x) => x.key === state.selected);
-      if (sel && Number.isFinite(sel.stem_km) && sel.stem_km >= 1) {
-        det += ` Leaves and returns on the same road for the first ${dist(sel.stem_km, 1)}.`;
-      }
-      $("details").textContent = det;
-    } else {
-      let det = `Details: ${s.kept} candidate routes compared in ${s.search_s} s.`;
-      s.snap_m.forEach((m, i) => {
-        if (m > SNAP_NOTE_M) det += ` ${i ? "B" : "A"} is ${dist(m / 1000, 1)} from the nearest road.`;
-      });
-      $("details").textContent = det;
-    }
-    renderLegend();
   }
 
-  function renderLegend() {
-    const lg = $("legend");
-    const s = state.search;
-    lg.hidden = !s;
-    if (lg.hidden) return;
-    lg.replaceChildren();
-    lg.appendChild(el("div", null, $("by-s").checked
-      ? "Scenery along the selected route (inside its colored outline) and in the strips above:"
-      : "Scenery in the strips above:"));
-    const bar = el("div", "bar");
-    S_COLORS.forEach((_, i) => bar.appendChild(el("span", "s" + i)));
-    lg.appendChild(bar);
-    const ticks = el("div", "ticks");
-    S_WORDS.forEach((w) => ticks.appendChild(el("span", null, w)));
-    lg.appendChild(ticks);
-    lg.appendChild(el("div", "sub", "…of New York road miles, ranked by scenery score."));
-  }
+  $("routes").addEventListener("keydown", (ev) => {
+    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[ev.key];
+    if (!step || !state.search) return;
+    ev.preventDefault();
+    const all = state.search.routes, i = all.findIndex((r) => r.key === state.selected);
+    select(all[(i + step + all.length) % all.length].key);
+  });
 
   function renderDetail() {
-    const d = $("detail");
+    const d = $("detail"), s = state.search, r = selectedRoute();
+    setWaypointsShown(false);
     d.replaceChildren();
-    const s = state.search;
-    const r = s && s.routes.find((x) => x.key === state.selected);
     if (!r) return;
-    const extra = s.mode === "loop" ? "—" : extraMin(r);
-    d.appendChild(el("h3", null, `${routeName(r)}: ${Math.round(r.minutes)} min` +
-      `${extra === "—" ? "" : ` (${extra} min)`}, ${dist(r.km)}`));
-    const scen = r.mean_S_pct === null || r.mean_S_pct === undefined
-      ? `Mean scenery score ${r.mean_S}.`
-      : `On average, scenier than ${r.mean_S_pct}% of NY road miles.`;
-    d.appendChild(el("div", "note", `${scen} ${Math.round(r.scenic_minutes)} scenic minutes.`));
+    const scen = Number.isFinite(r.mean_S_pct) ? ` On average, scenier than ${r.mean_S_pct}% of New York road miles.` : "";
+    let sum = `${Math.round(r.minutes)} min and ${dist(r.km)}.${scen}`;
+    if (Number.isFinite(r.stem_km) && r.stem_km >= 1) sum += ` It leaves and returns on the same road for the first ${dist(r.stem_km, 1)}.`;
+    (s.snap_m || []).forEach((m, i) => {
+      if (m > SNAP_NOTE_M) sum += ` ${isLoop() ? "The start" : i ? "B" : "A"} is ${dist(m / 1000, 1)} from the nearest road.`;
+    });
+    if (isLoop() && s.note && $("anchor-note").hidden) sum += ` ${s.note}`;
+    d.appendChild(el("p", "note", sum));
+    if (s.partial) d.appendChild(el("p", "note", "Planned with a time limit; a shorter drive gets a fuller search."));
     d.appendChild(mapsBlock(r));
-
-    const n = r.moments.length;
-    d.appendChild(el("h3", null, n ? `${n} scenic stop${n === 1 ? "" : "s"}, in drive order` : "No scenic stops on this route"));
-    if (n) {
+    const box = el("div");
+    box.appendChild(el("h2", null, r.moments.length ? "Stops along the way" : "No scenic stops on this drive"));
+    if (r.moments.length) {
       const ol = el("ol", "moments");
-      for (const g of stopGroups(r)) {
-        const ms = r.moments.slice(g.first, g.last + 1);
-        if (ms.length === 1) { ol.appendChild(stopItem(ms[0])); continue; }
-        // several stops in a row at one named lake or river: one line, the stops folded under it
-        const li = el("li", "group");
-        const det = el("details");
-        const sum = el("summary", null, groupText(g.feature, ms)); // OSM text: textContent only
-        sum.appendChild(el("span", "mtype mt-" + ms[0].type, (MOMENT_NAMES[ms[0].type] || ms[0].type).toLowerCase()));
-        det.appendChild(sum);
-        const inner = el("ol", "moments");
-        for (const m of ms) inner.appendChild(stopItem(m));
-        det.appendChild(inner);
-        li.appendChild(det);
-        ol.appendChild(li);
-      }
-      d.appendChild(ol);
+      for (const g of stopGroups(r)) ol.appendChild(stopItem(r, g));
+      box.appendChild(ol);
     }
+    d.appendChild(box);
   }
 
   // runs of consecutive stops at the same named feature (server `stop_groups`; one per stop if absent)
@@ -1159,24 +1519,27 @@
     return r.moments.map((m, i) => ({ first: i, last: i, feature: null }));
   }
 
-  function groupText(feature, ms) {
-    const mins = ms.map((m) => m.min_along).filter((x) => Number.isFinite(x));
-    const when = mins.length ? `min ${Math.round(Math.min(...mins))}–${Math.round(Math.max(...mins))} · ` : "";
-    const lake = ms.every((m) => m.type === "water") && /\b(lake|pond|reservoir|bay|harbor|sound)\b/i.test(feature);
-    return `${when}${feature}${lake ? " shoreline" : ""}, ${ms.length} stops`;
-  }
-
-  function stopItem(m) {
-    const li = el("li");
-    const link = el("a", null, minText(m) + m.label); // OSM text: textContent only
-    link.href = "#";
-    link.addEventListener("click", (ev) => {
-      ev.preventDefault();
-      map.setView([m.lat, m.lon], Math.max(map.getZoom(), 13));
-      L.popup().setLatLng([m.lat, m.lon]).setContent(momentPopup(m)).openOn(map);
+  // one line per stop, or per run of stops along one lake or river
+  function stopItem(r, g) {
+    const m = r.moments[g.first], n = g.last - g.first + 1, li = el("li"), b = el("button", "stop");
+    b.type = "button";
+    b.dataset.stop = String(g.first);
+    b.appendChild(glyph(m.type));
+    b.appendChild(el("span", "when", whenText(m)));
+    b.appendChild(el("span", "name", n > 1 ? `${g.feature}, ${n} stops until ${whenText(r.moments[g.last])}` : cap(m.label))); // OSM text: textContent only
+    b.setAttribute("aria-label", `${MOMENT_NAMES[m.type] || cap(m.type)}: ${b.textContent}`);
+    b.addEventListener("click", (ev) => {
+      if (PHONE.matches) setSheet(false);
+      map.setView([m.lat, m.lon], Math.max(map.getZoom(), 12), { animate: false });
+      setCursor(stopPlace(r, m), "list");
+      const pop = L.popup({ offset: [0, -8] }).setLatLng([m.lat, m.lon]).setContent(momentPopup(m)).openOn(map);
+      const box = pop.getElement(), link = box && box.querySelector("a");
+      if (ev.detail !== 0 || !link) return;
+      // chosen from the keyboard: its link is the next thing to reach, and closing it comes back here
+      link.focus({ preventScroll: true });
+      pop.once("remove", () => { if (box.contains(document.activeElement) && document.body.contains(b)) b.focus({ preventScroll: true }); });
     });
-    li.appendChild(link);
-    li.appendChild(el("span", "mtype mt-" + m.type, (MOMENT_NAMES[m.type] || m.type).toLowerCase()));
+    li.appendChild(b);
     return li;
   }
 
@@ -1186,7 +1549,7 @@
     const box = el("div", "gm");
     const w = state.waypoints[r.key];
     if (DEMO && (!w || w.error)) { // precomputed; nothing to retry
-      box.appendChild(el("div", "note", "No Google Maps link was made for this route" + (w && w.error ? `: ${w.error}` : ".")));
+      box.appendChild(el("p", "note", "No Google Maps link was made for this route" + (w && w.error ? `: ${w.error}` : ".")));
       return box;
     }
     if (!w || w.error) {
@@ -1194,77 +1557,51 @@
       btn.type = "button";
       btn.addEventListener("click", () => getWaypoints(r.key));
       box.appendChild(btn);
-      if (w && w.error) box.appendChild(el("div", "banner error", w.error));
-      else box.appendChild(el("div", "note",
-        "Places waypoints so Google Maps follows this route. Long drives split into 2 links so Google Maps stays editable."));
+      if (w && w.error) box.appendChild(el("p", "note warn", w.error));
       return box;
     }
     if (w.pending) {
       const btn = el("button", "primary");
       btn.type = "button"; btn.disabled = true;
-      btn.append(el("span", "spinner"), document.createTextNode(" Placing waypoints…"));
+      btn.append(el("span", "spinner"), document.createTextNode(LIVE ? " Placing waypoints, up to a minute…" : " Placing waypoints…"));
       box.appendChild(btn);
       return box;
     }
-    const x = w.data;
+    const x = w.data, pct = Math.round(x.summary.overlap * 100);
     const parts = Array.isArray(x.parts) && x.parts.length > 1 ? x.parts : null;
-    const pct = Math.round(x.summary.overlap * 100);
+    const link = (cls, text, url) => {
+      const a = el("a", cls, text);
+      a.href = url; a.target = "_blank"; a.rel = "noopener noreferrer";
+      a.addEventListener("pointerenter", () => setWaypointsShown(true));
+      a.addEventListener("pointerleave", () => setWaypointsShown(document.activeElement === a));
+      a.addEventListener("focus", () => setWaypointsShown(true));
+      a.addEventListener("blur", () => setWaypointsShown(false));
+      return a;
+    };
     if (parts) {
-      box.appendChild(el("div", "note",
-        `${x.waypoints.length} waypoints numbered on the map, split into ${parts.length} links so each stays under ` +
-        `Google Maps' stop limit and remains editable. Together they follow ${pct}% of this route.`));
+      parts.forEach((p, i) => {
+        const prev = i > 0 ? parts[i - 1] : null, item = el("div", "gm-part");
+        item.appendChild(link("primary", `Open Part ${p.part} in Google Maps`, p.url));
+        const from = prev && prev.handoff_n ? `Waypoint ${prev.handoff_n}` : "Start";
+        const to = p.handoff_n ? `waypoint ${p.handoff_n}${p.handoff_road ? ` on ${p.handoff_road}` : ""}` : "finish";
+        item.appendChild(el("p", "note", `${from} to ${to}, ${Math.round(p.eta_min)} min, ${dist(p.km)}`)); // OSM road name: textContent only
+        box.appendChild(item);
+      });
     } else {
-      box.appendChild(el("div", "note", `${x.waypoints.length} waypoint${x.waypoints.length === 1 ? "" : "s"} ` +
-        `(numbered on the map). With them, Google's route follows ${pct}% of this one.`));
+      box.appendChild(link("primary", "Open in Google Maps", x.url));
     }
-    if (!x.meets_target) {
-      box.appendChild(el("div", "banner warn",
-        `Google may not follow this route closely: the waypoints reproduce ${pct}% of it ` +
-        `(target ${Math.round(x.follow_target * 100)}%). Check the route in Google Maps before driving.`));
-    }
-    if (x.notes.length) { // technical notes from the waypoint placer, folded away
-      const det = el("details", "note");
-      det.appendChild(el("summary", null, `${x.notes.length} placement note${x.notes.length === 1 ? "" : "s"}`));
-      const ul = el("ul");
-      for (const n of x.notes) ul.appendChild(el("li", null, n));
-      det.appendChild(ul);
-      box.appendChild(det);
-    }
-    if (parts) {
-      const wrap = el("div", "gm-parts");
-      for (let i = 0; i < parts.length; i++) {
-        const p = parts[i];
-        const prev = i > 0 ? parts[i - 1] : null;
-        const item = el("div", "gm-part");
-        const a = el("a", "open", `Open Part ${p.part} in Google Maps ↗`);
-        a.href = p.url; a.target = "_blank"; a.rel = "noopener noreferrer";
-        item.appendChild(a);
-        const fromLbl = prev && prev.handoff_n ? `Waypoint ${prev.handoff_n}` : "Start";
-        const toLbl = p.handoff_n
-          ? `waypoint ${p.handoff_n}${p.handoff_road ? ` on ${p.handoff_road}` : ""}`
-          : "finish";
-        item.appendChild(el("div", "note part-sub", // OSM road name: textContent only
-          `${fromLbl} to ${toLbl}, ${Math.round(p.eta_min)} min, ${dist(p.km)}`));
-        wrap.appendChild(item);
-      }
-      box.appendChild(wrap);
-      if (x.single && x.single.url) {
-        const spct = Math.round(x.single.overlap * 100);
-        const kind = spct >= 99 ? "Single-link version" : "Rough 1-link overview";
-        const sub = el("a", "open-sub",
-          `${kind}: ${x.single.waypoints} waypoint${x.single.waypoints === 1 ? "" : "s"}, ${spct}% match ↗`);
-        sub.href = x.single.url; sub.target = "_blank"; sub.rel = "noopener noreferrer";
-        box.appendChild(sub);
-      }
-    } else {
-      const a = el("a", "open", "Open in Google Maps ↗");
-      a.href = x.url; a.target = "_blank"; a.rel = "noopener noreferrer";
-      box.appendChild(a);
+    const n = x.waypoints.length;
+    if (!n && pct === 100) box.appendChild(el("p", "note", "Google picks this same route on its own."));
+    else box.appendChild(el("p", "note", `${n || "No"} waypoint${n === 1 ? "" : "s"} keep${n === 1 ? "s" : ""} Google on ${pct}% of this drive` +
+      `${parts ? `, in ${parts.length} links because Google Maps locks editing at 10 stops` : ""}.`));
+    if (!x.meets_target) box.appendChild(el("p", "note warn", "Google may leave this route in places. Compare the two before you drive."));
+    if (parts && x.single && x.single.url) {
+      box.appendChild(link("open-sub note", `One link instead, following ${Math.round(x.single.overlap * 100)}%`, x.single.url));
     }
     return box;
   }
 
-  async function getWaypoints(key) {
+  async function getWaypoints(key, renewed) {
     const s = state.search;
     if (!s || DEMO) return;
     const sid = s.id; // the answer belongs to this search only
@@ -1274,28 +1611,36 @@
     renderDetail();
     let result;
     try {
-      result = { data: await api("/api/waypoints", { id: sid, key }) };
+      result = { data: await (LIVE ? askRouter("/api/waypoints", { id: sid, key }) : api("/api/waypoints", { id: sid, key })) };
     } catch (e) {
-      result = { error: e.message };
+      if (LIVE && e.code === "expired" && !renewed) { renewWaypoints(s, key); return; }
+      result = { error: LIVE ? errorText(e) : e.message };
+      if (LIVE && e.code === "rate_limited") coolDown(e.data.retry_after);
     }
     if (!state.search || state.search.id !== sid) return; // a newer search (or Clear) replaced it
     state.waypoints[key] = result;
-    if (state.selected === key) { renderMap(false); renderDetail(); }
+    if (state.selected === key) renderDetail();
   }
 
   function select(key) {
-    if (!state.search) return;
+    const r = state.search && state.search.routes.find((x) => x.key === key);
+    if (!r) return;
+    if (state.selected !== key) { setCursor(null); map.closePopup(); }
     state.selected = key;
-    state.visible[key] = true;
+    if (r.anchor_point && state.loop.steer === "anchor" && !state.x) { // P sits where this loop meets the place
+      state.loop.featurePoint = r.anchor_point.slice();
+      syncMarkers();
+    }
     writeHash();
     renderAll(false);
+    showWhole(r);
   }
 
-  // ---- URL hash: #from=lat,lon&to=lat,lon&route=+30%&scenery=0&layer=topo ----------
+  // ---- URL hash: #from=lat,lon&to=lat,lon&route=+30%&layer=satellite ----------
 
   function currentBase() {
     for (const [name, layer] of Object.entries(BASES)) if (map.hasLayer(layer)) return name;
-    return "streets";
+    return "topo";
   }
 
   function writeHash() {
@@ -1334,21 +1679,13 @@
       const sel = state.search && state.search.routes.find((r) => r.key === state.selected);
       if (sel) parts.push("route=" + encodeURIComponent(sel.labels[0]));
     }
-    if (!$("by-s").checked) parts.push("scenery=0");
     const base = currentBase();
-    if (base !== "streets") parts.push("layer=" + base);
+    if (base !== "topo") parts.push("layer=" + base);
     history.replaceState(null, "", parts.length ? "#" + parts.join("&") : location.pathname);
   }
 
-  (function readViewFromHash() {
-    const h = new URLSearchParams(location.hash.slice(1));
-    if (h.get("scenery") === "0") $("by-s").checked = false;
-    const base = BASES[h.get("layer")];
-    if (base && base !== streets) { map.removeLayer(streets); base.addTo(map); }
-  })();
-  map.on("baselayerchange", writeHash);
-
   let hashDone = false;
+  setBase(BASES[new URLSearchParams(location.hash.slice(1)).get("layer")] ? new URLSearchParams(location.hash.slice(1)).get("layer") : "topo");
   function maybeRunFromHash() {
     if (hashDone) return;
     const h = new URLSearchParams(location.hash.slice(1));
@@ -1402,11 +1739,16 @@
   async function demoFetch(file) { // relative path, so the site works under any folder
     const r = await fetch(file, { cache: "no-cache" });
     if (!r.ok) throw new Error(`Could not load ${file} (HTTP ${r.status}).`);
-    return r.json();
+    try {
+      return await r.json();
+    } catch (e) {
+      throw new Error(`Could not read ${file}: the file is incomplete. Reload the page to try again.`);
+    }
   }
 
   function renderPresets() {
     const ul = $("preset-list");
+    const held = ul.contains(document.activeElement); // rebuilding the row must not drop keyboard focus
     ul.replaceChildren();
     for (const p of state.presets.presets) {
       const li = el("li", "preset" + (p.id === state.preset ? " selected" : ""));
@@ -1414,12 +1756,16 @@
       b.type = "button";
       b.setAttribute("aria-pressed", String(p.id === state.preset));
       b.appendChild(el("span", "preset-name", p.name));
-      const ends = [p.from_label, p.to_label].filter(Boolean).join(" → ");
-      b.appendChild(el("span", "preset-sub", `${ends}${ends ? " · " : ""}${Math.round(p.t0_min)} min fastest, ${dist(p.km)}`));
+      const ends = [p.from_label, p.to_label].filter(Boolean).join(" to ");
+      // the ends only when the name does not already give them
+      const known = p.name.includes(p.from_label) && p.name.includes(p.to_label);
+      b.appendChild(el("span", "preset-sub", `${ends && !known ? ends + ", " : ""}${Math.round(p.t0_min)} min at best`));
       b.addEventListener("click", () => loadPreset(p.id));
       li.appendChild(b);
       ul.appendChild(li);
     }
+    const on = held && ul.querySelector("[aria-pressed=true]");
+    if (on) on.focus({ preventScroll: true });
   }
 
   function syncDemoLoopControls() {
@@ -1430,7 +1776,7 @@
     const compassMap = byMin.compass || {};
     const feats = byMin.features || [];
 
-    for (const b of document.querySelectorAll("#budget .seg button")) {
+    for (const b of document.querySelectorAll("#budget .segmented button")) {
       const bm = Number(b.dataset.min);
       b.hidden = !lp.budgets.includes(bm);
       b.setAttribute("aria-pressed", String(bm === state.loop.minutes));
@@ -1443,7 +1789,7 @@
     if ((state.loop.steer === "compass" && !hasCompass) || (state.loop.steer === "anchor" && !hasFeats)) {
       state.loop.steer = "any";
     }
-    for (const b of document.querySelectorAll("#steer > .seg button")) {
+    for (const b of document.querySelectorAll("#steer > .segmented button")) {
       b.setAttribute("aria-pressed", String(b.dataset.steer === state.loop.steer));
     }
     $("rose").hidden = state.loop.steer !== "compass";
@@ -1495,6 +1841,14 @@
     return byMin.any || null;
   }
 
+  // a stop's popup and the marker on the ribbon belong to the drive they were opened on
+  document.addEventListener("keydown", (ev) => { if (ev.key === "Escape") map.closePopup(); });
+
+  function leaveDrive() {
+    map.closePopup();
+    setCursor(null);
+  }
+
   let presetToken = 0;
   async function loadDemoLoop(wantRoute) {
     const file = demoLoopFile();
@@ -1507,27 +1861,35 @@
       const data = await demoFetch(file);
       if (token !== presetToken || state.mode !== "loop") return;
       state.h = data.search.start.slice();
-      if (state.loop.steer === "anchor" && data.search.steer && Array.isArray(data.search.steer.point)) {
-        state.loop.featurePoint = data.search.steer.point.slice();
-      }
       if (state.loop.steer === "anchor" && data.search.note) {
         $("anchor-note").textContent = data.search.note;
         $("anchor-note").hidden = false;
       }
-      syncMarkers();
       state.search = data.search;
       state.waypoints = {};
       for (const [k, w] of Object.entries(data.waypoints || {})) {
         state.waypoints[k] = w.error ? { error: w.error } : { data: w };
       }
-      state.visible = {};
-      for (const r of data.search.routes) state.visible[r.key] = true;
       const pick = (wantRoute && data.search.routes.find((r) => r.labels.includes(wantRoute))) || data.search.routes[0];
+      leaveDrive();
+      state.shownLoop = { ...state.loop }; // what the page now shows, to go back to if the next choice fails
       state.selected = pick.key;
+      const meets = pick.anchor_point || (data.search.steer && data.search.steer.point);
+      if (state.loop.steer === "anchor" && Array.isArray(meets)) state.loop.featurePoint = meets.slice();
+      syncMarkers();
       writeHash();
       renderAll(true);
     } catch (e) {
-      if (token === presetToken) showError(e);
+      if (token !== presetToken) return;
+      // the controls go back to the loops still on the page, or to the A to B drive when none is
+      if (state.shownLoop) {
+        Object.assign(state.loop, state.shownLoop);
+        syncDemoLoopControls();
+        syncMarkers();
+      } else {
+        setMode("ab");
+      }
+      showError(e);
     } finally {
       if (token === presetToken) setBusy(false);
     }
@@ -1550,10 +1912,9 @@
       state.search = data.search;
       state.waypoints = {};
       for (const [k, w] of Object.entries(data.waypoints || {})) state.waypoints[k] = w.error ? { error: w.error } : { data: w };
-      state.visible = {};
-      for (const r of data.search.routes) state.visible[r.key] = true;
       const pick = (wantRoute && data.search.routes.find((r) => r.labels.includes(wantRoute))) ||
         data.search.routes.find((r) => r.labels.includes("+30%")) || data.search.routes[data.search.routes.length - 1];
+      leaveDrive();
       state.selected = pick.key;
       writeHash();
       renderAll(true);
@@ -1565,26 +1926,32 @@
   }
 
   async function startDemo() {
-    $("demo-note").hidden = false;
     $("demo-foot").hidden = false;
+    $("demo-privacy").hidden = false;
     $("presets").hidden = false;
+    if (DEMO) $("tab-ab").setAttribute("aria-controls", "presets"); // the ready-made drives stand in for the form
     $("loading").hidden = true;
+    if (LIVE) startLive(); // beside the ready-made drives, never before them
     try {
       state.presets = await demoFetch("data/presets.json");
     } catch (e) {
       showError(e);
+      if (!LIVE) $("mode-tabs").hidden = true; // neither kind of drive can load without the list
       return;
     }
     const lp = state.presets.loop || null;
     if (lp) {
       $("demo-loop-name").textContent = lp.name;
-      $("demo-loop-origin").hidden = false;
-      state.loop.minutes = lp.default_min;
-      syncDemoLoopControls();
-    } else {
+      $("demo-loop-origin").hidden = !DEMO;
+      if (DEMO) {
+        state.loop.minutes = lp.default_min;
+        syncDemoLoopControls();
+      }
+    } else if (!LIVE) {
       $("mode-tabs").hidden = true;
     }
     renderPresets();
+    if (!DEMO) return; // a link to a planned drive has opened the planner
     const h = new URLSearchParams(location.hash.slice(1));
     if (lp && h.get("mode") === "loop") {
       const wantMin = Number(h.get("min"));
@@ -1605,12 +1972,472 @@
     if (first) loadPreset(first.id, want === first.id ? h.get("route") : null);
   }
 
+  // ---- the live router behind a static page (`scenic demo build --live-url`) ----
+  // Everything here runs only when LIVE is set. The ready-made drives never depend on it: the page
+  // looks once whether the router is up, and again only when the visitor asks for something.
+
+  const PROBE_MS = 4000, SEARCH_MS = 90000; // the router allows 20 s in its queue and 60 s of search
+  const RECHECK_MS = 60000; // while it is offline, the visitor can look again once a minute
+  const planning = "Planning… this can take up to a minute.";
+  const live = { status: "checking", asked: false, probe: null, again: 0, coolUntil: 0, coolTimer: null, ctl: null };
+  let offer = null; // {why} while a ready-made drive is offered in place of a planned one
+  let plannerWired = false;
+  const otherView = {}; // what the view not on screen holds: pins, loop settings, results
+
+  const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+  const cooling = () => live.coolUntil > Date.now();
+  const inSeconds = (t) => Math.max(1, Math.ceil((t - Date.now()) / 1000));
+  const whenVisible = () => new Promise((done) => {
+    if (!document.hidden) { done(); return; }
+    document.addEventListener("visibilitychange", () => done(), { once: true });
+  });
+
+  // api() that gives up after `ms`, or when the visitor's own `signal` says so
+  async function apiWithin(path, body, ms, signal) {
+    const ctl = new AbortController(), stop = () => ctl.abort(), timer = setTimeout(stop, ms);
+    if (signal) { if (signal.aborted) stop(); else signal.addEventListener("abort", stop); }
+    try {
+      return await api(path, body, ctl.signal);
+    } finally {
+      clearTimeout(timer);
+      if (signal) signal.removeEventListener("abort", stop);
+    }
+  }
+
+  function setLive(status, health) {
+    const back = status === "live" && !state.ready;
+    live.status = status;
+    state.ready = status === "live";
+    if (health && health.status === "ready") {
+      state.health = health;
+      const lp = health.loop || {};
+      $("min-custom").min = String(lp.min_minutes || 30);
+      $("min-custom").max = String(lp.max_minutes || 360);
+      const words = health.geocoder === "off" ? "Click the map, or type lat, lon" : "Click the map, or type a town";
+      for (const w of ["a", "b", "h"]) {
+        $("q-" + w).placeholder = words;
+        $("form-" + w).querySelector("[type=submit]").textContent = health.geocoder === "off" ? "Set" : "Search";
+      }
+      $("live-privacy").textContent = "Searches you plan here are sent to a small server run by the site's author. " +
+        "It does not log addresses or what you searched." +
+        (health.geocoder === "nominatim" ? " Place names you search go on to OpenStreetMap's Nominatim, and the answers are kept." : "");
+    }
+    syncLive();
+    updateFind();
+    if (back && !DEMO && state.mode === "loop" && state.loop.steer === "anchor") refreshChips();
+    if (offer && status === "live" && ["offline", "starting"].includes(offer.why)) showOffer({ why: "back" });
+  }
+
+  function syncLive() {
+    const line = $("live-line"), b = $("plan-toggle");
+    b.textContent = !DEMO ? "Ready-made drives" : live.asked && live.status === "checking" ? "Checking…" : "Plan my own";
+    b.setAttribute("aria-busy", String(DEMO && live.asked && live.status === "checking"));
+    line.textContent = live.status === "live" ? "Live planning runs on a small home server: one search at a time."
+      : live.status === "checking" ? (DEMO ? "These drives are ready-made." : "Checking whether live planning is up…")
+      : DEMO ? "Live planning is offline. These drives are ready-made." : "Live planning is offline.";
+    if (DEMO && live.asked && live.status === "offline" && live.again > Date.now()) {
+      line.textContent += " You can check again in a minute.";
+    }
+    line.classList.toggle("asked", live.asked);
+    $("demo-foot").hidden = !DEMO;
+    $("live-privacy").hidden = DEMO;
+  }
+
+  // Is the router up? A router that is still loading gets three more looks, 5 s apart.
+  function probe(unasked) {
+    if (live.probe) return live.probe;
+    const wasOffline = live.status === "offline";
+    live.probe = (async () => {
+      live.status = "checking";
+      syncLive();
+      for (let i = 0; i < 4; i++) {
+        let h = null;
+        try { h = await apiWithin("/api/health", undefined, PROBE_MS); } catch (e) { /* offline */ }
+        if (h && h.status === "ready") { setLive("live", h); return true; }
+        if (!h || h.status !== "loading") break;
+        if (i < 3) { await sleep(5000); await whenVisible(); }
+      }
+      if (wasOffline && !unasked) live.again = Date.now() + RECHECK_MS;
+      setLive("offline");
+      return false;
+    })().finally(() => { live.probe = null; });
+    return live.probe;
+  }
+
+  function probeLater(ms) {
+    clearTimeout(live.later);
+    live.later = setTimeout(async () => {
+      await whenVisible();
+      if (live.status === "offline") probe(true);
+    }, ms);
+  }
+
+  const routerError = (code, message) => Object.assign(new Error(message || code), { code });
+
+  // One request to the router's queue: a quick look first (it answers during a search, so the page
+  // can say whether it has to wait), then the request, and one more try if the queue was full.
+  async function askRouter(path, body, say = () => {}) {
+    const ctl = new AbortController(), signal = ctl.signal;
+    if (path !== "/api/waypoints") { stopSearch(); live.ctl = ctl; }
+    if (live.probe) await live.probe;
+    if (signal.aborted) throw routerError("cancelled");
+    if (live.status === "offline" && live.again > Date.now()) throw routerError("offline", "The live planner is offline.");
+    const look = async () => {
+      try { return await apiWithin("/api/health", undefined, PROBE_MS, signal); } catch (e) { return null; }
+    };
+    const wasOffline = live.status === "offline";
+    const h = await look();
+    if (signal.aborted) throw routerError("cancelled");
+    if (!h || h.status === "error") {
+      if (wasOffline) live.again = Date.now() + RECHECK_MS;
+      setLive("offline");
+      throw routerError("offline", "The live planner is offline.");
+    }
+    if (h.status === "ready") setLive("live", h);
+    say(h.busy ? "Waiting for another search to finish…" : planning);
+    let watching = !!h.busy;
+    if (watching) (async () => { // at most as long as the router lets a request wait
+      for (let i = 0; i < 7 && watching && !signal.aborted; i++) {
+        await sleep(3000);
+        const now = watching && !signal.aborted && i < 6 ? await look() : null;
+        if (watching && !signal.aborted && (!now || !now.waiting)) { watching = false; say(planning); }
+      }
+    })();
+    try {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          return await apiWithin(path, body, SEARCH_MS, signal);
+        } catch (e) {
+          if (signal.aborted) throw routerError("cancelled");
+          if (e.network) {
+            // no answer: either the router is gone, or it turned the connection away without CORS headers
+            const up = await look();
+            if (signal.aborted) throw routerError("cancelled");
+            if (!up || up.status === "error") { setLive("offline"); throw routerError("offline", "The live planner is offline."); }
+            throw routerError("busy", "The live planner is busy. Try again in a moment.");
+          }
+          if (e.status === 403) { setLive("offline"); throw routerError("offline", "The live planner is offline."); }
+          const wait = e.data && e.data.retry_after;
+          if (e.code === "busy" && attempt === 0 && wait <= 20) {
+            watching = false;
+            say(`The live planner is busy. Trying again in ${wait} s…`);
+            await Promise.race([sleep(wait * 1000), new Promise((done) => signal.addEventListener("abort", done, { once: true }))]);
+            if (signal.aborted) throw routerError("cancelled");
+            say(planning);
+            continue;
+          }
+          if (e.code === "loading" || e.code === "unavailable") { setLive("offline"); probeLater(30000); }
+          throw e;
+        }
+      }
+    } finally {
+      watching = false;
+    }
+  }
+
+  const sayBusy = (text) => { if ($("busy-text").textContent !== text) setBusy(true, text); };
+
+  function stopSearch() {
+    if (live.ctl) live.ctl.abort();
+    live.ctl = null;
+  }
+
+  function cancelSearch() {
+    searchToken += 1;
+    setBusy(false);
+    const find = $(state.mode === "loop" ? "find-loop" : "find");
+    (find.offsetParent ? find : $("plan-go")).focus({ preventScroll: true });
+  }
+
+  function searchFailed(e) {
+    if (e.code === "cancelled") return;
+    if (e.code === "rate_limited") { showError(e); coolDown(e.data.retry_after); return; }
+    const why = { offline: "offline", busy: "busy", loading: "starting", unavailable: "starting", timeout: "timeout" }[e.code];
+    if (why) showOffer({ why });
+    else showError(e, e.point);
+    if (PHONE.matches) $("panel").scrollTop = 0;
+    else (why ? $("offer") : $("error")).scrollIntoView({ block: "nearest" });
+  }
+
+  // after "too many searches": Find waits, and says for how long
+  function coolDown(seconds) {
+    live.coolUntil = Date.now() + 1000 * (seconds || 15);
+    clearInterval(live.coolTimer);
+    const names = { find: "Find routes", "find-loop": "Find loops" };
+    const tick = () => {
+      const on = cooling();
+      for (const [id, name] of Object.entries(names)) $(id).textContent = on ? `Wait ${inSeconds(live.coolUntil)} s` : name;
+      if (!on) {
+        clearInterval(live.coolTimer);
+        if (state.lastError && state.lastError.code === "rate_limited") showError("");
+      }
+      updateFind();
+    };
+    live.coolTimer = setInterval(tick, 500);
+    tick();
+  }
+
+  // ---- a ready-made drive in place of a planned one
+
+  function nearestReadyMade() {
+    const all = state.presets, km = (p, q) => map.distance(p, q) / 1000;
+    if (!all) return null;
+    if (state.mode === "loop") {
+      return all.loop && state.h ? { loop: all.loop, text: `There are ready-made loops from ${all.loop.name}, ${dist(km(state.h, all.loop.start))} from S.` } : null;
+    }
+    if (!state.a || !state.b) return null;
+    let best = null;
+    for (const p of all.presets) {
+      for (const [s, t] of [[p.from, p.to], [p.to, p.from]]) {
+        const da = km(state.a, s), db = km(state.b, t);
+        if (!best || da + db < best.da + best.db) best = { preset: p, da, db };
+      }
+    }
+    if (best && Math.max(best.da, best.db) < 2) return { ...best, text: `There is a ready-made drive between the same places: ${best.preset.name}.` };
+    return best && { ...best, text: `The nearest ready-made drive is ${best.preset.name}: its ends are ${dist(best.da)} from A and ${dist(best.db)} from B.` };
+  }
+
+  function hideOffer() {
+    offer = null;
+    if (LIVE) $("offer").hidden = true;
+  }
+
+  function showOffer(what) {
+    offer = what;
+    clearInterval(live.offerTimer);
+    const box = $("offer"), near = nearestReadyMade();
+    const why = { offline: "The live planner is offline.", busy: "The live planner is busy.",
+      starting: "The live planner is starting up.", back: "The live planner is back.",
+      timeout: "That drive took too long for the live planner. Try a shorter one." }[what.why];
+    const say = el("p", null, near ? `${why} ${near.text}` : why), row = el("div", "actions");
+    if (near) {
+      const b = el("button", "btn", near.loop ? "Show those loops" : "Show that drive");
+      b.type = "button";
+      b.addEventListener("click", () => {
+        const to = near.preset ? near.preset.id : null;
+        setView(false, to);
+        $("plan-toggle").focus({ preventScroll: true });
+      });
+      row.appendChild(b);
+    }
+    const again = el("button", "btn", "Try again");
+    again.type = "button";
+    again.addEventListener("click", () => (state.mode === "loop" ? findLoops() : findRoutes()));
+    row.appendChild(again);
+    const wait = () => {
+      const left = live.status === "offline" && live.again > Date.now();
+      again.disabled = left;
+      again.textContent = left ? `Try again in ${inSeconds(live.again)} s` : "Try again";
+      if (!left || offer !== what) clearInterval(live.offerTimer);
+    };
+    live.offerTimer = setInterval(wait, 500);
+    wait();
+    box.replaceChildren(say, row);
+    box.hidden = false;
+  }
+
+  // the router forgets old searches; plan the same drive once more, then ask for its link
+  async function renewWaypoints(old, key) {
+    const label = old.routes.find((r) => r.key === key).labels[0], token = searchToken;
+    const stale = () => state.search !== old || token !== searchToken;
+    let error = null;
+    try {
+      const data = await askRouter(old.mode === "loop" ? "/api/loop" : "/api/route", old.request);
+      if (stale()) return;
+      const r = data.routes.find((x) => x.labels.includes(label));
+      if (r) {
+        data.request = old.request;
+        const kept = state.selected === key;
+        state.search = data;
+        state.waypoints = {};
+        state.selected = kept ? r.key : (data.routes.find((x) => x.key === state.selected) || r).key;
+        renderAll(false);
+        getWaypoints(r.key, true);
+        return;
+      }
+      error = "That search has expired. Search again.";
+    } catch (e) {
+      if (stale() || e.code === "cancelled") return;
+      error = errorText(e);
+    }
+    state.waypoints[key] = { error };
+    renderDetail();
+  }
+
+  // ---- the two views of the page: ready-made drives, and the planner
+
+  const INPUTS = ["q-a", "q-b", "q-h", "q-x", "min-custom"];
+
+  function setView(plan, presetId, fromLink) {
+    if (DEMO !== plan) return;
+    if (!plan && state.mode === "loop" && !(state.presets && state.presets.loop)) setMode("ab");
+    presetToken += 1;
+    if (state.busy) { searchToken += 1; setBusy(false); }
+    showError("");
+    hideOffer();
+    setCursor(null);
+    state.byMode[state.mode] = { search: state.search, selected: state.selected, waypoints: state.waypoints, lastError: null };
+    otherView[DEMO ? "made" : "plan"] = {
+      a: state.a, b: state.b, h: state.h, x: state.x, loop: state.loop, byMode: state.byMode,
+      inputs: INPUTS.map((id) => $(id).value),
+    };
+    const v = otherView[plan ? "plan" : "made"] || {
+      a: null, b: null, h: null, x: null, byMode: { ab: emptySlot(), loop: emptySlot() }, inputs: INPUTS.map(() => ""),
+      loop: { minutes: 120, steer: "any", dir: null, feature: null, featurePoint: null, chips: [] },
+    };
+    for (const w of Object.keys(state.markers)) { // made again below: only the planner's can be dragged
+      if (state.markers[w]) map.removeLayer(state.markers[w]);
+      state.markers[w] = null;
+    }
+    DEMO = !plan;
+    document.documentElement.dataset.mode = plan ? "planner" : "demo";
+    if (plan && !plannerWired) { plannerWired = true; wirePlanner(); }
+    Object.assign(state, { a: v.a, b: v.b, h: v.h, x: v.x, loop: v.loop, byMode: v.byMode }, v.byMode[state.mode]);
+    INPUTS.forEach((id, i) => { $(id).value = v.inputs[i]; });
+    state.gen += 1;
+    state.loopGen += 1;
+    const lp = state.presets && state.presets.loop, loop = state.mode === "loop";
+    $("presets").hidden = plan || loop;
+    $("panel-ab").hidden = !plan || loop;
+    $("tab-ab").setAttribute("aria-controls", plan ? "panel-ab" : "presets");
+    $("demo-loop-origin").hidden = plan || !lp;
+    $("mode-tabs").hidden = !plan && !!state.presets && !lp;
+    if (plan) {
+      setPlanControls();
+      updateHint();
+      updateLoopHint();
+      updateHome();
+      if (loop && state.loop.steer === "anchor") refreshChips();
+    } else if (lp) {
+      syncDemoLoopControls();
+    }
+    syncLive();
+    updateFind();
+    syncStarters();
+    syncMapCursor();
+    syncMarkers();
+    if (PHONE.matches) setSheet(false);
+    if (!plan && state.presets && (presetId || !state.search)) {
+      if (loop) loadDemoLoop();
+      else loadPreset(presetId || state.preset || state.presets.presets[0].id);
+      return;
+    }
+    renderAll(!!state.search);
+    hashDone = !fromLink;
+    if (!fromLink) writeHash();
+  }
+
+  function setPlanControls() {
+    for (const b of document.querySelectorAll("#budget .segmented button")) {
+      b.hidden = false;
+      b.setAttribute("aria-pressed", String(!$("min-custom").value && Number(b.dataset.min) === state.loop.minutes));
+    }
+    for (const b of document.querySelectorAll("#steer > .segmented button")) {
+      b.disabled = false;
+      b.setAttribute("aria-pressed", String(b.dataset.steer === state.loop.steer));
+    }
+    for (const b of document.querySelectorAll("#rose button")) {
+      b.disabled = false;
+      b.setAttribute("aria-pressed", String(b.dataset.dir === state.loop.dir));
+    }
+    $("rose").hidden = state.loop.steer !== "compass";
+    $("anchor-box").hidden = state.loop.steer !== "anchor";
+    $("chips").replaceChildren();
+    $("anchor-note").hidden = true;
+    $("clear-x").hidden = !(state.x || state.loop.feature);
+  }
+
+  async function togglePlan() {
+    if (!DEMO) { setView(false); return; }
+    live.asked = true;
+    if (live.status !== "live" && !(live.status === "offline" && live.again > Date.now())) await probe();
+    syncLive();
+    if (live.status !== "live" && PHONE.matches) { // the answer heads the sheet: open it, at its top
+      if (!SHORT.matches) setSheet(true);
+      $("panel").scrollTop = 0;
+    }
+    if (live.status === "live" && DEMO) {
+      setView(true);
+      if (!PHONE.matches) $(state.mode === "loop" ? "q-h" : "q-a").focus({ preventScroll: true });
+    }
+  }
+
+  // On a phone the planner's next step sits over the map, where the pins go.
+  function syncPlanBar() {
+    if (!LIVE) return;
+    const bar = $("plan-bar"), loop = state.mode === "loop", find = $(loop ? "find-loop" : "find");
+    bar.hidden = DEMO || (!!state.search && !state.busy);
+    if (bar.hidden) return;
+    const text = state.busy ? $("busy-text").textContent : $(loop ? "hint-loop" : "hint").textContent.replace("Click the map", "Tap the map");
+    if ($("plan-say").textContent !== text) $("plan-say").textContent = text;
+    const b = $("plan-go");
+    b.textContent = state.busy ? "Cancel" : find.textContent;
+    b.hidden = !state.busy && find.disabled && !cooling();
+    b.disabled = !state.busy && find.disabled;
+  }
+
+  function startLive() {
+    const row = el("div", "tab-row"), toggle = el("button", "btn"), line = el("p", "hint live-line");
+    toggle.type = "button"; toggle.id = "plan-toggle";
+    toggle.addEventListener("click", togglePlan);
+    line.id = "live-line"; line.setAttribute("role", "status");
+    $("mode-tabs").before(row);
+    row.append($("mode-tabs"), toggle);
+    row.after(line);
+    const box = el("div", "banner"), privacy = el("p"), secs = el("span", "secs"), cancel = el("button", "btn", "Cancel");
+    box.id = "offer"; box.hidden = true; box.setAttribute("role", "status");
+    $("error").after(box);
+    privacy.id = "live-privacy"; privacy.hidden = true;
+    $("demo-privacy").before(privacy);
+    const src = $("demo-foot").querySelector("a").previousSibling; // the planner is on this page, so the note does not send anyone off to run it
+    src.textContent = src.textContent.replace("; to plan your own, run the planner from its ", ". See the planner’s ");
+    $("demo-privacy").textContent += " This page also asks the live planner, a small server run by the site’s author, whether it is up.";
+    secs.id = "busy-secs"; secs.setAttribute("aria-hidden", "true");
+    cancel.type = "button"; cancel.id = "cancel";
+    cancel.addEventListener("click", cancelSearch);
+    $("busy").append(secs, cancel);
+    $("busy").classList.add("with-cancel");
+    const bar = el("div", "plan-bar"), say = el("span"), go = el("button", "btn");
+    bar.id = "plan-bar"; bar.hidden = true;
+    say.id = "plan-say"; say.setAttribute("role", "status");
+    go.id = "plan-go"; go.type = "button";
+    go.addEventListener("click", () => (state.busy ? cancelSearch() : state.mode === "loop" ? findLoops() : findRoutes()));
+    bar.append(say, go);
+    $("map").after(bar);
+    acrossTop.push(bar);
+    overWatch.observe(bar);
+    probe();
+    // a link to a planned drive opens the planner: the search waits for the probe, or ends in an offer
+    const h = new URLSearchParams(location.hash.slice(1));
+    if (h.get("start") || (h.get("from") && h.get("to"))) {
+      setView(true, null, true);
+      maybeRunFromHash();
+    }
+  }
+
   // ---- wiring ----------------------------------------------------------------
 
   function wireDropdownKeys(inputId, listId) {
-    const inp = $(inputId), list = $(listId);
+    const inp = $(inputId), list = $(listId), form = inp.form;
+    // the highlighted result: shown by a class, and named to a screen reader from the field
+    const mark = (li, i) => {
+      for (const x of list.querySelectorAll(".kb-active")) x.classList.remove("kb-active");
+      if (!li) return inp.removeAttribute("aria-activedescendant");
+      li.classList.add("kb-active");
+      li.id = `${listId}-${i}`;
+      inp.setAttribute("aria-activedescendant", li.id);
+    };
+    let keyed = false; // was the last thing done in this form done by keyboard?
+    form.addEventListener("keydown", () => { keyed = true; });
+    form.addEventListener("pointerdown", () => { keyed = false; });
+    new MutationObserver(() => {
+      mark(null);
+      // results of a search started on the Search button by keyboard: the arrow keys work from the field
+      const on = document.activeElement;
+      if (keyed && !list.hidden && on && on.type === "submit" && form.contains(on) && list.querySelector("li:not(.none)")) inp.focus();
+    }).observe(list, { childList: true, attributes: true, attributeFilter: ["hidden"] });
     inp.addEventListener("input", () => {
-      for (const li of list.querySelectorAll(".kb-active")) li.classList.remove("kb-active");
+      mark(null);
       if (!inp.value.trim()) list.hidden = true;
     });
     inp.addEventListener("keydown", (ev) => {
@@ -1625,10 +2452,9 @@
       const cur = items.findIndex((li) => li.classList.contains("kb-active"));
       if (ev.key === "ArrowDown" || ev.key === "ArrowUp") {
         ev.preventDefault();
-        for (const li of items) li.classList.remove("kb-active");
         const next = cur < 0 ? (ev.key === "ArrowDown" ? 0 : items.length - 1)
           : (cur + (ev.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
-        items[next].classList.add("kb-active");
+        mark(items[next], next);
         items[next].scrollIntoView({ block: "nearest" });
       } else if (ev.key === "Enter" && cur >= 0) {
         ev.preventDefault();
@@ -1637,15 +2463,82 @@
     });
   }
 
-  $("map-toggle").addEventListener("click", () => {
-    const on = document.body.classList.toggle("map-expanded");
-    $("map-toggle").setAttribute("aria-pressed", String(on));
-    $("map-toggle").textContent = on ? "Smaller map" : "Larger map";
-    setTimeout(() => map.invalidateSize(), 60);
+  // ---- ribbon and sheet: pointer, touch and keyboard
+  const profile = $("profile");
+  const scrub = (ev) => { if (plot) setCursor(plot.at(ev.clientX - profile.getBoundingClientRect().left), "ribbon"); };
+  profile.addEventListener("pointerdown", (ev) => { profile.setPointerCapture(ev.pointerId); scrub(ev); });
+  profile.addEventListener("pointermove", (ev) => { // not for a map drag that wanders over the ribbon
+    if (!ev.buttons || profile.hasPointerCapture(ev.pointerId)) scrub(ev);
   });
-  $("by-s").addEventListener("change", () => { renderLegend(); renderMap(false); writeHash(); });
-  $("u-mi").addEventListener("click", () => { setUnits("mi"); if (DEMO && state.presets) renderPresets(); });
-  $("u-km").addEventListener("click", () => { setUnits("km"); if (DEMO && state.presets) renderPresets(); });
+  profile.addEventListener("pointerleave", (ev) => { // a finger leaves the dot where it was lifted
+    if (ev.pointerType === "mouse" && state.atFrom === "ribbon" && document.activeElement !== profile) setCursor(null);
+  });
+  profile.addEventListener("keydown", (ev) => {
+    const r = selectedRoute();
+    if (!r) return;
+    const { total } = axis(r), now = state.at === null ? 0 : state.at;
+    const to = { ArrowRight: now + 1, ArrowUp: now + 1, ArrowLeft: now - 1, ArrowDown: now - 1, PageUp: now + 10, PageDown: now - 10,
+      Home: 0, End: total }[ev.key];
+    if (ev.key === "Escape") setCursor(null);
+    if (to === undefined) return;
+    ev.preventDefault();
+    setCursor(Math.min(total, Math.max(0, to)), "ribbon");
+  });
+  profile.addEventListener("blur", () => { if (state.atFrom === "ribbon" && !PHONE.matches) setCursor(null); });
+  map.on("mousemove", (ev) => {
+    if (PHONE.matches) return; // a tap, handled by the map's click
+    if (!cursorNear(ev.latlng) && state.atFrom === "map") setCursor(null);
+  });
+  map.on("mouseout", () => { if (!PHONE.matches && state.atFrom === "map") setCursor(null); });
+
+  for (const type of ["water", "vista", "gorge", "osm"]) {
+    const li = el("li");
+    li.append(glyph(type), textNode(MOMENT_NAMES[type]));
+    $("stop-key").appendChild(li);
+  }
+
+  function setSheet(tall) {
+    document.body.classList.toggle("sheet-tall", tall);
+    $("sheet-toggle").setAttribute("aria-expanded", String(tall));
+    $("sheet-label").textContent = tall ? "Show more map" : STATIC && !DEMO && !state.search ? "Show all settings" : "Show stops and links";
+    if (!tall) { $("panel").scrollTop = 0; setTimeout(showChosen, 260); } // once the sheet has its height
+  }
+  // On a phone the open sheet stops short of what stands across the top of the map and of the map's
+  // credit lines: --over (app.css) is the room those take below the navigation.
+  const credits = map.attributionControl.getContainer();
+  const acrossTop = ["mode-tabs", "presets", "panel-loop"].map($); // and the planner's bar (startLive)
+  const overWatch = new ResizeObserver(() => {
+    const top = $("map").getBoundingClientRect().top;
+    const end = Math.max(0, ...acrossTop.map((e) => (getComputedStyle(e).position === "fixed" ? e.getBoundingClientRect().bottom - top : 0)));
+    document.documentElement.style.setProperty("--over", Math.ceil(end + credits.offsetHeight + 4) + "px");
+  });
+  for (const e of [...acrossTop, credits]) overWatch.observe(e);
+  let gripY = null, gripMoved = false;
+  $("sheet-toggle").addEventListener("pointerdown", (ev) => { gripY = ev.clientY; gripMoved = false; ev.currentTarget.setPointerCapture(ev.pointerId); });
+  $("sheet-toggle").addEventListener("pointerup", (ev) => {
+    const dy = gripY === null ? 0 : ev.clientY - gripY;
+    gripY = null;
+    gripMoved = Math.abs(dy) > 24;
+    if (!gripMoved) return;
+    setSheet(dy < 0);
+    // a mouse drag ends in a click, which the flag swallows; a touch drag sends none, so it is cleared here
+    setTimeout(() => { gripMoved = false; }, 350);
+  });
+  $("sheet-toggle").addEventListener("click", () => {
+    if (gripMoved) { gripMoved = false; return; } // the drag already set it
+    setSheet(!document.body.classList.contains("sheet-tall"));
+  });
+  if (!STATIC) setSheet(true); // the planner starts with its form
+
+  let ribbonWidth = 0;
+  new ResizeObserver(() => {
+    map.invalidateSize({ pan: false });
+    if (profile.clientWidth !== ribbonWidth && !$("ribbon").hidden) { ribbonWidth = profile.clientWidth; renderRibbon(); }
+  }).observe($("map"));
+  PHONE.addEventListener("change", () => { placeBaseSwitch(); renderAll(true); });
+  SHORT.addEventListener("change", () => { if (SHORT.matches) setSheet(false); renderAll(true); }); // a phone turned on its side, or back
+  $("u-mi").addEventListener("click", () => setUnits("mi"));
+  $("u-km").addEventListener("click", () => setUnits("km"));
   $("tab-ab").addEventListener("click", () => setMode("ab"));
   $("tab-loop").addEventListener("click", () => setMode("loop"));
   $("mode-tabs").addEventListener("keydown", (ev) => {
@@ -1655,10 +2548,10 @@
     setMode(next);
     $(next === "ab" ? "tab-ab" : "tab-loop").focus();
   });
-  for (const b of document.querySelectorAll("#budget .seg button")) {
+  for (const b of document.querySelectorAll("#budget .segmented button")) {
     b.addEventListener("click", () => setMinutes(Number(b.dataset.min), false));
   }
-  for (const b of document.querySelectorAll("#steer > .seg button")) {
+  for (const b of document.querySelectorAll("#steer > .segmented button")) {
     b.addEventListener("click", () => setSteer(b.dataset.steer));
   }
   for (const b of document.querySelectorAll("#rose button")) {
@@ -1666,9 +2559,7 @@
   }
   setUnits(state.units);
 
-  if (DEMO) {
-    startDemo();
-  } else {
+  function wirePlanner() {
     wireSearch("a");
     wireSearch("b");
     wireSearch("h");
@@ -1767,6 +2658,12 @@
     $("home-set-a").addEventListener("click", () => setHome("a"));
     $("home-set-b").addEventListener("click", () => setHome("b"));
     $("home-set-h").addEventListener("click", () => setHome("h"));
+  }
+
+  if (STATIC) {
+    startDemo();
+  } else {
+    wirePlanner();
     if (new URLSearchParams(location.hash.slice(1)).get("mode") === "loop") {
       state.loopOpenedOnce = true;
       setMode("loop");

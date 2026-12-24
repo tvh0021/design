@@ -179,6 +179,27 @@ assert(saoPauloResults.length > 0, 'Should match São Paulo with diacritic');
 assert.equal(saoPauloResults[0].name, 'Sao Paulo');
 console.log('✓ Case-insensitivity and diacritic tolerance verified.');
 
+// 5b. Other ways of typing the same place
+const top = (query) => directory.search(query)[0];
+assert.equal(top('Paris France')?.country, 'France', 'A country may follow the name without a comma');
+assert.equal(top('Paris, France')?.name, 'Paris');
+assert.equal(top('London UK')?.country, 'United Kingdom', 'A short country name is written out');
+assert.equal(top('Saint Louis')?.name, 'St. Louis', '"Saint" finds a name written "St."');
+assert.equal(top('St Petersburg')?.name, 'Saint Petersburg', '"St" finds a name written "Saint"');
+assert.equal(top('Winston Salem')?.name, 'Winston-Salem', 'A hyphen and a space are the same');
+assert.equal(top('xian')?.name, "Xi'an", 'An apostrophe may be left out');
+assert.equal(top('New   York')?.name, 'New York', 'Runs of spaces count as one');
+assert.equal(top('NYC')?.name, 'New York');
+assert.equal(top('Washington, D.C.')?.name, 'Washington');
+assert.equal(top('Washington DC')?.country, 'United States');
+assert.equal(top('Köln')?.name, 'Cologne');
+const la = directory.search('la');
+assert.equal(la[0].name, 'Los Angeles', 'A known short name leads the list');
+assert.equal(la.length, 10, 'and the ordinary matches still follow it');
+assert.ok(la.slice(1).every((city) => city.name.toLowerCase().startsWith('la')));
+assert.equal(new Set(la.map((city) => city.id)).size, 10, 'with no city listed twice');
+console.log('✓ Punctuation, spacing, country suffixes and common other names verified.');
+
 // 6. Empty Queries
 console.log('\n[Test 6] Testing empty queries...');
 assert.deepEqual(directory.search(''), []);

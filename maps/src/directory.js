@@ -12,7 +12,88 @@ function normalizeText(text) {
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
+    // "Xi'an" and "xian" are the same search, and so are "D.C." and "DC".
+    .replace(/['\u2018\u2019\u02bb.]/g, '')
+    // Commas, full stops, hyphens and runs of spaces all separate words.
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
+}
+
+// Other names people type for a city. Each points at the name in the data.
+const CITY_ALIASES = {
+  nyc: 'new york',
+  'new york city': 'new york',
+  dc: 'washington',
+  'washington dc': 'washington',
+  la: 'los angeles',
+  sf: 'san francisco',
+  koln: 'cologne',
+  koeln: 'cologne',
+  munchen: 'munich',
+  muenchen: 'munich',
+  wien: 'vienna',
+  roma: 'rome',
+  firenze: 'florence',
+  venezia: 'venice',
+  napoli: 'naples',
+  milano: 'milan',
+  torino: 'turin',
+  lisboa: 'lisbon',
+  praha: 'prague',
+  moskva: 'moscow',
+  warszawa: 'warsaw',
+  kobenhavn: 'copenhagen',
+  kiev: 'kyiv',
+  bombay: 'mumbai',
+  calcutta: 'kolkata',
+  madras: 'chennai',
+  bengaluru: 'bangalore',
+  peking: 'beijing',
+  saigon: 'ho chi minh city'
+};
+
+// Short forms of a country, used after a city name: "London UK".
+const COUNTRY_ALIASES = {
+  us: 'united states',
+  usa: 'united states',
+  uk: 'united kingdom',
+  uae: 'united arab emirates'
+};
+
+// Words that are written both ways in place names.
+const WORD_PAIRS = [['saint', 'st'], ['mount', 'mt'], ['fort', 'ft']];
+
+/**
+ * The spellings of one query worth trying: as typed, with "Saint" and "St"
+ * swapped, and with a short country name written out.
+ */
+function queryForms(q) {
+  const forms = [q];
+  const words = q.split(' ');
+  for (const [long, short] of WORD_PAIRS) {
+    const at = words.findIndex((word) => word === long || word === short);
+    if (at < 0) continue;
+    const swapped = words.slice();
+    swapped[at] = words[at] === long ? short : long;
+    forms.push(swapped.join(' '));
+  }
+  const country = words.length > 1 ? COUNTRY_ALIASES[words[words.length - 1]] : undefined;
+  if (country) forms.push(words.slice(0, -1).concat(country).join(' '));
+  return forms;
+}
+
+const PREFIX = 0;
+const WORD_START = 1;
+const SUBSTRING = 2;
+const FALLBACK = 3;
+const NO_MATCH = 4;
+
+function matchRank(entry, q) {
+  if (entry.nameNorm.startsWith(q)) return PREFIX;
+  if (entry.nameWords.some((word) => word.startsWith(q))) return WORD_START;
+  if (entry.nameNorm.includes(q)) return SUBSTRING;
+  if (entry.fullNameNorm.includes(q) || entry.countryNorm.startsWith(q)) return FALLBACK;
+  return NO_MATCH;
 }
 
 export class CityDirectory {
@@ -78,7 +159,7 @@ export class CityDirectory {
       // Internal optimized search record
       const nameNorm = normalizeText(name);
       const countryNorm = normalizeText(country);
-      const fullNameNorm = `${nameNorm}, ${countryNorm}`;
+      const fullNameNorm = `${nameNorm} ${countryNorm}`;
 
       this.cities[id] = {
         city: publicCity,
@@ -115,7 +196,9 @@ export class CityDirectory {
   /**
    * Searches names (or countries), ranking city prefixes in population order,
    * then curated place prefixes, word starts (cities before places), substrings,
-   * and country matches.
+   * and country matches. Punctuation and spacing are ignored, "Saint" and "St"
+   * are interchangeable, a country may follow the name, and a few common
+   * other names (NYC, Köln) lead to their city.
    *
    * @param {string} query
    * @param {number} [limit=10]
@@ -131,6 +214,7 @@ export class CityDirectory {
       return [];
     }
 
+    const forms = queryForms(q);
     const prefixMatches = [];
     const placePrefixMatches = [];
     const wordStartMatches = [];
@@ -141,31 +225,41 @@ export class CityDirectory {
     const total = this.cities.length;
     for (let i = 0; i < total; i++) {
       const entry = this.cities[i];
-      const { city, nameNorm, nameWords, countryNorm, fullNameNorm } = entry;
+      const { city } = entry;
+      let rank = NO_MATCH;
+      for (const form of forms) rank = Math.min(rank, matchRank(entry, form));
 
-      if (nameNorm.startsWith(q)) {
+      if (rank === PREFIX) {
         if (city.kind === 'place') placePrefixMatches.push(city);
         else prefixMatches.push(city);
-        if (prefixMatches.length >= limit) {
-          return prefixMatches;
-        }
-      } else if (nameWords.some(word => word.startsWith(q))) {
+        if (prefixMatches.length >= limit) break;
+      } else if (rank === WORD_START) {
         const matches = city.kind === 'place' ? placeWordStartMatches : wordStartMatches;
         if (matches.length < limit) matches.push(city);
-      } else if (nameNorm.includes(q)) {
+      } else if (rank === SUBSTRING) {
         if (prefixMatches.length + substringMatches.length < limit * 2) {
           substringMatches.push(city);
         }
-      } else if (fullNameNorm.includes(q) || countryNorm.startsWith(q)) {
+      } else if (rank === FALLBACK) {
         if (prefixMatches.length + substringMatches.length + fallbackMatches.length < limit * 2) {
           fallbackMatches.push(city);
         }
       }
     }
 
+    // "NYC" is nobody's name in the data, so the city it stands for leads.
+    const aliasOf = CITY_ALIASES[q];
+    const aliased = aliasOf ? this.cities.find((entry) => entry.nameNorm === aliasOf)?.city : undefined;
+    if (prefixMatches.length >= limit && !aliased) return prefixMatches;
+
     const combined = prefixMatches.concat(
       placePrefixMatches, wordStartMatches, placeWordStartMatches, substringMatches, fallbackMatches
     );
+    if (aliased) {
+      const at = combined.indexOf(aliased);
+      if (at >= 0) combined.splice(at, 1);
+      combined.unshift(aliased);
+    }
     return combined.slice(0, limit);
   }
 }

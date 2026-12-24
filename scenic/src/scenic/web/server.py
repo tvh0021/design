@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import socketserver
 import tempfile
 import threading
 import time
@@ -220,15 +221,6 @@ class Geocoder:
 # Route payloads
 
 
-def _edge_point_counts(g, edges: np.ndarray) -> np.ndarray:
-    """Points each edge contributes to `RoadGraph._geometry` (its own
-    geometry, or its two nodes when the graph has none)."""
-    if g.geom_off is None:
-        return np.full(len(edges), 2, np.int64)
-    off = np.asarray(g.geom_off)
-    return (off[edges + 1] - off[edges]).astype(np.int64)
-
-
 def s_breaks(g, S: np.ndarray, n: int = 5) -> list[float]:
     """Inner class breaks for colouring by S: length-weighted quantiles of
     S over the whole graph, so each class holds about 1/n of the road km."""
@@ -272,99 +264,121 @@ def moment_minutes(ctx, sr) -> dict[int, float]:
 
     `passed_moments` places a moment found through its member edge at that
     edge's midpoint, which is fine for scoring but can be minutes off on a
-    long edge. For display, project each moment's point onto the route line
-    instead and read the time there, interpolated within the edge driven."""
-    from scipy.spatial import cKDTree
+    long edge. For display, read the time where the route meets the moment
+    (`scenic.search.moment_stops`), interpolated within the edge driven."""
+    from ..search import moment_stops, passed_moments
 
-    from ..search import _densify, _to5070, passed_moments
-
-    g, mom = ctx.g, ctx.moments
-    e = np.asarray(sr.edges, dtype=np.int64)
-    if len(e) == 0:
-        return {}
-    ids, _ = passed_moments(sr.route, g, mom, ctx.cfg)
-    geo = np.asarray(sr.route.geometry, dtype=np.float64).reshape(-1, 2)
-    if len(ids) == 0 or len(geo) < 2:
-        return {}
-    x, y = _to5070(geo[:, 0], geo[:, 1])
-    cs = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])  # distance at each point
-    cum_s = np.concatenate([[0.0], np.cumsum(g.time_s[e])])
-    ends = np.cumsum(_edge_point_counts(g, e) - 1)  # last geometry point of each edge
-    if ends[-1] == len(geo) - 1:
-        knots = cs[np.concatenate([[0], ends])]  # distance at each edge boundary
-    else:  # geometry does not follow the edge layout: spread time by distance
-        knots = cum_s / cum_s[-1] * cs[-1] if cum_s[-1] > 0 else np.linspace(0, cs[-1], len(cum_s))
-    px, py, along = _densify(x, y, 10.0)
-    tree = cKDTree(np.column_stack([px, py]))
-    q = np.column_stack([mom.x[ids], mom.y[ids]])
-    d, _ = tree.query(q)
-    out = {}
-    for m, p, dm in zip(ids, q, d):
-        # a route that passes the point twice (out and back) has two equally
-        # near samples; the stop is reached at the first
-        near = tree.query_ball_point(p, dm + 10.0)
-        out[int(m)] = float(np.interp(along[near].min(), knots, cum_s)) / 60
-    return out
+    ids, _ = passed_moments(sr.route, ctx.g, ctx.moments, ctx.cfg)
+    stops = moment_stops(sr.route, ctx.g, ctx.moments, ids, ctx.cfg["moment_radius_m"])
+    return {i: s.minutes for i, s in stops.items()}
 
 
 def _simplify(pts: np.ndarray, tol: float) -> np.ndarray:
-    if len(pts) <= 2 or tol <= 0:
-        return pts
-    from shapely.geometry import LineString
+    """Indices of the points Douglas-Peucker keeps. Each point carries its
+    index as Z, which the simplifier passes through and never measures."""
+    n = len(pts)
+    if n <= 2 or tol <= 0:
+        return np.arange(n)
+    import shapely
 
-    return np.asarray(LineString(pts).simplify(tol, preserve_topology=False).coords)
+    line = shapely.linestrings(np.column_stack([pts, np.arange(n)]))
+    kept = shapely.get_coordinates(shapely.simplify(line, tol, preserve_topology=False), include_z=True)
+    return kept[:, 2].astype(np.int64)
+
+
+def _point_minutes(g, edges: np.ndarray, geom: np.ndarray, ends: np.ndarray | None) -> np.ndarray:
+    """Drive time in minutes from the start to every geometry point: exact at
+    each junction, by distance within an edge."""
+    from ..search import _to5070
+
+    x, y = _to5070(geom[:, 0], geom[:, 1])
+    cum = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])
+    cum_s = np.concatenate([[0.0], np.cumsum(np.asarray(g.time_s, dtype=np.float64)[edges])])
+    if ends is None:  # geometry does not follow the edges: spread the time by distance
+        return cum / max(cum[-1], 1e-9) * cum_s[-1] / 60
+    knots = np.concatenate([[0], ends])
+    out = np.interp(cum, cum[knots], cum_s) / 60
+    out[knots] = cum_s / 60  # np.interp is ambiguous where an edge has no length
+    return np.maximum.accumulate(out)
+
+
+def run_reasons(ctx, edges: np.ndarray, spans: list[tuple[int, int]]) -> list[list] | None:
+    """Per span of consecutive edges, [reason, name]: the signal that adds most
+    to the raw score over it (time-weighted; `scenic.search.REASONS`), and for
+    water the named lake or river whose moments cover most of it, or None.
+
+    The score also has bonuses, penalties and smoothing on top of the raw
+    sum, so this says what a stretch is mostly scored for, not a share. None
+    when scores.parquet carries no signals."""
+    from ..search import REASONS
+
+    if ctx.parts is None:
+        return None
+    mom = ctx.moments
+    t = np.asarray(ctx.g.time_s, dtype=np.float64)
+    out = []
+    for a, b in spans:
+        e = edges[a:b]
+        why = REASONS[int(np.argmax(np.nan_to_num(ctx.parts[e]).T @ np.maximum(t[e], 1e-6)))]
+        name = None
+        if why == "water" and mom.feature is not None:
+            length: dict[str, float] = {}
+            for k, i in zip(e, mom.of_edge[e]):
+                if i >= 0 and mom.type[i] == "water" and mom.feature[i]:
+                    f = str(mom.body[i] or mom.feature[i])
+                    length[f] = length.get(f, 0.0) + float(ctx.g.length_m[k])
+            name = max(length, key=length.get) if length else None
+        out.append([why, name])
+    return out
 
 
 def route_display(g, S: np.ndarray, sr, breaks: list[float], max_points: int = MAX_POINTS) -> dict:
-    """Display geometry of one route: [[lat, lon], ...] with 5 decimals and
+    """Display geometry of one route: [[lat, lon], ...] with 5 decimals,
+    `minutes_at` (drive time from the start to each of those points) and
     `runs` [[first point, last point, S class], ...] over consecutive edges in
     the same class. Each run is simplified on its own, so run ends stay
     exact; the tolerance doubles from ~0.5 m until the route has at most
-    `max_points` points."""
+    `max_points` points. `spans` gives each run's [first, last) edges."""
+    from ..search import edge_point_ends
+
     edges = np.asarray(sr.edges, dtype=np.int64)
     geom = np.asarray(sr.route.geometry, dtype=np.float64).reshape(-1, 2)  # (lon, lat)
     if len(edges) == 0 or len(geom) == 0:
-        return {"line": [], "runs": [], "points_raw": int(len(geom))}
+        return {"line": [], "minutes_at": [], "runs": [], "spans": [], "points_raw": int(len(geom))}
     cls = np.searchsorted(np.asarray(breaks, dtype=np.float64), np.asarray(S, dtype=np.float64)[edges], side="right")
-    cnt = _edge_point_counts(g, edges)
-    # edge k spans geometry points [start[k], end[k]]
-    end = np.cumsum(cnt - 1)
-    start = end - (cnt - 1)
-    if end[-1] != len(geom) - 1:  # geometry does not follow the edge layout; one run per route
-        start, end = np.array([0]), np.array([len(geom) - 1])
-        cls = np.array([int(np.round(np.median(cls)))])
-    cut = np.flatnonzero(np.diff(cls) != 0) + 1
-    groups = np.split(np.arange(len(cls)), cut)
-    spans = [(int(start[gr[0]]), int(end[gr[-1]]), int(cls[gr[0]])) for gr in groups]
+    end = edge_point_ends(g, edges)  # edge k spans geometry points [start[k], end[k]]
+    follows = end[-1] == len(geom) - 1
+    minutes = _point_minutes(g, edges, geom, end if follows else None)
+    if follows:
+        start = np.concatenate([[0], end[:-1]])
+        cut = np.flatnonzero(np.diff(cls) != 0) + 1
+        groups = np.split(np.arange(len(cls)), cut)
+        spans = [(int(gr[0]), int(gr[-1]) + 1) for gr in groups]
+        pieces = [(int(start[a]), int(end[b - 1]), int(cls[a])) for a, b in spans]
+    else:  # one run for the whole route
+        spans = [(0, len(edges))]
+        pieces = [(0, len(geom) - 1, int(np.round(np.median(cls))))]
 
     tol = BASE_TOL_DEG
     while True:
-        line: list[np.ndarray] = []
-        runs = []
+        keep: list[np.ndarray] = []  # indices into geom
+        runs: list[list[int]] = []
         n = 0
-        for a, b, c in spans:
-            seg = _simplify(geom[a:b + 1], tol)
-            if line:
-                seg = seg[1:]
-                first = n - 1
-            else:
-                first = 0
-            line.append(seg)
-            n += len(seg)
+        for a, b, c in pieces:
+            idx = a + _simplify(geom[a:b + 1], tol)
+            first = n - 1 if keep else 0
+            if keep:
+                idx = idx[1:]
+            keep.append(idx)
+            n += len(idx)
             runs.append([first, n - 1, c])
         if n <= max_points or tol > 0.05:
             break
         tol *= 2
-    pts = np.concatenate(line)
-    latlon = [[round(float(y), 5), round(float(x), 5)] for x, y in pts]
-    # merge runs that ended up with the same class next to each other
-    merged: list[list[int]] = []
-    for r in runs:
-        if merged and merged[-1][2] == r[2] and merged[-1][1] == r[0]:
-            merged[-1][1] = r[1]
-        else:
-            merged.append(r)
-    return {"line": latlon, "runs": merged, "points_raw": int(len(geom)), "tolerance_deg": tol}
+    at = np.concatenate(keep)
+    return {"line": [[round(float(y), 5), round(float(x), 5)] for x, y in geom[at]],
+            "minutes_at": [round(float(m), 2) for m in minutes[at]], "runs": runs, "spans": spans,
+            "points_raw": int(len(geom)), "tolerance_deg": tol}
 
 
 def stop_groups(moments: list[dict]) -> list[dict]:
@@ -388,11 +402,13 @@ def _label(budget: float) -> str:
 
 def _route_entry(ctx, key: str, labels: list[str], role: int, sr, breaks: list[float],
                  grid: np.ndarray | None = None, max_points: int = MAX_POINTS) -> dict:
-    from ..search import describe
+    from ..search import describe, moment_stops
 
-    d = describe(ctx, sr)
+    mom = ctx.moments
+    stops = moment_stops(sr.route, ctx.g, mom, sr.moments, ctx.cfg["moment_radius_m"])
+    d = describe(ctx, sr, stops)
     disp = route_display(ctx.g, ctx.S, sr, breaks, max_points=max_points)
-    at = moment_minutes(ctx, sr) if d["moments"] else {}
+    at = {i: st.minutes for i, st in stops.items()}
     feat = getattr(ctx.moments, "feature", None)
     body = getattr(ctx.moments, "body", feat)
     moments = [{**m, "min_along": round(at[m["id"]], 1) if m["id"] in at else None,
@@ -401,6 +417,9 @@ def _route_entry(ctx, key: str, labels: list[str], role: int, sr, breaks: list[f
                for m in d["moments"]]
     # drive order: projected minutes, stops without a time keep their place at the end
     moments.sort(key=lambda m: (m["min_along"] is None, m["min_along"] or 0.0))
+    # every named water body, gorge or landmark on the way, credited or not: "adds X" must not
+    # name something the fastest route drives past too
+    passes = list(dict.fromkeys(str(body[i]) for i in sr.passed if body is not None and body[i]))
     return {
         "key": key, "labels": labels, "role": role, "origin": d["origin"],
         "minutes": d["minutes"], "ratio": d["ratio"], "km": d["km"],
@@ -408,7 +427,10 @@ def _route_entry(ctx, key: str, labels: list[str], role: int, sr, breaks: list[f
         "mean_S_pct": s_percentile(grid, d["mean_S"]), "moment_points": d["moment_points"],
         "score": d["score"], "roads": [[lab, km] for lab, km in d["roads"]],
         "moments": moments, "stop_groups": stop_groups(moments), "moments_passed": d["moments_passed"],
-        "line": disp["line"], "runs": disp["runs"], "points_raw": disp["points_raw"],
+        "passes": passes,
+        "line": disp["line"], "minutes_at": disp["minutes_at"], "runs": disp["runs"],
+        "reasons": run_reasons(ctx, np.asarray(sr.edges, dtype=np.int64), disp["spans"]),
+        "points_raw": disp["points_raw"],
     }
 
 
@@ -448,6 +470,7 @@ def loop_payload(ctx, res, breaks: list[float], grid: np.ndarray | None = None,
             "off_deg": round(lr.off_deg, 1) if lr.off_deg is not None else None,
             "stem_km": round(lr.stem_km, 1),
             "tier": int(lr.tier),
+            "anchor_point": [round(x, 5) for x in lr.anchor_at] if lr.anchor_at is not None else None,
         })
         routes.append(entry)
         srs[key] = lr
@@ -471,7 +494,7 @@ class App:
 
     def __init__(self, ctx=None, loader: Callable[[], object] | None = None, geocoder: Geocoder | None = None,
                  search_fn=None, loops_fn=None, waypoints_fn=None, max_points: int = MAX_POINTS,
-                 loop_cfg: dict | None = None):
+                 loop_cfg: dict | None = None, search_budget_s: float | None = None):
         from ..loop import loop_config
 
         self.ctx = ctx
@@ -489,6 +512,9 @@ class App:
         self._loops = loops_fn
         self._waypoints = waypoints_fn
         self.max_points = max_points  # per route in the payload (the static demo uses fewer)
+        # A-to-B searches stop adding candidates after this long and answer with the best
+        # found so far, marked "partial" (public mode on a slow machine); None = never
+        self.search_budget_s = search_budget_s
         self.loop_cfg = loop_config(loop_cfg)
 
     # ---- loading -----------------------------------------------------------
@@ -622,7 +648,10 @@ class App:
                                         f"Drag {pin} onto a road.", name, code="snap_far",
                                    snap_m=round(d), limit_m=round(MAX_SNAP_M))
             t0 = time.monotonic()
-            res = search_fn(ctx, a, b)
+            if self.search_budget_s:
+                res = search_fn(ctx, a, b, time_budget_s=self.search_budget_s)
+            else:
+                res = search_fn(ctx, a, b)
             search_s = time.monotonic() - t0
         if res is None:
             raise ApiError(404, "No route found between these points: they may snap to the same junction "
@@ -639,6 +668,7 @@ class App:
             "snap_m": [round(res.snap["from_snap_m"]), round(res.snap["to_snap_m"])],
             "t0_min": round(res.t0 / 60, 1), "S_fast": round(res.s_fast, 3), "kept": len(res.kept),
             "search_s": round(search_s, 2), "seconds": res.seconds, "s_breaks": self.breaks, **payload,
+            **({"partial": True} if getattr(res, "truncated", False) else {}),
         }
 
     def loop(self, body: dict) -> dict:
@@ -771,10 +801,18 @@ class App:
         raw_edges = stored["edges"].get(key)
         if raw_edges is None:
             raise ApiError(404, f"No route '{key}' in that search. Search again.")
+        out = self.waypoints_for(key, raw_edges, stored["s_fast"])
+        with self._rlock:
+            stored["waypoints"][key] = out
+        return out
+
+    def waypoints_for(self, key: str, raw_edges, s_fast: float) -> dict:
+        """The /api/waypoints answer for one route given as its edge path
+        (what `results` keeps per search); needs no stored search."""
         from ..waypoints import split_waypoints
 
+        ctx = self._ready()
         edges = np.asarray(raw_edges, dtype=np.int64)
-        s_fast = stored["s_fast"]
         with self.lock:
             t0 = time.monotonic()
             # only roads scenier than the fastest route (or s_base on loops) count toward spacing
@@ -826,8 +864,6 @@ class App:
                 "url": url, "waypoints": len(wr.waypoints),
                 "overlap": round(wr.overlap, 4), "meets_target": bool(wr.meets_target),
             }
-        with self._rlock:
-            stored["waypoints"][key] = out
         return out
 
     # ---- dispatch ------------------------------------------------------------
@@ -960,6 +996,12 @@ class Server(ThreadingHTTPServer):
         self.verbose = verbose
         super().__init__((HOST, port), Handler)
 
+    def server_bind(self) -> None:
+        """Bind without HTTPServer's reverse DNS lookup of 127.0.0.1, which
+        can hang for half a minute on some networks; the name is unused."""
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
 
 def make_server(app: App, port: int = DEFAULT_PORT, verbose: bool = False) -> Server:
     """An HTTP server for `app` on 127.0.0.1:`port` (0 picks a free port).
@@ -967,12 +1009,30 @@ def make_server(app: App, port: int = DEFAULT_PORT, verbose: bool = False) -> Se
     return Server(app, port, verbose)
 
 
+def context_loader(graph_dir: Path | None = None, score_dir: Path | None = None,
+                   runtime_dir: Path | bool | None = None) -> Callable[[], object]:
+    """How `scenic serve` loads its Context: from the parquet files, or with
+    `runtime_dir` (True = data/runtime) from memory-mapped runtime files,
+    which are built first when missing or stale (`scenic.runtime`)."""
+    from ..search import Context
+
+    if not runtime_dir:
+        return lambda: Context.load(graph_dir, score_dir)
+
+    def load():
+        from .. import runtime
+
+        out = runtime.ensure(graph_dir, score_dir, None if runtime_dir is True else Path(runtime_dir))
+        return runtime.load(graph_dir, score_dir, out)
+
+    return load
+
+
 def serve(port: int = DEFAULT_PORT, graph_dir: Path | None = None, score_dir: Path | None = None,
-          verbose: bool = False, open_browser: bool = False) -> int:
+          verbose: bool = False, open_browser: bool = False, runtime_dir: Path | bool | None = None) -> int:
     import sys
     import webbrowser
 
-    from ..search import Context
     from ..setup_data import format_missing_data_message, missing_serve_files
 
     gdir, sdir, missing = missing_serve_files(graph_dir, score_dir)
@@ -980,7 +1040,7 @@ def serve(port: int = DEFAULT_PORT, graph_dir: Path | None = None, score_dir: Pa
         print(format_missing_data_message(gdir, sdir, missing, cmd_name="scenic serve"), file=sys.stderr)
         return 1
 
-    app = App(loader=lambda: Context.load(graph_dir, score_dir))
+    app = App(loader=context_loader(graph_dir, score_dir, runtime_dir))
     httpd = make_server(app, port, verbose)
     app.start_loading()
     host, p = httpd.server_address[:2]

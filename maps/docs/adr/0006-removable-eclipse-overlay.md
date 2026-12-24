@@ -4,7 +4,7 @@ Date: 2026-10-25
 
 ## Status
 
-Accepted. Adds an optional, self-contained map layer.
+Accepted. Adds an optional, self-contained map layer. Extended by ADR 0008 (event trial, off by one switch); the dataset is now about 73 KB with the `shadow` feature.
 
 ## Context
 

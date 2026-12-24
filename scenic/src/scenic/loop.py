@@ -35,6 +35,7 @@ from .search import (
     describe,
     edge_arcs,
     main_roads,
+    moment_stops,
     route_overlap,
     score_route,
 )
@@ -170,6 +171,7 @@ class LoopRoute(ScenicRoute):
     uturn: bool = False
     rank: float = 0.0
     label: str = ""
+    anchor_at: tuple[float, float] | None = None  # (lat, lon) where this loop meets the place it was steered to
 
 
 @dataclass
@@ -1982,6 +1984,7 @@ def loops(
             near_mid = int(m_arr[int(np.argmin(dists_m))])
             anchor.point = (float(ctx.moments.lat[near_mid]), float(ctx.moments.lon[near_mid]))
             anchor.moved_m = float(dists_m[int(np.argmin(dists_m))])
+    _place_anchor(ctx, picks, anchor)
 
     note = _build_note(picks, norm_steer, anchor, cfg)
     secs["total"] = round(time.monotonic() - t_total0, 3)
@@ -2008,6 +2011,38 @@ def loops(
 
 # --------------------------------------------------------------------------
 # Reporting (sections 5 and 6)
+
+
+def _place_anchor(ctx: Context, picks: list[LoopRoute], anchor: Anchor | None) -> None:
+    """Set each loop's `anchor_at`, the point where it meets the place it was
+    steered to, and move `anchor.point` to the first loop's.
+
+    A long feature (a canal, a river, a big lake) has many moments, and
+    `resolve_anchor` picks the one nearest the start before any loop exists;
+    the loops may meet the feature many km from it. For a named feature this
+    is the loop's best moment there; for a pin dropped on water, the one
+    nearest the pin."""
+    if anchor is None:
+        return
+    if anchor.kind == "point":
+        for lr in picks:
+            lr.anchor_at = anchor.point
+        return
+    mom, mset = ctx.moments, set(int(m) for m in anchor.moments)
+    for lr in picks:
+        ids = [int(m) for m in lr.passed if int(m) in mset]  # in route order
+        if not ids:
+            continue
+        if anchor.kind == "shore" and anchor.requested is not None:
+            lat, lon = anchor.requested
+            best = min(ids, key=lambda i: float(haversine_m(lon, lat, mom.lon[i], mom.lat[i])))
+        else:
+            best = max(ids, key=lambda i: float(mom.m[i]))  # the first of equals
+        stop = moment_stops(lr.route, ctx.g, mom, [best], ctx.cfg["moment_radius_m"]).get(best)
+        lr.anchor_at = (stop.lat, stop.lon) if stop else (float(mom.lat[best]), float(mom.lon[best]))
+    placed = [lr.anchor_at for lr in picks if lr.anchor_at is not None]
+    if placed:
+        anchor.point = placed[0]
 
 
 def steer_json(steer: Steer, anchor: Anchor | None) -> dict:

@@ -280,10 +280,14 @@ fn priced(
     all: bool,
 ) -> Result<(rates::Rates, rates::PriceStats)> {
     let path = paths::config_dir()?.join("rates.json");
-    let r = rates::load(&path, offline, scan::now_ms(), rates::fetch_litellm);
-    let all = all || r.origin == rates::Origin::Fetched;
-    let stats = rates::price_requests(&mut store.conn, &r.file, all)?;
-    Ok((r, stats))
+    rates::load_and_price(
+        &mut store.conn,
+        &path,
+        offline,
+        all,
+        scan::now_ms(),
+        rates::fetch_litellm,
+    )
 }
 
 fn print_price_stats(s: &rates::PriceStats) {

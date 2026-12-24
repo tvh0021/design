@@ -10,7 +10,7 @@ use usage_habit_report::{
 };
 
 #[test]
-fn every_model_has_a_chart_with_filtered_counts_and_inherited_task_labels() {
+fn every_model_has_a_row_with_filtered_counts_and_inherited_task_labels() {
     let store = Store::open_in_memory().unwrap();
     store.conn.execute_batch(
         "INSERT INTO sessions (tool, session_id, label) VALUES ('codex', 'root', 'other');
@@ -47,12 +47,14 @@ fn every_model_has_a_chart_with_filtered_counts_and_inherited_task_labels() {
     )
     .unwrap();
     let body = html::render(&page);
+    // One row per model in the share matrix, the table's folded tail included.
     assert_eq!(
-        body.matches("<figure class=\"model-radar\"").count(),
+        body.matches("<tr data-provider=").count(),
         MATRIX_ROWS + 3
     );
-    assert!(body.contains("gemini-test-0 task mix")); // the table folds this model
-    assert!(body.contains("review: 1 requests, 100.0%"));
+    assert!(body.contains("</i>gemini-test-0</th>"));
+    assert!(body.contains("title=\"1 of 1 requests, review\"><span class=\"n\">100.0%</span>"));
+    assert!(body.contains(&format!("Show all {} models", MATRIX_ROWS + 3)));
     assert!(body.contains("data-provider=\"google\"")); // model provider, not Codex host
     assert!(!body.contains("claude-excluded"));
     assert!(body.contains("Exact request counts by task kind"));

@@ -16,6 +16,7 @@ fn run(tmp: &std::path::Path, args: &[&str]) -> Out {
         .args(args)
         .env("XDG_CONFIG_HOME", tmp.join("config"))
         .env("HOME", tmp) // the catch-up scan must not read the real harness folders
+        .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
         .env_remove("CODEX_HOME")
         .env_remove("USAGE_HABIT_REPORT_OFFLINE")
         .output()

@@ -2,14 +2,14 @@
  * Geodesic Flight Visualizer - Application Coordinator
  *
  * Coordinates asynchronous initialization, data fetching, geodesic calculations,
- * 3D Orthographic / 2D Robinson map rendering, and responsive glassmorphic HUD controls.
+ * 3D Orthographic / 2D Robinson map rendering, and the route caption and controls.
  */
 
 import { CityDirectory } from './directory.js';
 import { computeGeodesic } from './geodesic.js';
 import { createGlobeRenderer } from './globe.js';
 import { FlightHUD } from './hud.js';
-import { createEclipseOverlay } from './eclipse.js'; // [eclipse-overlay]
+import { createEclipseOverlay, eclipseEventEnabled, formatTotality, ECLIPSE_VIEW } from './eclipse.js'; // [eclipse-overlay]
 
 /**
  * [eclipse-overlay] Short description for the HUD card. Numbers come from the
@@ -28,6 +28,17 @@ export function describeEclipse(summary) {
       'Markers every 1000 km along the central line give the duration of totality and the local clock time of mid-totality there.'
     ]
   };
+}
+
+/**
+ * [eclipse-overlay] Readout beside the eclipse name while the shadow is
+ * scrubbed: Universal Time, the clock time under the shadow, and how long
+ * totality lasts there.
+ */
+export function describeEclipseInstant(instant) {
+  if (!instant) return '';
+  const where = /nautical/.test(instant.zone || '') ? 'at sea' : 'local time';
+  return `${instant.utc} UT, ${instant.localTime} ${where}, totality lasts ${formatTotality(instant.durationSeconds)}`;
 }
 
 /**
@@ -122,7 +133,10 @@ export async function initApp(options = {}) {
 
     // 3. Initialize Interactive Map Renderer
     const canvas = options.canvas || (doc ? doc.createElement('canvas') : undefined);
+    // Set once the caption exists: shows the compass while the globe is rolled.
+    let syncCompass = null;
     const globe = createGlobeRenderer(globeContainer, worldTopology, {
+      onRotate: () => { if (syncCompass) syncCompass(); },
       d3: options.d3,
       topojson: options.topojson,
       canvas,
@@ -158,6 +172,8 @@ export async function initApp(options = {}) {
     // Starts hidden; ?eclipse=1 shows it on load. Pass eclipseUrl: null to
     // leave the overlay out entirely (e.g. in tests).
     const eclipseUrl = options.eclipseUrl === undefined ? 'data/eclipse-2027-08-02.json' : options.eclipseUrl;
+    // Set once the caption exists: redraws an eclipse card that opened before its data arrived.
+    let refreshEclipseCard = null;
     const eclipseOverlay = (eclipseUrl || options.eclipseData)
       ? createEclipseOverlay({
           d3: options.d3 || (typeof window !== 'undefined' ? window.d3 : undefined),
@@ -165,11 +181,99 @@ export async function initApp(options = {}) {
           url: eclipseUrl,
           fetch: fetchFn,
           visible: options.eclipseVisible !== undefined ? !!options.eclipseVisible : urlParams?.get('eclipse') === '1',
-          onChange: () => globe.render()
+          onChange: () => {
+            if (refreshEclipseCard) refreshEclipseCard();
+            return typeof globe.requestRender === 'function' ? globe.requestRender() : globe.render();
+          }
         })
       : null;
     if (eclipseOverlay && typeof globe.setEclipseOverlay === 'function') {
       globe.setEclipseOverlay(eclipseOverlay);
+    }
+
+    // [eclipse-overlay] Event trial (ADR 0008). One switch decides it:
+    // ECLIPSE_EVENT_TRIAL in src/eclipse.js, or ?eclipse-event=0|1 in the URL.
+    // Off, the overlay is the static track with its description card.
+    const eclipseEvent = !!eclipseOverlay && (options.eclipseEvent !== undefined
+      ? !!options.eclipseEvent
+      : eclipseEventEnabled(typeof window !== 'undefined' && window.location ? window.location.search : ''));
+    const ECLIPSE_SWEEP_SECONDS = 16; // wall-clock length of one played sweep
+    const ECLIPSE_SLIDER_STEP = 10;   // seconds of Universal Time per slider stop
+    let eclipsePlayFrame = null;
+    let eclipseSwitchUsed = false; // the visitor has pressed the switch; from then on it decides
+    let pendingEclipseOpen = null; // ?eclipse=1 waiting for the eclipse data, however long it takes
+    const reducedMotion = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    function stopEclipsePlay() {
+      if (eclipsePlayFrame !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(eclipsePlayFrame);
+      eclipsePlayFrame = null;
+      if (hud) hud.setEclipsePlaying(false);
+    }
+
+    function startEclipsePlay() {
+      const range = eclipseOverlay.getTimeRange();
+      if (!range || typeof requestAnimationFrame !== 'function') return;
+      stopEclipsePlay();
+      // Played from the end, the sweep starts over. The slider moves in
+      // steps, so its last stop can sit just short of the end.
+      if (eclipseOverlay.getTime() >= range.end - ECLIPSE_SLIDER_STEP - 1) eclipseOverlay.setTime(range.start);
+      hud.setEclipsePlaying(true);
+      let last = null;
+      const rate = (range.end - range.start) / ECLIPSE_SWEEP_SECONDS;
+      const step = (now) => {
+        const dt = last === null ? 0 : Math.min(0.1, (now - last) / 1000);
+        last = now;
+        const next = Math.min(range.end, eclipseOverlay.getTime() + rate * dt);
+        eclipseOverlay.setTime(next);
+        hud.setEclipseTime(next);
+        if (next >= range.end) {
+          eclipsePlayFrame = null;
+          hud.setEclipsePlaying(false);
+        } else {
+          eclipsePlayFrame = requestAnimationFrame(step);
+        }
+      };
+      eclipsePlayFrame = requestAnimationFrame(step);
+    }
+
+    // Switching the eclipse on takes the stage: the camera turns to the track
+    // and the flight route dims. Switching it off gives the route back.
+    function stageEclipse(visible, animate = true) {
+      eclipseOverlay.setEventMode(visible && eclipseEvent);
+      eclipseOverlay.setVisible(visible);
+      if (!eclipseEvent) return;
+      stopEclipsePlay();
+      if (typeof globe.setRouteEmphasis === 'function') globe.setRouteEmphasis(visible ? 0.22 : 1);
+      if (visible) {
+        if (typeof globe.lookAt === 'function') globe.lookAt(ECLIPSE_VIEW.lng, ECLIPSE_VIEW.lat, animate);
+        const range = eclipseOverlay.getTimeRange();
+        if (range && !reducedMotion() && animate) {
+          eclipseOverlay.setTime(range.start);
+          hud.setEclipseTime(range.start);
+          startEclipsePlay();
+        }
+      } else {
+        globe.recenter(animate);
+      }
+    }
+
+    function eclipseScrubber() {
+      const range = eclipseEvent && eclipseOverlay.hasShadow() ? eclipseOverlay.getTimeRange() : null;
+      if (!range) return null;
+      return {
+        title: 'Total solar eclipse, 2 August 2027',
+        min: range.start,
+        max: range.end,
+        step: ECLIPSE_SLIDER_STEP,
+        value: eclipseOverlay.getTime(),
+        get playing() { return eclipsePlayFrame !== null; },
+        startLabel: `${eclipseOverlay.getInstant(range.start).utc} UT`,
+        endLabel: `${eclipseOverlay.getInstant(range.end).utc} UT`,
+        format: (ut) => describeEclipseInstant(eclipseOverlay.getInstant(ut)),
+        onInput: (ut) => { stopEclipsePlay(); eclipseOverlay.setTime(ut); },
+        onPlay: (playing) => (playing ? startEclipsePlay() : stopEclipsePlay())
+      };
     }
 
     if (detailWorldUrl && typeof globe.setDetailTopology === 'function') {
@@ -183,9 +287,15 @@ export async function initApp(options = {}) {
     /**
      * Updates geodesic computation, telemetry card, and globe camera/path.
      */
+    let routeShown = false;
     function updateRoute(origin, dest, animate = true) {
       currentOrigin = origin;
       currentDest = dest;
+
+      // [eclipse-overlay] A new route takes the stage back from the eclipse.
+      // Not on the first route, which ?eclipse=1 may open with the eclipse on.
+      if (routeShown && eclipseEvent && hud.getEclipseVisible()) hud.setEclipseVisible(false);
+      routeShown = true;
 
       if (origin && dest) {
         currentGeodesic = computeGeodesic(origin, dest);
@@ -207,7 +317,6 @@ export async function initApp(options = {}) {
       initialDest,
       document: doc,
       initialProjection: resolvedProjection,
-      onCollapseChange: () => updateViewportInsets(),
       onOriginSelect: (city) => {
         if (isSwapping) return;
         updateRoute(city, currentDest, true);
@@ -226,49 +335,123 @@ export async function initApp(options = {}) {
       onRecenter: () => {
         globe.recenter();
       },
+      onAlignNorth: () => {
+        if (typeof globe.alignNorth === 'function') globe.alignNorth();
+      },
+      onLayoutChange: () => updateViewportInsets(),
       onProjectionChange: (projectionType) => {
         globe.setProjectionType(projectionType);
+        if (syncCompass) syncCompass();
+        // [eclipse-overlay] While the eclipse has the stage, the new view faces its track too.
+        if (eclipseOverlay && eclipseEvent && eclipseOverlay.isVisible() && typeof globe.lookAt === 'function') {
+          globe.lookAt(ECLIPSE_VIEW.lng, ECLIPSE_VIEW.lat, false);
+        }
       },
       // [eclipse-overlay]
       ...(eclipseOverlay ? {
         eclipseToggle: {
           visible: eclipseOverlay.isVisible(),
-          onToggle: (visible) => eclipseOverlay.setVisible(visible),
-          getDescription: () => describeEclipse(eclipseOverlay.getSummary())
+          onToggle: (visible) => { eclipseSwitchUsed = true; stageEclipse(visible); },
+          closeSwitchesOff: eclipseEvent, // the card is the event's only control, with or without its data
+          getDescription: () => describeEclipse(eclipseOverlay.getSummary()),
+          // Read when the card opens, by which time the dataset has loaded.
+          get scrubber() { return eclipseScrubber(); }
         }
       } : {})
     });
 
+    syncCompass = () => {
+      if (typeof hud.setCompass === 'function' && typeof globe.getRoll === 'function') hud.setCompass(globe.getRoll());
+    };
+    syncCompass();
+
+    // The globe is framed in the space the caption and controls leave free:
+    // to the right of the caption on desktop, between the control row and the
+    // caption on a phone.
+    // Same condition as the stacked layout in style.css: phones, and tablets held upright.
+    const STACKED_LAYOUT = '(max-width: 639px), (max-width: 1023px) and (orientation: portrait)';
+    // On a phone the legend is the last thing on the screen. With long city names
+    // and the eclipse line above it, it can be pushed off the bottom: then it is
+    // not shown, and it comes back when there is room again.
+    function fitLegend() {
+      const legend = hud.legendElement;
+      if (!legend || !legend.classList || typeof legend.getBoundingClientRect !== 'function') return;
+      if (typeof window === 'undefined') return;
+      legend.classList.remove('is-crowded');
+      if (legend.getBoundingClientRect().bottom > window.innerHeight) legend.classList.add('is-crowded');
+    }
     function updateViewportInsets() {
       if (typeof globe.setViewportInsets !== 'function') return;
-      const isMobile = typeof window !== 'undefined' && window.innerWidth < 640;
+      const isMobile = typeof window !== 'undefined' && (typeof window.matchMedia === 'function'
+        ? window.matchMedia(STACKED_LAYOUT).matches : window.innerWidth < 640);
       const panel = hud.hudElement;
-      const hidden = hud.getIsCollapsed();
-      globe.setViewportInsets({
-        left: !isMobile && !hidden ? (panel.offsetLeft || 0) + (panel.offsetWidth || 0) + 24 : 0,
-        top: 80,
-        bottom: isMobile && !hidden ? (panel.offsetHeight || 0) + 12 : 0
+      const searching = panel.classList && panel.classList.contains('is-searching');
+      if (isMobile && searching) return; // the search sheet covers the globe; keep its framing
+      fitLegend();
+      const controls = hud.projToggle;
+      const controlsBottom = controls ? (controls.offsetTop || 0) + (controls.offsetHeight || 0) : 0;
+      const extra = typeof hud.getBottomInset === 'function' ? hud.getBottomInset() : 0; // [eclipse-overlay]
+      // On a phone the legend line sits under the caption and takes room too.
+      const legend = hud.legendElement;
+      const legendHeight = legend && legend.offsetHeight ? legend.offsetHeight + 12 : 0;
+      globe.setViewportInsets(isMobile ? {
+        top: controlsBottom + 4,
+        bottom: (panel.offsetHeight || 0) + 20 + extra + legendHeight
+      } : {
+        left: (panel.offsetLeft || 0) + (panel.offsetWidth || 0) + 24,
+        top: Math.max(0, controlsBottom - 24),
+        bottom: extra
       });
     }
+
+    // [eclipse-overlay] The switch can be pressed before the eclipse data has
+    // arrived, and the card then opens without its time slider. When the data
+    // comes in, the open card is drawn again with the slider, and the sweep
+    // that could not start at the press starts now.
+    refreshEclipseCard = () => {
+      if (pendingEclipseOpen) {
+        const open = pendingEclipseOpen;
+        pendingEclipseOpen = null; // opening changes the overlay, which calls back here
+        if (!open()) pendingEclipseOpen = open;
+      }
+      if (!eclipseEvent || !eclipseOverlay || hud.eclipseRange) return;
+      if (typeof hud.isEclipseCardVisible !== 'function' || !hud.isEclipseCardVisible()) return;
+      if (!eclipseOverlay.isLoaded() || !eclipseOverlay.hasShadow()) return;
+      hud.showEclipseCard();
+      const range = eclipseOverlay.getTimeRange();
+      if (range && hud.getEclipseVisible() && !reducedMotion()) {
+        eclipseOverlay.setTime(range.start);
+        hud.setEclipseTime(range.start);
+        startEclipsePlay();
+      }
+    };
 
     const panelObserver = typeof ResizeObserver !== 'undefined'
       ? new ResizeObserver(() => updateViewportInsets()) : null;
     if (panelObserver) panelObserver.observe(hud.hudElement);
 
-    // Tap on globe canvas outside HUD collapses the sheet on mobile to reveal full globe
-    const onGlobeTap = () => {
-      const isMobile = typeof window !== 'undefined' && window.innerWidth < 640;
-      if (isMobile && !hud.getIsCollapsed()) {
-        hud.collapse();
-      }
-    };
-
-    if (globeContainer && typeof globeContainer.addEventListener === 'function') {
-      globeContainer.addEventListener('click', onGlobeTap);
+    // Canvas labels use the web fonts; redraw once they have loaded.
+    if (doc && doc.fonts && typeof doc.fonts.load === 'function') {
+      Promise.all([
+        doc.fonts.load('23px "Instrument Serif"'),
+        doc.fonts.load('500 12.5px "Plus Jakarta Sans"')
+      ]).then(() => (typeof globe.refreshFonts === 'function' ? globe.refreshFonts() : globe.render())).catch(() => {});
     }
 
     // 6. Perform initial route computation and animation
     updateRoute(initialOrigin, initialDest, false);
+
+    // [eclipse-overlay] ?eclipse=1 opens on the event, once its data is in.
+    if (eclipseOverlay && eclipseOverlay.isVisible() && eclipseEvent) {
+      const open = () => {
+        if (eclipseSwitchUsed) return true; // switched off (or off and on again) while the data was on its way
+        if (!eclipseOverlay.isLoaded()) return false;
+        stageEclipse(true, false);
+        hud.showEclipseCard();
+        return true;
+      };
+      if (!open()) pendingEclipseOpen = open;
+    }
 
     // 7. Window resize handler
     const onResize = () => {
@@ -312,10 +495,8 @@ export async function initApp(options = {}) {
         if (typeof window !== 'undefined') {
           window.removeEventListener('resize', onResize);
         }
-        if (globeContainer && typeof globeContainer.removeEventListener === 'function') {
-          globeContainer.removeEventListener('click', onGlobeTap);
-        }
         if (panelObserver) panelObserver.disconnect();
+        if (eclipseOverlay) stopEclipsePlay(); // [eclipse-overlay]
         globe.destroy();
         hud.destroy();
       }

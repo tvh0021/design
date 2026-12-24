@@ -4,6 +4,7 @@
 
 use super::data::{self, Window};
 use super::html::{self, Page};
+use crate::value::Detail;
 use anyhow::Result;
 use chrono::{Local, Offset, TimeZone};
 use rusqlite::Connection;
@@ -46,6 +47,14 @@ pub fn date_label(ms: i64, tz: &impl TimeZone) -> String {
         .unwrap_or_default()
 }
 
+/// "May 2026" in `tz`.
+pub fn month_label(ms: i64, tz: &impl TimeZone) -> String {
+    tz.timestamp_millis_opt(ms)
+        .single()
+        .map(|t| t.fixed_offset().format("%b %Y").to_string())
+        .unwrap_or_default()
+}
+
 /// "UTC-04:00" for the zone's offset at `ms`.
 pub fn tz_label(ms: i64, tz: &impl TimeZone) -> String {
     let Some(t) = tz.timestamp_millis_opt(ms).single() else {
@@ -69,7 +78,15 @@ pub fn load_page(
     rates_fetched_at: Option<String>,
 ) -> Result<Page> {
     let subscriptions = crate::config::load()?.subscriptions;
-    load_page_with(conn, params, &subscriptions, now_ms, tz, rates_fetched_at)
+    load_page_with(
+        conn,
+        params,
+        &subscriptions,
+        now_ms,
+        tz,
+        rates_fetched_at,
+        Detail::Exact,
+    )
 }
 
 /// Load a dashboard page with explicit subscriptions (used by
@@ -81,21 +98,30 @@ pub(crate) fn load_page_with(
     now_ms: i64,
     tz: &impl TimeZone,
     rates_fetched_at: Option<String>,
+    detail: Detail,
 ) -> Result<Page> {
     let started = std::time::Instant::now();
     let window = params.window.unwrap_or(Window::FourWeeks);
-    let since = window.since_ms(now_ms);
+    let since = window.since(now_ms, tz);
     let facts = data::store_facts(conn)?;
-    let heatmap = data::heatmap(conn, since, params.tool, tz)?;
+    let heatmap = data::heatmap_scaled(conn, window, now_ms, facts.first_ts_ms, params.tool, tz)?;
     let totals = data::totals(conn, since, params.tool)?;
     let models = data::model_matrix(conn, since, params.tool)?;
     let agents = crate::agents::agents_report_for(conn, since, params.tool, now_ms)?;
-    let agent_months = crate::agents::month_shares(conn, params.tool, now_ms, tz)?;
+    let agent_months = crate::agents::month_shares(conn, params.tool, now_ms, tz, detail)?;
     let projects = data::projects(conn, since, params.tool, now_ms)?;
     let sessions = data::session_lists(conn, since, params.tool)?;
-    let spend = data::spend(conn, window, now_ms, params.tool, tz)?;
+    let spend = data::spend(conn, window, now_ms, params.tool, tz, detail)?;
+    // Twelve whole weeks ending now: the headline sparkline, and the cost
+    // chart of the one-week window, which would otherwise be a single column.
+    let spend_context = data::spend(conn, Window::TwelveWeeks, now_ms, params.tool, tz, detail)?;
+    let multiple = if window == Window::FourWeeks {
+        subscription_multiple(conn, subscriptions, params.tool, now_ms, tz, detail)?
+    } else {
+        None
+    };
     let tools = params.tool.map_or(data::TOOLS.to_vec(), |t| vec![t]);
-    let limit_bands = crate::value::limit_bands(conn, &tools, subscriptions, since, now_ms, tz)?;
+    let limit_bands = crate::value::limit_bands(conn, &tools, subscriptions, since, now_ms, tz, detail)?;
     Ok(Page {
         audience: html::Audience::Private,
         window,
@@ -104,7 +130,7 @@ pub(crate) fn load_page_with(
         tz_label: tz_label(now_ms, tz),
         first_label: facts.first_ts_ms.map(|t| date_label(t, tz)),
         facts,
-        heatmap,
+        heatmap: Some(heatmap),
         totals,
         models,
         agents,
@@ -113,9 +139,44 @@ pub(crate) fn load_page_with(
         sessions,
         spend_totals: spend.totals(),
         spend,
+        spend_context,
+        multiple,
         limit_bands,
         rates_fetched_at,
         load_ms: started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+/// API value over plan list price at the value page's pace, for one tool or
+/// all of them. The pace covers the last four weeks, so only the four-week
+/// window shows it. `None` when no plan has both a price and priced usage.
+fn subscription_multiple(
+    conn: &Connection,
+    subscriptions: &std::collections::BTreeMap<String, Vec<crate::value::Plan>>,
+    tool: Option<&str>,
+    now_ms: i64,
+    tz: &impl TimeZone,
+    detail: Detail,
+) -> Result<Option<f64>> {
+    let rates = crate::rates::load(
+        &crate::paths::config_dir()?.join("rates.json"),
+        true,
+        now_ms,
+        || anyhow::bail!("serve never fetches rates"),
+    );
+    let report =
+        crate::value::report_at(conn, subscriptions, Some(&rates.file), now_ms, tz, detail)?;
+    if report.pace_days != 28 {
+        return Ok(None);
+    }
+    Ok(match tool {
+        None => report.combined.pace_multiple,
+        Some(t) => report
+            .tools
+            .iter()
+            .find(|v| v.tool == t)
+            .and_then(crate::value::paced)
+            .and_then(|p| p.multiple),
     })
 }
 
@@ -127,7 +188,14 @@ pub fn load_value_page(
     rates_fetched_at: Option<String>,
 ) -> Result<super::value_html::ValuePage> {
     let subscriptions = crate::config::load()?.subscriptions;
-    load_value_page_with(conn, &subscriptions, now_ms, tz, rates_fetched_at)
+    load_value_page_with(
+        conn,
+        &subscriptions,
+        now_ms,
+        tz,
+        rates_fetched_at,
+        Detail::Exact,
+    )
 }
 
 /// Load the subscription value page with explicit subscriptions (used by
@@ -139,6 +207,7 @@ pub(crate) fn load_value_page_with(
     now_ms: i64,
     tz: &impl TimeZone,
     rates_fetched_at: Option<String>,
+    detail: Detail,
 ) -> Result<super::value_html::ValuePage> {
     let started = std::time::Instant::now();
     // The page never fetches: it reprices from the rates file as it stands.
@@ -148,7 +217,8 @@ pub(crate) fn load_value_page_with(
         now_ms,
         || anyhow::bail!("serve never fetches rates"),
     );
-    let report = crate::value::report(conn, subscriptions, Some(&rates.file), now_ms, tz)?;
+    let report =
+        crate::value::report_at(conn, subscriptions, Some(&rates.file), now_ms, tz, detail)?;
     let run_labels = report
         .tools
         .iter()
@@ -270,7 +340,11 @@ mod tests {
         let html = render_dashboard(&store.conn, "window=all", now, None).unwrap();
         assert_eq!(html.matches("<td class=\"c\"").count(), 7 * 24);
         assert!(html.contains("<tr class=\"total\"><th scope=\"row\">Total</th><td>3</td><td>600</td><td>6,000</td><td>0</td><td>220</td><td>$1.75*</td></tr>"));
-        assert!(html.contains("tokens in 1 requests, est. $0.25\""));
+        assert!(html.contains("tokens in 1 requests, est. $0.25; "));
+        // Continuous colour on a stated square-root scale, with numbers.
+        assert!(html.contains("background:color-mix(in oklab,var(--bar) "));
+        assert!(html.contains("Tokens per week in one slot, square-root scale"));
+        assert!(!html.contains("data-level"));
         assert!(html.contains("query summary</code>"));
         // The filter narrows the ledger and recolours the ramp.
         let html = render_dashboard(&store.conn, "window=all&tool=codex", now, None).unwrap();
@@ -338,7 +412,8 @@ mod tests {
         assert!(html.contains("<th scope=\"col\">data-analysis</th>"));
         assert!(html.contains("<th scope=\"col\">unlabelled</th>"));
         assert!(html.contains("<code>query summary --group-by label</code>"));
-        assert!(html.contains("<td>12</td></tr></tbody></table></div><p class=\"legend\""));
+        assert!(html.contains("<td>12</td></tr></tbody></table></div></details>"));
+        assert!(html.contains("<table class=\"mix\">"));
         assert!(html.contains("<span class=\"untitled\">unknown model</span>"));
         // Agents: coverage sentences for each tool, the unlinked subagent.
         assert!(html.contains("<code>query agents</code>"));
@@ -348,7 +423,7 @@ mod tests {
         // Projects: folder name with the full path in a title; tool mix.
         assert!(html.contains("<span title=\"/home/demo/alpha\">alpha</span>"));
         assert!(html.contains("no known directory"));
-        assert!(html.contains("role=\"img\" aria-label=\"claude-code 86 %, antigravity 14 %"));
+        assert!(html.contains("Share of requests: claude-code 86%, antigravity 14%\""));
         // Sessions: titles from sessions.title, both lists.
         assert!(html.contains("Longest, by active time"));
         assert!(html.contains("Costliest, by estimated cost"));

@@ -108,16 +108,22 @@ fn assert_redacted_with_allowlist(
         }
         for link in body.split("href=\"").skip(1) {
             let target = link.split('"').next().unwrap();
+            // "../" is the one link out of the export: back to the site's
+            // Projects page, one folder above where the snapshot is served.
             assert!(
-                allowlist.values().any(|url| html::esc(url) == target)
+                target == "../"
+                    || allowlist.values().any(|url| html::esc(url) == target)
                     || out.join(target).is_file(),
                 "link has no output file or allowlist entry"
             );
         }
         assert!(body.contains(html::CSS));
-        // The value page has no activity map, so it carries no script.
-        let is_value = file.file_name().unwrap() == snapshot::VALUE_FILENAME;
-        assert_eq!(body.contains(html::JS), !is_value);
+        // Both pages carry the shared enhancement script (theme choice, place
+        // keeping, table sort). The activity map's script and styles are
+        // private and never exported.
+        assert!(body.contains(html::JS));
+        assert!(!body.contains(html::ACTIVITY_JS));
+        assert!(!body.contains(html::ACTIVITY_CSS));
     }
 }
 
@@ -152,13 +158,12 @@ fn fixture_snapshot_is_redacted_offline_and_linked() {
             assert!(body.contains("<section id=\"value\""));
             continue;
         }
-        for panel in [
-            "activity", "models", "agents", "projects", "spend", "limits",
-        ] {
+        for panel in ["models", "agents", "projects", "spend", "limits"] {
             assert!(body.contains(&format!("<section id=\"{panel}\"")));
         }
-        // Public pages fold these three into the spend section.
-        for panel in ["totals", "sessions", "cache"] {
+        // Public pages fold totals, sessions and cache into the spend section
+        // and never carry the weekday-by-hour activity map.
+        for panel in ["activity", "totals", "sessions", "cache"] {
             assert!(!body.contains(&format!("<section id=\"{panel}\"")));
         }
     }
@@ -171,6 +176,71 @@ fn fixture_snapshot_is_redacted_offline_and_linked() {
             .unwrap(),
         1.98
     );
+}
+
+/// Owner's rule: the public snapshot holds nothing that resolves usage by
+/// hour of day, by weekday, or by single day. The finest step is one week.
+#[test]
+fn snapshot_holds_no_activity_map_hours_weekdays_or_daily_series() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("usage.db");
+    let store = fixture_store(&db);
+    // Limit readings on three consecutive days, for the limits section.
+    let t0 = 1_792_300_000_000i64;
+    let hour = 3_600_000i64;
+    let mut sql = String::from("INSERT INTO sources (id, tool, path) VALUES (9, 'codex', '/home/demo/log');");
+    for day in 0..3 {
+        for (step, pct) in [(0, 2.0), (1, 40.0), (2, 100.0)] {
+            let ts = t0 + day * 24 * hour + step * hour;
+            sql.push_str(&format!(
+                "INSERT INTO limit_samples (source_id, tool, session_id, ts_ms, window, used_percent, resets_at_ms, kind) VALUES (9, 'codex', 'fixture-limit', {ts}, 'session', {pct}, {}, 'reading');",
+                t0 + day * 24 * hour + 5 * hour
+            ));
+        }
+    }
+    store.conn.execute_batch(&sql).unwrap();
+    drop(store);
+    let out = tmp.path().join("out");
+    export(&db, &out, None);
+    let mut pages = 0;
+    for entry in std::fs::read_dir(&out).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let page = std::fs::read_to_string(&path).unwrap();
+        pages += 1;
+        assert_eq!(
+            usage_habit_report::privacy::habit_findings(&page),
+            [""; 0],
+            "{name}"
+        );
+        for gone in [
+            "<section id=\"activity\"",
+            "id=\"map\"",
+            "id=\"readout\"",
+            "data-readout",
+            "table.map",
+            "Peak slot",
+            "busiest hour",
+            "Runs averaged",
+            "local time",
+        ] {
+            assert!(!page.contains(gone), "{name} holds {gone}");
+        }
+        for weekday in ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"] {
+            assert!(
+                !contains_whole_word(&body_text(&page), weekday),
+                "{name} holds a weekday"
+            );
+        }
+        assert!(page.contains("<html lang=\"en\" data-theme=\"dark\">"));
+        assert!(page.contains("<a class=\"back\" href=\"../\">"));
+    }
+    assert_eq!(pages, 17);
+    // The private page of the same store does hold them: the check can see.
+    let conn = Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let private = usage_habit_report::serve::routes::render_dashboard(&conn, "window=all", t0 + 30 * 24 * hour, None).unwrap();
+    let found = usage_habit_report::privacy::habit_findings(&private);
+    assert!(found.contains(&"activity map") && found.contains(&"hour-of-day label"));
 }
 
 #[test]
@@ -214,6 +284,84 @@ fn plan_labels_and_accounts_stay_off_the_public_value_page() {
     }
 }
 
+/// Every wording that would give away a single day, in one export: the
+/// store's first day, plan dates, a partial month's length, and labels past
+/// the alphabet.
+#[test]
+fn months_replace_exact_days_and_numbers_replace_letter_pairs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("usage.db");
+    let store = Store::open(&db).unwrap();
+    // 100 projects in falling cost order, one request each, six hours apart
+    // from 19 Oct 2026. The last one is recent, and Antigravity used it too:
+    // eight days back, so it lies in a whole week the export has closed.
+    store
+        .conn
+        .execute_batch(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM n WHERE i < 100)
+             INSERT INTO sessions (tool, session_id, project)
+               SELECT 'codex', 'fixture-session-' || i, '/home/demo/fixture-folder-' || i FROM n;
+             INSERT INTO requests (tool, request_key, session_id, ts_ms, canonical_model, input_tokens, output_tokens, cost_usd)
+               SELECT 'codex', 'fixture-key-' || rowid, session_id, 1792400000000 + rowid * 86400000 / 4,
+                      'synthetic-model', 100, 50, 1000.0 - rowid FROM sessions;
+             UPDATE requests SET ts_ms = CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 8 * 86400000
+               WHERE session_id = 'fixture-session-100';
+             INSERT INTO sessions (tool, session_id, project) VALUES
+               ('antigravity', 'fixture-last', '/home/demo/fixture-folder-100');
+             INSERT INTO requests (tool, request_key, session_id, ts_ms, canonical_model, input_tokens, output_tokens, cost_usd) VALUES
+               ('antigravity', 'fixture-last-key', 'fixture-last', CAST(strftime('%s', 'now') AS INTEGER) * 1000 - 8 * 86400000, 'synthetic-model', 1, 1, 0.5);",
+        )
+        .unwrap();
+    let config = tmp.path().join("config.toml");
+    std::fs::write(
+        &config,
+        "[subscriptions]\n\
+         codex = 20 \"Plan A\" until=2026-11-09\n\
+         codex = 30 \"Plan B\" from=2026-11-10 until=2026-12-08\n\
+         codex = 40 \"Plan C\" from=2026-11-03 until=2026-11-30\n\
+         codex = 50 \"Plan D\" from=2026-11-16 until=2099-06-30\n\
+         codex = 60 \"Plan E\" from=2099-07-01\n",
+    )
+    .unwrap();
+    let out = tmp.path().join("out");
+    export_with_config(&db, &out, None, Some(&config));
+    assert_redacted(&store.conn, &out, &BTreeSet::new());
+
+    let index = std::fs::read_to_string(out.join("index-all.html")).unwrap();
+    assert!(index.contains(" requests since Oct 2026. The figures"));
+    assert!(contains_whole_word(&index, "project A"));
+    // The cheapest project is the only one Antigravity touched.
+    let last = std::fs::read_to_string(out.join("index-all-antigravity.html")).unwrap();
+    assert!(last.contains("project 100"));
+    assert!(!last.contains("project CV"));
+
+    let value = std::fs::read_to_string(out.join(snapshot::VALUE_FILENAME)).unwrap();
+    // Plans print as they are counted, in whole months: Plan A hands over
+    // within November, so it reads as ending with October.
+    for words in [
+        "&middot; until Oct 2026<",
+        "&middot; Nov 2026 to Dec 2026<",
+        "&middot; in Nov 2026<",
+        "&middot; from Nov 2026<",
+        "Oct 2026 (partial)",
+    ] {
+        assert!(value.contains(words), "missing: {words}");
+    }
+    // The export shows the plans as they stood when its last week closed: an
+    // end still to come is not printed, and a plan still to start is absent.
+    for gone in [
+        "9 Nov 2026",
+        "10 Nov 2026",
+        "8 Dec 2026",
+        "16 Nov 2026",
+        ">Days<",
+        "2099",
+        "Plan E",
+    ] {
+        assert!(!value.contains(gone), "still there: {gone}");
+    }
+}
+
 #[test]
 fn explicit_windows_write_index_and_only_link_to_their_five_files() {
     let tmp = tempfile::tempdir().unwrap();
@@ -225,9 +373,11 @@ fn explicit_windows_write_index_and_only_link_to_their_five_files() {
         assert_eq!(std::fs::read_dir(&out).unwrap().count(), 5);
         let body = std::fs::read_to_string(out.join("index.html")).unwrap();
         for link in body.split("href=\"").skip(1) {
-            assert!(out.join(link.split('"').next().unwrap()).is_file());
+            let target = link.split('"').next().unwrap();
+            assert!(target == "../" || out.join(target).is_file());
         }
-        assert!(body.contains("De-identified export. Generated "));
+        assert_eq!(body.matches("href=\"../\"").count(), 1);
+        assert!(body.contains("De-identified export with nothing finer than weekly totals, in whole weeks to "));
         assert!(!body.contains("usage.db"));
     }
 }
@@ -355,7 +505,7 @@ malformed setting
         2
     );
     assert!(body.contains("project C"));
-    assert!(body.contains("Linked projects are public on GitHub. Other project names are pseudonyms shared across this export. Tool shares are percentages of requests."));
+    assert!(body.contains("Linked projects are public on GitHub. Other project names are pseudonyms shared across this export. Hover a bar for each tool's cost and its share of requests."));
     assert!(!body.contains("title=\"/"));
     // Allowlisting a name must never exempt its private path.
     std::fs::write(

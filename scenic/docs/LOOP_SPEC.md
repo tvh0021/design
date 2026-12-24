@@ -1,6 +1,6 @@
 # Loop mode (Mode 2, "Drive-around"): specification
 
-Status: design, not implemented. Written 2026-11-11 against branch `scenic`.
+Status: implemented; this is the original design record. Written 2026-11-11 against branch `scenic`.
 Every formula and number below was run as a throwaway prototype on the real
 New York graph (629,681 nodes, 825,892 edges, 2,522 moments) unless section 13
 lists it as untested. The prototype scripts were deleted; this file is the

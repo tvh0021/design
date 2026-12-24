@@ -41,6 +41,13 @@ const BASE_FIELDS: &[&str] = &[
 /// Refresh `rates.json` when it is older than this.
 pub const MAX_AGE_MS: i64 = 7 * 24 * 3_600_000;
 
+/// Refresh it this early when a request names a model it has no price for:
+/// a model released since the last fetch should not wait out the week.
+pub const UNPRICED_AGE_MS: i64 = 24 * 3_600_000;
+
+/// How many `alias_of` links are followed from one entry.
+const ALIAS_HOPS: usize = 4;
+
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Filtered LiteLLM table as written by `rates update` and compiled in.
@@ -73,8 +80,21 @@ impl RatesFile {
         let all: Map<String, Value> =
             serde_json::from_str(raw).context("LiteLLM price table is not a JSON object")?;
         let mut models = BTreeMap::new();
-        for (key, entry) in all {
-            let Some(entry) = entry.as_object() else {
+        for (key, entry) in &all {
+            // An entry can be only a pointer to another (`{"alias_of":
+            // "gemini/gemini-helium"}` under `gemini/gemini-4-helium`): it
+            // takes the price of the entry it names.
+            let mut entry = entry.as_object();
+            for _ in 0..ALIAS_HOPS {
+                let Some(target) = entry
+                    .and_then(|e| e.get("alias_of"))
+                    .and_then(Value::as_str)
+                else {
+                    break;
+                };
+                entry = all.get(target).and_then(Value::as_object);
+            }
+            let Some(entry) = entry else {
                 continue;
             };
             let provider = entry.get("litellm_provider").and_then(Value::as_str);
@@ -95,7 +115,7 @@ impl RatesFile {
                 .map(|(f, v)| (f.clone(), v.clone()))
                 .collect();
             if Price::from_entry(&kept).is_some() {
-                models.insert(key, kept);
+                models.insert(key.clone(), kept);
             }
         }
         if models.is_empty() {
@@ -243,6 +263,46 @@ pub fn load(
     }
 }
 
+/// Rates for a command that prices requests, and the price step itself:
+/// every row when the rates were just fetched, otherwise rows without a cost
+/// (every row with `all`). When a request is then left naming a model with
+/// no price, and the file is more than `UNPRICED_AGE_MS` old, the rates are
+/// fetched once more and every row is priced again. `offline` never fetches.
+pub fn load_and_price(
+    conn: &mut Connection,
+    path: &Path,
+    offline: bool,
+    all: bool,
+    now_ms: i64,
+    fetch: impl Fn() -> Result<String>,
+) -> Result<(Rates, PriceStats)> {
+    let mut rates = load(path, offline, now_ms, &fetch);
+    let mut stats = price_requests(conn, &rates.file, all || rates.origin == Origin::Fetched)?;
+    // A file past `MAX_AGE_MS` has just been tried, and failed.
+    let due = rates.origin == Origin::File
+        && rates
+            .file
+            .fetched_at_ms()
+            .is_some_and(|t| (UNPRICED_AGE_MS..MAX_AGE_MS).contains(&(now_ms - t)));
+    if stats.unknown_models > 0 && !offline && due {
+        eprintln!(
+            "{} requests name a model with no price; refreshing model rates from LiteLLM…",
+            stats.unknown_models
+        );
+        match update(path, now_ms, &fetch) {
+            Ok(file) => {
+                stats = price_requests(conn, &file, true)?;
+                rates = Rates {
+                    file,
+                    origin: Origin::Fetched,
+                };
+            }
+            Err(e) => eprintln!("rate refresh failed ({e:#}); keeping {}", path.display()),
+        }
+    }
+    Ok((rates, stats))
+}
+
 /// One tier of a tiered price: rates that replace the base rates when the
 /// prompt is larger than `above` tokens.
 #[derive(Debug, Clone, PartialEq)]
@@ -359,6 +419,8 @@ pub struct PriceStats {
     pub priced: u64,
     /// Rows left with a null cost (no model, or no price for it).
     pub unpriced: u64,
+    /// Those of `unpriced` that name a model: the price list lacks it.
+    pub unknown_models: u64,
 }
 
 /// Fill `canonical_model` and `cost_usd`. With `all = false` only rows where
@@ -407,6 +469,9 @@ pub fn price_requests(conn: &mut Connection, rates: &RatesFile, all: bool) -> Re
                 stats.priced += 1;
             } else {
                 stats.unpriced += 1;
+                if model.is_some() {
+                    stats.unknown_models += 1;
+                }
             }
         }
     }
@@ -797,6 +862,82 @@ mod tests {
                 "{raw} not priced by snapshot"
             );
         }
+    }
+
+    /// LiteLLM lists some models only as a pointer to another entry.
+    #[test]
+    fn an_alias_entry_takes_the_price_it_points_to() {
+        let raw = serde_json::json!({
+            "gemini/gemini-helium": {
+                "litellm_provider": "gemini", "mode": "chat",
+                "input_cost_per_token": 1.5 * M, "output_cost_per_token": 7.5 * M,
+                "cache_read_input_token_cost": 0.075 * M
+            },
+            "gemini/gemini-4-helium": {"alias_of": "gemini/gemini-helium"},
+            "gemini/gemini-4-he": {"alias_of": "gemini/gemini-4-helium"},
+            // Not kept: the target is a re-hosted copy, missing, or itself.
+            "gemini/gemini-4-rehosted": {"alias_of": "bedrock/gemini-helium"},
+            "bedrock/gemini-helium": {
+                "litellm_provider": "bedrock", "mode": "chat",
+                "input_cost_per_token": 9.0 * M, "output_cost_per_token": 9.0 * M
+            },
+            "gemini/gemini-4-nowhere": {"alias_of": "gemini/gemini-gone"},
+            "gemini/gemini-4-loop": {"alias_of": "gemini/gemini-4-loop"}
+        })
+        .to_string();
+        let file = RatesFile::from_litellm(&raw, 0).unwrap();
+        let keys: Vec<&str> = file.models.keys().map(String::as_str).collect();
+        assert_eq!(
+            keys,
+            ["gemini/gemini-4-he", "gemini/gemini-4-helium", "gemini/gemini-helium"]
+        );
+        let found = file.lookup("gemini-4-helium");
+        assert_eq!(found.key.as_deref(), Some("gemini/gemini-4-helium"));
+        let price = found.price.unwrap();
+        assert!((price.input - 1.5 * M).abs() < 1e-15 && (price.output - 7.5 * M).abs() < 1e-15);
+    }
+
+    /// A model newer than the price list is looked up again after a day,
+    /// not after the week a stale list waits.
+    #[test]
+    fn a_request_with_no_price_refreshes_the_rates_after_a_day() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("rates.json");
+        let (hour, day) = (3_600_000, 86_400_000);
+        let never = || -> Result<String> { panic!("must not fetch") };
+        let mut store = crate::store::Store::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO sessions (tool, session_id) VALUES ('antigravity', 's');
+                 INSERT INTO requests (tool, request_key, session_id, ts_ms, model, input_tokens, output_tokens)
+                   VALUES ('antigravity', 'old', 's', 1, 'gemini-3.8-flash', 1000000, 0),
+                          ('antigravity', 'new', 's', 2, 'gemini-4-helium', 1000000, 0),
+                          ('antigravity', 'none', 's', 3, NULL, 5, 5);",
+            )
+            .unwrap();
+        let conn = &mut store.conn;
+        // The list on disk was fetched before the new model was listed.
+        let (r, stats) = load_and_price(conn, &path, false, false, 0, || Ok(litellm_sample())).unwrap();
+        assert_eq!(r.origin, Origin::Fetched);
+        assert_eq!((stats.priced, stats.unpriced, stats.unknown_models), (1, 2, 1));
+        // Within a day, or offline, it is not fetched again.
+        load_and_price(conn, &path, false, false, 23 * hour, never).unwrap();
+        load_and_price(conn, &path, true, false, 3 * day, never).unwrap();
+        // After a day it is, and every request is priced from the new list.
+        let newer = || {
+            let mut all: Map<String, Value> = serde_json::from_str(&litellm_sample()).unwrap();
+            all.insert(
+                "gemini/gemini-4-helium".into(),
+                serde_json::json!({"alias_of": "gemini/gemini-3.8-flash"}),
+            );
+            Ok(Value::Object(all).to_string())
+        };
+        let (r, stats) = load_and_price(conn, &path, false, false, 25 * hour, newer).unwrap();
+        assert_eq!(r.origin, Origin::Fetched);
+        assert_eq!((stats.rows, stats.priced, stats.unknown_models), (3, 2, 0));
+        // A request with no model at all is no reason to fetch.
+        load_and_price(conn, &path, false, false, 3 * day, never).unwrap();
     }
 
     #[test]
