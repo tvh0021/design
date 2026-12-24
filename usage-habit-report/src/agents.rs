@@ -555,6 +555,7 @@ pub fn month_shares(
     tool: Option<&str>,
     now_ms: i64,
     tz: &impl chrono::TimeZone,
+    detail: crate::value::Detail,
 ) -> Result<Vec<MonthShare>> {
     // Quarter-hour sums keep the row count small. Every zone offset in use is
     // a whole number of quarter hours, so none straddles a month boundary.
@@ -568,32 +569,28 @@ pub fn month_shares(
     while let Some(r) = rows.next()? {
         let (quarter, sub, tokens): (i64, i64, i64) = (r.get(0)?, r.get(1)?, r.get(2)?);
         let e = months
-            .entry(month_key(quarter * QUARTER_MS, tz))
+            .entry(detail.month_key(quarter * QUARTER_MS, tz))
             .or_default();
         e.1 += tokens;
         if sub != 0 {
             e.0 += tokens;
         }
     }
-    let now = month_key(now_ms, tz);
+    let now = detail.month_key(now_ms, tz);
+    // A month that has run its whole length is not partial.
+    let ended = detail
+        .month_bounds(&now, tz)
+        .is_some_and(|b| now_ms + 1 >= b.1);
     Ok(months
         .into_iter()
         .filter(|(_, (_, total))| *total > 0)
         .map(|(month, (subagent_tokens, total_tokens))| MonthShare {
-            partial: month == now,
+            partial: month == now && !ended,
             month,
             subagent_tokens,
             total_tokens,
         })
         .collect())
-}
-
-fn month_key(ms: i64, tz: &impl chrono::TimeZone) -> String {
-    use chrono::Datelike;
-    tz.timestamp_millis_opt(ms)
-        .single()
-        .map(|t| format!("{:04}-{:02}", t.year(), t.month()))
-        .unwrap_or_default()
 }
 
 /// Subagent summary of one top-level session (same figures and definitions as
@@ -872,7 +869,7 @@ mod tests {
         put_req(&s, "root", "r2", june, "big", None);
         put_req(&s, "a", "a1", june, "small", None);
         put_req(&s, "a", "a2", june + 1, "small", None);
-        let m = month_shares(&s.conn, None, june, &chrono::Utc).unwrap();
+        let m = month_shares(&s.conn, None, june, &chrono::Utc, crate::value::Detail::Exact).unwrap();
         assert_eq!(
             m,
             vec![
@@ -891,7 +888,7 @@ mod tests {
             ]
         );
         assert!(
-            month_shares(&s.conn, Some("claude-code"), june, &chrono::Utc)
+            month_shares(&s.conn, Some("claude-code"), june, &chrono::Utc, crate::value::Detail::Exact)
                 .unwrap()
                 .is_empty()
         );

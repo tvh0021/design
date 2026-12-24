@@ -2,57 +2,53 @@
 <html lang="en" data-mode="demo">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://basemap.nationalmap.gov; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https://tile.openstreetmap.org https://basemap.nationalmap.gov; connect-src 'self' https://rpi5.tail274a9b.ts.net; base-uri 'none'; form-action 'none'">
+<meta name="wanderers-live" content="https://rpi5.tail274a9b.ts.net">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="theme-color" content="#0d1922">
 <title>Maps for Wanderers: scenic drives across New York State</title>
-<link rel="icon" href="data:,">
+<meta name="description" content="Scenic drives across New York State.">
+<link rel="icon" href="static/favicon.svg" type="image/svg+xml">
 <!-- Leaflet 1.9.4, self-hosted (BSD-2-Clause, static/vendor/leaflet-1.9.4/LICENSE). Paths are relative
      so the page also works as the static demo under any folder (docs/PUBLISH.md). -->
 <link rel="stylesheet" href="static/vendor/leaflet-1.9.4/leaflet.css"
       integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY=">
-<!-- Spectral, self-hosted (SIL OFL 1.1, static/vendor/spectral/OFL.txt): the website's typeface. -->
-<link rel="preload" href="static/vendor/spectral/spectral-300.woff2" as="font" type="font/woff2" crossorigin>
+<!-- Instrument Serif and Plus Jakarta Sans, self-hosted (SIL OFL 1.1, OFL.txt beside each): the website's typefaces. -->
+<link rel="preload" href="static/vendor/instrument-serif/instrument-serif-400.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="static/vendor/plus-jakarta-sans/plus-jakarta-sans-400-600.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="static/app.css">
 <script src="static/vendor/leaflet-1.9.4/leaflet.js"
         integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo=" defer></script>
 <script src="static/app.js" defer></script>
 </head>
 <body>
-<!-- the website's navigation (tvh0021.github.io), scaled down; this page sits under Projects -->
+<!-- the website's navigation (tvh0021.github.io); this page sits under Projects -->
 <header class="site-nav"><nav aria-label="Primary">
   <a class="mark" href="https://tvh0021.github.io/">Trung Ha</a>
   <ul><li><a href="https://tvh0021.github.io/">Home</a></li><li><a href="https://tvh0021.github.io/research.html">Research</a></li><li><a href="https://tvh0021.github.io/cv.html">CV</a></li><li><a href="https://tvh0021.github.io/design/" aria-current="true">Projects</a></li><li><a href="https://tvh0021.github.io/contact.html">Contact</a></li></ul>
 </nav></header>
-<aside id="panel">
+<!-- On a wide screen #sheet is not a box: the panel, the map and the ribbon share the page's grid.
+     On a phone it is the bottom sheet that holds the ribbon and the panel over a full-height map. -->
+<div id="sheet">
+<button type="button" id="sheet-toggle" class="sheet-toggle" aria-expanded="false" aria-controls="panel"><span id="sheet-label">Show stops and links</span></button>
+<aside id="panel" aria-label="Drives">
   <header class="page-head">
-    <div>
-      <h1>Maps for Wanderers</h1>
-      <p class="kind">Scenic drives across New York State</p>
-    </div>
-    <div class="units" role="group" aria-label="Distance units">
-      <button type="button" id="u-mi" aria-pressed="true">mi</button><button type="button" id="u-km" aria-pressed="false">km</button>
-    </div>
+    <h1>Maps for Wanderers</h1>
+    <p class="kind">Scenic drives across New York State</p>
   </header>
 
-  <div id="demo-note" class="banner info" hidden>
-    Preset demo routes. The interactive planner runs locally; this page shows five A-to-B drives and 1-, 2-, and 3-hour Finger Lakes loops from Auburn. See the
-    <a href="https://github.com/tvh0021/design/tree/main/scenic" target="_blank" rel="noopener noreferrer">source on GitHub</a>.
+  <div class="segmented tabs" id="mode-tabs" role="tablist" aria-label="Kind of drive">
+    <button type="button" role="tab" class="tab" aria-selected="true" aria-controls="panel-ab" id="tab-ab">A to B</button><button type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-loop" id="tab-loop">Drive-around</button>
   </div>
 
-  <nav class="tabs" id="mode-tabs" role="tablist">
-    <button type="button" role="tab" class="tab active" aria-selected="true" aria-controls="panel-ab" id="tab-ab">A to B</button>
-    <button type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-loop" id="tab-loop">Drive-around</button>
-  </nav>
-
-  <section id="presets" hidden>
-    <h2 class="presets-head">Pick a drive</h2>
-    <ul id="preset-list" class="preset-list"></ul>
+  <section id="presets" role="tabpanel" aria-labelledby="tab-ab" hidden>
+    <ul id="preset-list" class="preset-list" aria-label="Drives"></ul>
   </section>
 
-  <div id="loading" class="banner info"><span class="spinner"></span> <span id="loading-text">Loading the road graph and scenery scores&hellip;</span></div>
+  <div id="loading" class="banner info" role="status" aria-live="polite"><span class="spinner"></span> <span id="loading-text">Loading the road graph and scenery scores (~1 s). You can already pick points on the map.</span></div>
 
-  <section class="points" id="panel-ab">
+  <section class="points" id="panel-ab" role="tabpanel" aria-labelledby="tab-ab">
     <form id="form-a" class="place" autocomplete="off">
       <div class="labelrow">
         <label for="q-a"><span class="pin pin-a">A</span> Start</label>
@@ -63,7 +59,7 @@
       </div>
       <div class="row">
         <input id="q-a" name="q" type="text" placeholder="Click the map, or type a place">
-        <button type="submit" class="small">Search</button>
+        <button type="submit" class="btn">Search</button>
       </div>
       <ul class="results" id="res-a" hidden></ul>
     </form>
@@ -76,19 +72,28 @@
       </div>
       <div class="row">
         <input id="q-b" name="q" type="text" placeholder="Click the map, or type a place">
-        <button type="submit" class="small">Search</button>
+        <button type="submit" class="btn">Search</button>
       </div>
       <ul class="results" id="res-b" hidden></ul>
     </form>
     <p class="hint" id="hint">Click the map to set the start, then the end. Drag the markers to adjust.</p>
     <div class="actions">
-      <button id="find" class="primary" disabled>Find routes</button>
-      <button id="swap" type="button" title="Swap start and end">Swap</button>
-      <button id="clear" type="button">Clear</button>
+      <button id="find" class="primary" disabled title="Shortcut: Cmd/Ctrl + Enter">Find routes</button>
+      <button id="swap" type="button" class="btn" title="Swap start and end">Swap</button>
+      <button id="clear" type="button" class="btn">Clear</button>
+    </div>
+    <div class="starter" id="empty-ab">
+      <p class="starter-copy">Compares the fastest route with scenic detours under +15%, +30%, and +50% extra time, then builds an editable Google Maps link.</p>
+      <div class="starter-row">
+        <span class="starter-label">Try an example:</span>
+        <button type="button" class="chip sample-ab" data-sample="finger-lakes">Rochester to Watkins Glen</button>
+        <button type="button" class="chip sample-ab" data-sample="catskills">Kingston to Oneonta</button>
+        <button type="button" class="chip sample-ab" data-sample="adirondacks">Lake George to Lake Placid</button>
+      </div>
     </div>
   </section>
 
-  <section class="points loop" id="panel-loop" hidden>
+  <section class="points loop" id="panel-loop" role="tabpanel" aria-labelledby="tab-loop" hidden>
     <div id="demo-loop-origin" class="demo-origin" hidden>
       <span class="pin pin-h">S</span>
       <span>Start and finish: <strong id="demo-loop-name"></strong></span>
@@ -103,7 +108,7 @@
       </div>
       <div class="row">
         <input id="q-h" name="q" type="text" placeholder="Click the map, or type a place">
-        <button type="submit" class="small">Search</button>
+        <button type="submit" class="btn">Search</button>
       </div>
       <ul class="results" id="res-h" hidden></ul>
     </form>
@@ -111,7 +116,7 @@
     <div id="budget" class="field">
       <div class="labelrow"><label for="min-custom">How long</label></div>
       <div class="budget-row">
-        <div class="seg" role="group" aria-label="Loop duration">
+        <div class="segmented" role="group" aria-label="Loop duration">
           <button type="button" data-min="60" aria-pressed="false">1 h</button><button type="button" data-min="120" aria-pressed="true">2 h</button><button type="button" data-min="180" aria-pressed="false">3 h</button>
         </div>
         <label class="custom-min"><input id="min-custom" type="number" min="30" max="360" step="5" placeholder="custom" aria-label="Custom minutes"><span>min</span></label>
@@ -120,7 +125,7 @@
 
     <div id="steer" class="field">
       <div class="labelrow"><span class="field-label">Which way</span></div>
-      <div class="seg seg-full" role="group" aria-label="Loop direction or place">
+      <div class="segmented seg-full" role="group" aria-label="Loop direction or place">
         <button type="button" id="steer-any" data-steer="any" aria-pressed="true">Any way</button><button type="button" id="steer-compass" data-steer="compass" aria-pressed="false">A direction</button><button type="button" id="steer-anchor" data-steer="anchor" aria-pressed="false">Past a place</button>
       </div>
       <div id="rose" class="rose" role="group" aria-label="Compass direction" hidden>
@@ -142,7 +147,7 @@
           </div>
           <div class="row">
             <input id="q-x" name="q" type="text" placeholder="Lake, bay, falls, town&hellip;">
-            <button type="submit" class="small">Search</button>
+            <button type="submit" class="btn">Search</button>
           </div>
           <ul class="results" id="res-x" hidden></ul>
         </form>
@@ -153,37 +158,52 @@
 
     <p class="hint" id="hint-loop">Click the map to set the start, or use From home.</p>
     <div class="actions">
-      <button id="find-loop" class="primary" type="button" disabled>Find loops</button>
-      <button id="clear-loop" type="button">Clear</button>
+      <button id="find-loop" class="primary" type="button" disabled title="Shortcut: Cmd/Ctrl + Enter">Find loops</button>
+      <button id="clear-loop" type="button" class="btn">Clear</button>
+    </div>
+    <div class="starter" id="empty-loop">
+      <p class="starter-copy">Finds up to three circular drives starting and ending at S without retracing the same road.</p>
+      <div class="starter-row">
+        <span class="starter-label">Try 2 h from:</span>
+        <button type="button" class="chip sample-loop" data-sample-loop="auburn">Auburn</button>
+        <button type="button" class="chip sample-loop" data-sample-loop="ithaca">Ithaca</button>
+        <button type="button" class="chip sample-loop" data-sample-loop="lake-placid">Lake Placid</button>
+      </div>
     </div>
   </section>
 
-  <div id="error" class="banner error" hidden></div>
-  <div id="busy" class="banner info" hidden><span class="spinner"></span> <span id="busy-text">Searching&hellip;</span></div>
+  <div id="error" class="banner error" role="alert" hidden></div>
+  <div id="busy" class="banner info" role="status" aria-live="polite" hidden><span class="spinner"></span> <span id="busy-text">Searching&hellip;</span></div>
 
   <section id="results" hidden>
-    <table id="routes">
-      <thead><tr><th id="route-head">Route</th><th class="num">min</th><th class="num" id="extra-head">extra min</th><th class="num" id="dist-head">mi</th><th class="num">scenic min</th></tr></thead>
-      <tbody></tbody>
-    </table>
-    <p class="caption" id="caption">Scenic min: drive time on roads scenier than the fastest route&rsquo;s average, weighted by how much scenier they are.</p>
-    <p class="details" id="details"></p>
-    <label class="toggle"><input type="checkbox" id="by-s" checked> Color the selected route by scenery</label>
-    <div id="legend" hidden></div>
+    <div id="routes" class="routes" role="radiogroup" aria-label="Route"></div>
     <div id="detail"></div>
   </section>
 
+  <div class="tools">
+    <div class="segmented units" role="group" aria-label="Distance units">
+      <button type="button" id="u-mi" aria-pressed="true">Miles</button><button type="button" id="u-km" aria-pressed="false">Kilometers</button>
+    </div>
+  </div>
+
   <footer class="foot">
-    Routes are suggestions from OpenStreetMap data and our own speed model.
-    Check the road and the weather before you drive.
-    <span id="demo-foot" hidden>Map tiles load from OpenStreetMap and the USGS. This page stores nothing about
-    you except your mi/km choice, kept in your own browser.</span>
-  </footer>
-  <footer class="site-foot">
-    <span>Trung Ha, PhD</span>
-    <a href="https://github.com/tvh0021/design/tree/main/scenic" target="_blank" rel="noopener noreferrer">Source</a>
+    <p id="demo-foot" hidden>These drives were computed ahead of time from OpenStreetMap data and the planner&rsquo;s own speed model, so check the road and the weather before you go; to plan your own, run the planner from its <a href="https://github.com/tvh0021/design/tree/main/scenic">source on GitHub</a>.</p>
+    <p id="live-foot">Routes come from OpenStreetMap data and the planner&rsquo;s own speed model, so check the road and the weather before you go.</p>
+    <p id="demo-privacy" hidden>Map tiles load from the USGS and OpenStreetMap. Your choice of miles or kilometers stays in this browser.</p>
   </footer>
 </aside>
-<main id="map" aria-label="Map"></main>
+
+<section id="ribbon" aria-label="Scenery along the drive" hidden>
+  <div class="ribbon-head">
+    <div class="ribbon-key" id="ribbon-key">
+      <div class="ramp-key"><span>Least scenic<span class="wide-only"> fifth of New York roads</span></span><i class="ramp" aria-hidden="true"></i><span>Most scenic</span></div>
+      <ul id="stop-key" class="stop-key"></ul>
+    </div>
+    <p id="ribbon-tip" class="ribbon-tip" hidden></p>
+  </div>
+  <div id="profile" class="profile" role="slider" tabindex="0" aria-label="Position along the drive"></div>
+</section>
+</div>
+<main id="map" aria-label="Map"><noscript><p class="banner noscript">This map needs JavaScript.</p></noscript></main>
 </body>
 </html>

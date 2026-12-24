@@ -2,30 +2,41 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <meta name="description" content="Interactive orthographic 3D geodesic flight visualizer and spherical telemetry engine.">
-  <meta name="theme-color" content="#070a13">
-  <title>Geodesic Flight Visualizer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="description" content="Pick two cities and see the shortest route between them on a globe and on a flat map.">
+  <meta name="theme-color" content="#0d1922">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <title>Geodesic flight visualizer</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Serif&amp;family=Plus+Jakarta+Sans:wght@400;500;600&amp;display=swap" rel="stylesheet">
   <link rel="stylesheet" href="src/style.css">
+  <!-- Fetched at once, not one after the other as each script asks for the next -->
+  <link rel="modulepreload" href="src/app.js">
+  <link rel="modulepreload" href="src/directory.js">
+  <link rel="modulepreload" href="src/geodesic.js">
+  <link rel="modulepreload" href="src/globe.js">
+  <link rel="modulepreload" href="src/lines.js">
+  <link rel="modulepreload" href="src/rotation.js">
+  <link rel="modulepreload" href="src/wind.js">
+  <link rel="modulepreload" href="src/hud.js">
+  <link rel="modulepreload" href="src/eclipse.js">
+  <link rel="preload" href="data/cities10k.json" as="fetch" crossorigin>
+  <link rel="preload" href="data/world-110m.json" as="fetch" crossorigin>
+  <link rel="preload" href="data/etopo.jpg" as="fetch" crossorigin>
   <script src="https://cdn.jsdelivr.net/npm/d3@7"></script>
   <script src="https://cdn.jsdelivr.net/npm/d3-geo-projection@4.0.0/dist/d3-geo-projection.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/topojson-client@3"></script>
 </head>
 <body>
-  <div id="app" class="app-container">
+  <main id="app" class="app-container">
     <div id="globe-container" class="globe-viewport"></div>
     <div id="hud-container"></div>
     <div id="loading-splash" class="loading-splash" role="status" aria-live="polite">
-      <div class="loading-content">
-        <div class="loading-spinner"></div>
-        <div class="loading-title">INITIALIZING GEODESIC ENGINE</div>
-        <div class="loading-subtitle">Loading global cities and topological boundaries...</div>
-      </div>
+      <p class="loading-title splash-text">Loading the globe</p>
+      <noscript><style>.loading-title { display: none; }</style><p class="splash-text">This map needs JavaScript. <a href="../">Back to Projects</a></p></noscript>
     </div>
-  </div>
+  </main>
   <script type="module" src="src/app.js"></script>
 </body>
 </html>

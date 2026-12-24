@@ -1,0 +1,132 @@
+/* Projects landing page. The tokens, type, navigation and footer are the main site's (tvh0021.github.io);
+   this file carries only the rules this page uses, so it does not depend on that site's stylesheet. */
+:root {
+  --mist: #90a8ba;
+  --ground: #0d1922;
+  --lifted: #152532;
+  --rule: #294052;
+  --ink: #eef3f6;
+  --cyan: #58b9d6;
+  /* Type scale. Every size on the site is one of these steps. */
+  --t-h1: clamp(4rem, 9vw, 8.25rem);        /* page titles */
+  --t-h2: clamp(2.5rem, 4.9vw, 4.5rem);     /* section titles, the big readout */
+  --t-h2s: clamp(2.2rem, 3.4vw, 3.1rem);    /* titles of rows and CV sections */
+  --t-h3: clamp(1.7rem, 2.3vw, 2.1rem);     /* sub-headings, the role line, the email address */
+  --t-d: 1.5rem;                            /* small serif: entry titles, picture captions, the name in the nav and footer */
+  --t-lead: clamp(1.15rem, 1.5vw, 1.32rem); /* opening paragraph of a page */
+  --t-lg: 1.125rem;                         /* the introduction and rows of links */
+  --t-body: 1.0625rem;                      /* running text */
+  --t-ui: .9375rem;                         /* navigation, buttons, captions, secondary text */
+  --t-sm: .875rem;                          /* tags, dates, chart keys */
+  --t-xs: .8125rem;                         /* axis ends and marks */
+  --t-2xs: .75rem;                          /* credits and the tightest phone labels */
+  --display: "Instrument Serif", "Iowan Old Style", Georgia, serif;
+  --body: "Plus Jakarta Sans", "Avenir Next", "Segoe UI", sans-serif;
+  --gutter: clamp(20px, 4.4vw, 72px);
+  --band: clamp(80px, 9vw, 136px);
+  --nav: 78px;
+}
+*, *::before, *::after { box-sizing: border-box; }
+html { background: var(--ground); color-scheme: dark; scroll-padding-top: 32px; -webkit-text-size-adjust: 100%; }
+body { margin: 0; background: var(--ground); color: var(--ink); font: 400 var(--t-body)/1.68 var(--body); -webkit-font-smoothing: antialiased; overflow-x: clip; }
+img, canvas, video, svg { display: block; max-width: 100%; }
+img { height: auto; }
+h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; padding: 0; }
+ul, ol { list-style: none; }
+h1, h2, h3 { font-family: var(--display); font-weight: 400; text-wrap: balance; }
+h1 { font-size: var(--t-h1); line-height: .92; letter-spacing: -.022em; }
+h2 { font-size: var(--t-h2); line-height: 1; letter-spacing: -.014em; }
+p { text-wrap: pretty; }
+a { color: inherit; text-decoration: underline; text-decoration-color: var(--cyan); text-decoration-thickness: 1px; text-underline-offset: .28em; }
+a:hover { color: var(--cyan); }
+:focus-visible { outline: 2px solid var(--cyan); outline-offset: 4px; border-radius: 2px; }
+.skip { position: absolute; z-index: 30; left: var(--gutter); top: 0; padding: .7em 1.1em; background: var(--ground); border: 1px solid var(--ink); font-weight: 500; text-decoration: none; transform: translateY(-110%); }
+.skip:focus { transform: translateY(12px); }
+main:focus { outline: none; }
+.wrap { width: 100%; max-width: 1440px; margin-inline: auto; padding-inline: var(--gutter); }
+.links { display: flex; flex-wrap: wrap; gap: .5rem 1.75rem; font-weight: 500; }
+.nav { position: relative; z-index: 20; }
+.nav .wrap { display: flex; align-items: baseline; justify-content: space-between; gap: 1rem 2rem; min-height: var(--nav); padding-block: 24px 0; }
+.nav a { text-decoration: none; }
+.nav .mark { font: 400 var(--t-d)/1 var(--display); }
+.nav ul { display: flex; flex-wrap: wrap; gap: .25rem 1.9rem; font-size: var(--t-ui); font-weight: 500; }
+.nav [aria-current] { text-decoration: underline; text-decoration-color: var(--cyan); text-decoration-thickness: 2px; text-underline-offset: .5em; }
+.lead { max-width: 56ch; font-size: var(--t-lead); line-height: 1.58; }
+
+/* Footer */
+.foot { margin-top: var(--band); border-top: 1px solid var(--rule); }
+.foot .wrap { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 1rem 2rem; padding-block: 32px; font-size: var(--t-ui); }
+.foot .name { font: 400 var(--t-d)/1 var(--display); }
+.foot ul { display: flex; gap: 6px; margin-left: auto; }
+.foot .mail { padding-block: 10px; }
+.foot li a { display: grid; place-items: center; width: 44px; height: 44px; }
+.foot svg { width: 21px; height: 21px; fill: currentColor; }
+
+@media (max-width: 900px) {
+  .nav .wrap { padding-block: 18px 0; flex-wrap: wrap; }
+  .nav ul { gap: 0 1.15rem; font-size: var(--t-sm); }
+  .nav li a { display: inline-block; padding-block: 7px; }
+}
+@media (max-width: 520px) {
+  :root { --t-body: 1rem; --t-lg: 1.0625rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; }
+}
+
+/* The projects */
+/* Three tools, each shown as itself: the globe stands free beside the heading, the charts sit straight on the page, the map is a plate */
+.projects { --gap: clamp(32px, 5vw, 80px); --head: clamp(320px, 30vw, 400px); }
+.projects-head { width: calc((100% - var(--gap)) * 5 / 12); height: var(--head); padding-top: clamp(32px, 4vw, 56px); }
+.projects-head .lead { margin-top: 1.75rem; }
+.projects-head .links { margin-top: 1.5rem; }
+.projects-head .links a { padding-block: 10px; }
+.work { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 24px var(--gap); align-items: end; text-decoration: none; }
+.work:hover { color: inherit; }
+.work:focus-visible { outline-offset: 10px; }
+.work + .work { margin-top: var(--band); }
+.work.flip { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
+.work h2 { font-size: var(--t-h2s); line-height: 1.04; text-decoration: underline; text-decoration-color: transparent; text-decoration-thickness: 1px; text-underline-offset: .2em; transition: text-decoration-color .2s; }
+.work:is(:hover, :focus-visible) h2 { text-decoration-color: var(--cyan); }
+.work p { margin-top: 14px; max-width: 44ch; color: #b9cad6; font-size: var(--t-body); line-height: 1.6; }
+.view { position: relative; order: 2; }
+.work.flip .view { order: 0; }
+.view > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
+.view .alt { opacity: 0; }
+.view.globe { aspect-ratio: 1; margin-top: calc(-1 * var(--head)); }
+.view.charts { aspect-ratio: 1400 / 1043; }
+.view.charts > img { object-position: 0 100%; }
+.view.map { aspect-ratio: 3 / 2; overflow: hidden; background: var(--lifted); }
+.view.map > img { object-fit: cover; }
+.view .credit { position: absolute; right: 0; bottom: 0; padding: .35em .75em; background: rgba(13,25,34,.86); font-size: var(--t-2xs); line-height: 1.4; }
+/* played once by projects.js: the route draws from Los Angeles to London and stays; the second picture of a pair shows for a while and gives way again */
+.view.run .arc { animation: route 4s cubic-bezier(.45, 0, .25, 1); }
+.view.run .alt { animation: trade 14s ease-in-out; }
+.view.map.run .alt { animation-duration: 16s; animation-delay: -3s; }
+@keyframes route {
+  0%, 19% { clip-path: polygon(0 0, .2% 0, 37.9% 100%, 0 100%); }
+  100% { clip-path: polygon(0 0, 63.3% 0, 101% 100%, 0 100%); }
+}
+@keyframes trade { 0%, 43% { opacity: 0; } 50%, 93% { opacity: 1; } 100% { opacity: 0; } }
+@media (max-width: 900px) {
+  .projects-head { width: auto; height: auto; padding-bottom: 8px; }
+  .work, .work.flip { grid-template-columns: minmax(0, 1fr); max-width: 640px; }
+  .work + .work { margin-top: 72px; }
+  .view, .work.flip .view { order: 0; }
+  .view.globe { margin-top: 0; }
+}
+@media (max-width: 520px) {
+  /* on a phone the credit would cover most of the map's lower edge, so it sits under the picture */
+  .view.map { overflow: visible; margin-bottom: 1.5rem; }
+  .view .credit { top: calc(100% + .4em); bottom: auto; padding: 0; background: none; color: var(--mist); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .view :is(.arc, .alt) { animation: none !important; }
+}
+
+/* The website's inner pages open on the same sky (style.css there, ".top-sky"). */
+main:has(> .top-sky) { position: relative; isolation: isolate; }
+.top-sky { position: absolute; z-index: -1; inset: -140px 0 auto; height: clamp(580px, calc(480px + 10.5vw), 638px); overflow: hidden; pointer-events: none; }
+.top-sky img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; object-position: 50% 34%; transform: scale(1.03); }
+.top-sky::after { content: ""; position: absolute; inset: 0; background: linear-gradient(rgba(13,25,34,.5), rgba(13,25,34,.28) 40%, rgba(13,25,34,.62) 74%, var(--ground)), linear-gradient(90deg, transparent 34%, rgba(13,25,34,.6) 60%); }
+@media (max-width: 600px) { .top-sky { height: 676px; } }

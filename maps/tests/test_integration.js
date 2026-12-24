@@ -436,11 +436,12 @@ test('index.html is valid standalone HTML5 with meta viewport', () => {
   assert.ok(html.includes('width=device-width'), 'Viewport must be responsive for mobile/iframe embedding');
 });
 
-test('index.html loads Inter with preconnects and all requested weights', () => {
+test('index.html loads the two site typefaces with preconnects', () => {
   const html = readFileSync(resolve(__dirname, '../index.html'), 'utf-8');
   assert.ok(html.includes('rel="preconnect" href="https://fonts.googleapis.com"'));
   assert.ok(html.includes('rel="preconnect" href="https://fonts.gstatic.com" crossorigin'));
-  assert.ok(html.includes('family=Inter:wght@400;500;600;700'));
+  assert.ok(html.includes('family=Instrument+Serif'));
+  assert.ok(html.includes('family=Plus+Jakarta+Sans:wght@400;500;600'));
 });
 
 test('index.html includes required external CDN scripts', () => {
@@ -602,16 +603,10 @@ test('Iconic Route 4: Madrid -> Wellington (Antipodal pair edge case)', () => {
 
   const result = computeGeodesic(madrid, wellington);
 
-  // Must detect antipodal singularity
-  assert.equal(result.isAntipodal, true, 'Madrid and Wellington must be detected as antipodal');
-
-  // Fallback polar routing midpoint at North Pole
-  assert.equal(result.sphericalMidpoint.lat, 90, 'Midpoint must route to North Pole (lat 90)');
-  assert.equal(result.sphericalMidpoint.lng, 0);
-
-  // Bearings heading North from Madrid and arriving from North into Wellington
-  assert.equal(result.initialBearingDeg, 0);
-  assert.equal(result.finalBearingDeg, 180);
+  // 178.6 degrees apart: nearly antipodal, but one shortest path exists and is used.
+  assert.equal(result.isAntipodal, false);
+  assert.equal(result.isNearAntipodal, true);
+  assert.ok(Math.abs(result.sphericalMidpoint.lat) < 80, 'Midpoint must be the real one, not the polar fallback');
 
   // Distance ~19,850 km
   assert.ok(result.distanceKm >= 19700 && result.distanceKm <= 20000, `Expected ~19,850 km, got ${result.distanceKm.toFixed(1)}`);
@@ -708,10 +703,10 @@ await runAsyncTest('initApp initializes application, dismisses splash, and rende
   // Verify HUD telemetry card values
   const hudElements = app.hud.getElements();
   assert.equal(hudElements.distanceKm.textContent, `${Math.round(geodesic.distanceKm).toLocaleString('en-US')} km`);
-  assert.equal(hudElements.distanceMiles.textContent, `${Math.round(geodesic.distanceMiles).toLocaleString('en-US')} mi`);
+  assert.equal(hudElements.distanceMiles.textContent, ` (${Math.round(geodesic.distanceMiles).toLocaleString('en-US')} mi)`);
   assert.ok(hudElements.durationEffective.textContent.includes('h '), 'Effective duration must be displayed');
-  assert.ok(hudElements.originCoord.textContent.includes('34.11° N'), 'Origin coordinates must be displayed');
-  assert.ok(hudElements.destCoord.textContent.includes('51.51° N'), 'Destination coordinates must be displayed');
+  assert.equal(hudElements.originBtn.textContent, 'Los Angeles');
+  assert.equal(hudElements.destBtn.textContent, 'London');
 
   assert.equal(origin.lng, -118.4068);
   assert.equal(dest.country, 'United Kingdom');
@@ -733,7 +728,7 @@ await runAsyncTest('initApp initializes application, dismisses splash, and rende
 
   // Telemetry updates when the route is reversed
   assert.ok(app.getGeodesic().prevailingWindAdjustmentHours > 0, 'Reversed westbound route must carry a headwind penalty');
-  assert.ok(hudElements.windBadge.textContent.includes('Headwind'), 'HUD should display headwind badge');
+  assert.ok(hudElements.windLine.textContent.includes('slower into the typical jet stream'), 'Caption should say the route is slower');
 
   // Verify Recenter button action
   let recentered = false;
@@ -770,9 +765,10 @@ await runAsyncTest('initApp initializes application, dismisses splash, and rende
   const wellington = app.directory.search('Wellington')[0];
   app.updateRoute(madrid, wellington, false);
 
-  assert.equal(app.getGeodesic().isAntipodal, true);
+  assert.equal(app.getGeodesic().isNearAntipodal, true);
   assert.equal(hudElements.antipodalBadge.style.display, 'block');
-  assert.ok(hudElements.antipodalBadge.textContent.includes(ANTIPODAL_CALLOUT_TEXT));
+  assert.ok(hudElements.antipodalBadge.textContent.includes('one shortest path'));
+  assert.ok(!hudElements.antipodalBadge.textContent.includes(ANTIPODAL_CALLOUT_TEXT));
 
   // Verify clean destruction
   app.destroy();
@@ -799,13 +795,10 @@ await runAsyncTest('Default fallbacks match dataset coordinates and mobile inset
     }
     app.hud.hudElement.offsetHeight = 400;
     app.updateRoute(app.getOrigin(), app.getDest(), false);
-    assert.deepEqual(app.globe.getProjection().translate(), [195, 256]);
+    // Phone: the caption sits at the bottom, so the globe is framed above it.
+    assert.deepEqual(app.globe.getProjection().translate(), [195, 214]);
     app.setProjection('robinson');
-    assert.deepEqual(app.globe.getProjection().translate(), [195, 256]);
-    app.hud.collapse();
-    assert.deepEqual(app.globe.getProjection().translate(), [195, 462]);
-    app.hud.expand();
-    assert.deepEqual(app.globe.getProjection().translate(), [195, 256]);
+    assert.deepEqual(app.globe.getProjection().translate(), [195, 214]);
   } finally {
     if (app) app.destroy();
     if (previousWindow === undefined) delete globalThis.window;

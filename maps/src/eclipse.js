@@ -14,9 +14,80 @@
  *   2. delete the "[eclipse-overlay]" blocks in app.js, globe.js, hud.js, style.css
  *   3. delete maps/tests/test_eclipse.js and its entry in package.json
  * `grep -rn "eclipse-overlay" maps/ package.json` lists every touch point.
+ *
+ * TRIAL (ADR 0008): with ECLIPSE_EVENT_TRIAL on, switching the overlay on is
+ * an event rather than a static layer: the camera turns to the track, the
+ * flight route dims, and the Moon's umbra sweeps along the track under a time
+ * scrubber. Set ECLIPSE_EVENT_TRIAL to false (or open the page with
+ * ?eclipse-event=0) to get the static track and description card back.
  */
 
+/** The one switch for the eclipse-as-event trial. false = static track, as before. */
+export const ECLIPSE_EVENT_TRIAL = true;
+
+/** Where the camera turns for the event: the track's middle, over Libya and Egypt. */
+export const ECLIPSE_VIEW = { lng: 25, lat: 28 };
+
+/** Resolves the trial switch, letting ?eclipse-event=0|1 override the constant. */
+export function eclipseEventEnabled(search = '') {
+  const match = /[?&]eclipse-event=([01])\b/.exec(String(search || ''));
+  return match ? match[1] === '1' : ECLIPSE_EVENT_TRIAL;
+}
+
+/** "10:06:38 UT" -> seconds after 00:00 UT (NaN if unparseable). */
+export function parseUt(text) {
+  const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(String(text || ''));
+  return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3] || 0) : NaN;
+}
+
+/** Seconds after midnight -> "13:07" (wraps past midnight). */
+export function formatClock(seconds) {
+  const total = ((Math.round(seconds / 60) % 1440) + 1440) % 1440;
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`;
+}
+
+/**
+ * The umbra at a given UT, interpolated between the 2-minute outlines in the
+ * dataset. Before the first and after the last outline (about three minutes at
+ * each end, while the shadow lies along the Earth's limb) the nearest outline
+ * is used, and `clamped` says so.
+ *
+ * @param {Array} frames  properties.frames of the "shadow" feature
+ * @param {number} ut     seconds after 00:00 UT
+ */
+export function shadowAt(frames, ut) {
+  if (!Array.isArray(frames) || !frames.length || !Number.isFinite(ut)) return null;
+  const first = frames[0];
+  const last = frames[frames.length - 1];
+  const t = Math.max(first.ut, Math.min(last.ut, ut));
+  let i = 0;
+  while (i < frames.length - 2 && frames[i + 1].ut <= t) i++;
+  const a = frames[i];
+  const b = frames[Math.min(i + 1, frames.length - 1)];
+  const f = b.ut > a.ut ? (t - a.ut) / (b.ut - a.ut) : 0;
+  const mix = (p, q) => {
+    let dLng = q[0] - p[0];
+    if (dLng > 180) dLng -= 360;
+    if (dLng < -180) dLng += 360;
+    return [p[0] + dLng * f, p[1] + (q[1] - p[1]) * f];
+  };
+  const near = f < 0.5 ? a : b;
+  return {
+    ut,
+    clamped: t !== ut,
+    centre: mix(a.centre, b.centre),
+    ring: a.ring.map((p, k) => mix(p, b.ring[k])),
+    durationSeconds: a.durationSeconds + (b.durationSeconds - a.durationSeconds) * f,
+    utcOffset: near.utcOffset,
+    zone: near.zone,
+    utc: formatClock(ut),
+    localTime: formatClock(ut + near.utcOffset * 3600)
+  };
+}
+
 const DEFAULT_URL = 'data/eclipse-2027-08-02.json';
+const LABEL_FONT = '600 10.5px "Plus Jakarta Sans", system-ui, sans-serif';
+const TITLE_FONT = '500 9.5px "Plus Jakarta Sans", system-ui, sans-serif';
 
 export const ECLIPSE_PALETTE = {
   totalFill: 'rgba(17, 24, 39, 0.55)',
@@ -28,7 +99,13 @@ export const ECLIPSE_PALETTE = {
   labelBg: 'rgba(7, 10, 19, 0.88)',
   labelBorder: 'rgba(253, 224, 71, 0.45)',
   labelText: '#fef3c7',
-  labelMuted: 'rgba(254, 243, 199, 0.7)'
+  labelMuted: 'rgba(254, 243, 199, 0.7)',
+  // Event trial: the band steps back so the moving shadow reads.
+  eventFill: 'rgba(9, 18, 25, 0.26)',
+  eventStroke: 'rgba(253, 224, 71, 0.6)',
+  umbra: 'rgba(3, 7, 12, 0.86)',
+  umbraSoft: 'rgba(3, 7, 12, 0.3)',
+  umbraRim: 'rgba(255, 236, 170, 0.85)'
 };
 
 /**
@@ -79,6 +156,9 @@ export function parseEclipseData(collection, d3) {
     total: normalizeWinding(byKind.total, d3),
     central: byKind.central || null,
     greatest: byKind.greatest || null,
+    // Umbra outlines for the event trial; absent in older datasets.
+    frames: (byKind.shadow && byKind.shadow.properties && Array.isArray(byKind.shadow.properties.frames))
+      ? byKind.shadow.properties.frames : null,
     markers
   };
 }
@@ -101,11 +181,31 @@ export function createEclipseOverlay(options = {}) {
   let visible = options.visible !== undefined ? !!options.visible : true;
   let layers = null;
   let loadError = null;
+  // Event trial state: when eventMode is on and the dataset has outlines, the
+  // umbra is drawn at `time` (seconds after 00:00 UT).
+  let eventMode = !!options.eventMode;
+  let time = NaN;
   const onChange = typeof options.onChange === 'function' ? options.onChange : () => {};
 
   function setData(collection) {
     layers = parseEclipseData(collection, d3);
+    if (!Number.isFinite(time)) {
+      const g = layers.greatest && layers.greatest.properties;
+      time = parseUt(g && g.utc);
+    }
     onChange();
+  }
+
+  /** Totality on the ground, first to last contact of the umbra, in UT seconds. */
+  function getTimeRange() {
+    if (!layers) return null;
+    const start = parseUt(layers.meta.totalityBegins);
+    const end = parseUt(layers.meta.totalityEnds);
+    return Number.isFinite(start) && Number.isFinite(end) ? { start, end } : null;
+  }
+
+  function getInstant(ut = time) {
+    return layers && layers.frames ? shadowAt(layers.frames, ut) : null;
   }
 
   if (options.data) {
@@ -176,7 +276,8 @@ export function createEclipseOverlay(options = {}) {
    * @param {object} [opts]   { labels: boolean } — allow the marker badges (still zoom-gated)
    */
   function draw(ctx, path, proj, opts = {}) {
-    if (!visible || !layers || !ctx || typeof path !== 'function') return;
+    if (!visible || !layers || !ctx || typeof path !== 'function') return [];
+    const staged = eventMode && !!layers.frames;
     const detail = detailLevel(proj);
     const showDots = detail !== 'none';
     const showLabels = detail === 'labels' && opts.labels !== false;
@@ -187,13 +288,15 @@ export function createEclipseOverlay(options = {}) {
     // Path of totality: darkened band with a bright glowing edge.
     ctx.beginPath();
     path(layers.total);
-    ctx.fillStyle = palette.totalFill;
+    ctx.fillStyle = staged ? palette.eventFill : palette.totalFill;
     ctx.fill();
-    ctx.strokeStyle = palette.totalGlow;
-    ctx.lineWidth = 4;
-    ctx.stroke();
-    ctx.strokeStyle = palette.totalStroke;
-    ctx.lineWidth = 1.25;
+    if (!staged) {
+      ctx.strokeStyle = palette.totalGlow;
+      ctx.lineWidth = 4;
+      ctx.stroke();
+    }
+    ctx.strokeStyle = staged ? palette.eventStroke : palette.totalStroke;
+    ctx.lineWidth = staged ? 0.9 : 1.25;
     ctx.stroke();
 
     // Central line.
@@ -205,6 +308,25 @@ export function createEclipseOverlay(options = {}) {
       ctx.setLineDash([6, 5]);
       ctx.stroke();
       ctx.setLineDash([]);
+    }
+
+    // Event trial: the umbra where it is at the scrubbed time.
+    if (staged) {
+      const now = shadowAt(layers.frames, time);
+      if (now) {
+        const ring = now.ring.concat([now.ring[0]]);
+        const umbra = normalizeWinding({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] } }, d3);
+        ctx.beginPath();
+        path(umbra);
+        ctx.strokeStyle = palette.umbraSoft;
+        ctx.lineWidth = 9;
+        ctx.stroke();
+        ctx.fillStyle = palette.umbra;
+        ctx.fill();
+        ctx.strokeStyle = palette.umbraRim;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+      }
     }
 
     // Markers: greatest eclipse first (it always gets its label), then the
@@ -238,17 +360,20 @@ export function createEclipseOverlay(options = {}) {
         const text = `${formatTotality(p.durationSeconds)} · ${p.localTime || ''}`.trim();
         const rect = badgeRect(ctx, x, y, text, greatest ? 'above' : (p.distanceKm > 0 ? 'below' : 'above'));
         if (!placed.some((r) => overlaps(r, rect))) {
-          drawBadge(ctx, rect, text, greatest ? 'Greatest eclipse' : null);
+          rect.title = greatest ? 'Greatest eclipse' : null;
+          drawBadge(ctx, rect, text, rect.title);
           placed.push(rect);
         }
       }
     }
 
     ctx.restore();
+    // The renderer keeps city labels clear of these.
+    return placed.map((r) => ({ x: r.x, y: r.title ? r.y - 14 : r.y, w: r.w, h: r.title ? r.h + 14 : r.h }));
   }
 
   function badgeRect(ctx, x, y, text, side) {
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
+    ctx.font = LABEL_FONT;
     const padX = 6;
     const h = 18;
     const w = (ctx.measureText ? ctx.measureText(text).width : text.length * 6) + padX * 2;
@@ -265,20 +390,19 @@ export function createEclipseOverlay(options = {}) {
   function drawBadge(ctx, rect, text, title) {
     const { x, y, w, h } = rect;
     ctx.beginPath();
-    if (typeof ctx.roundRect === 'function') ctx.roundRect(x, y, w, h, 4);
-    else ctx.rect(x, y, w, h);
+    ctx.rect(x, y, w, h);
     ctx.fillStyle = palette.labelBg;
     ctx.fill();
     ctx.strokeStyle = palette.labelBorder;
     ctx.lineWidth = 1;
     ctx.stroke();
-    ctx.font = '600 10px Inter, system-ui, sans-serif';
+    ctx.font = LABEL_FONT;
     ctx.fillStyle = palette.labelText;
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'center';
     ctx.fillText(text, x + w / 2, y + h / 2);
     if (title) {
-      ctx.font = '500 9px Inter, system-ui, sans-serif';
+      ctx.font = TITLE_FONT;
       ctx.fillStyle = palette.labelMuted;
       ctx.fillText(title, x + w / 2, y - 7);
     }
@@ -319,6 +443,14 @@ export function createEclipseOverlay(options = {}) {
     getLayers: () => layers,
     getSummary,
     getError: () => loadError,
+    // Event trial
+    hasShadow: () => !!(layers && layers.frames),
+    setEventMode: (on) => { if (!!on !== eventMode) { eventMode = !!on; onChange(); } },
+    isEventMode: () => eventMode,
+    getTimeRange,
+    getTime: () => time,
+    setTime: (ut) => { if (Number.isFinite(ut) && ut !== time) { time = ut; if (visible) onChange(); } },
+    getInstant,
     setData
   };
 }

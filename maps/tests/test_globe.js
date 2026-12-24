@@ -16,7 +16,17 @@ import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
 
-import { createGlobeRenderer, encodeLut16, getRobinsonFragmentSource, selectPlaceDots } from '../src/globe.js';
+import {
+  createGlobeRenderer, encodeLut16, getRobinsonFragmentSource, selectPlaceDots,
+  orthographicFitScale, turnDuration, unrollPoint, straightLineOnMap, buildRobinsonRows,
+  PLACE_LABELS_DESKTOP, PLACE_LABELS_PHONE, LABEL_CUTOFF_DEG, UNROLL_MS, needsUltra
+} from '../src/globe.js';
+import {
+  geoToVec, vecToGeo, eulerToMatrix, matrixToEuler, applyMatrix, angleBetweenEulers,
+  interpolateEulers, pointerToCameraVec, dragEuler, transposeMatrix
+} from '../src/rotation.js';
+import { prepareLines, traceGlobe, traceFlat } from '../src/lines.js';
+import { windTint, spawnStreak, streakIsWhole, streakCount, streakScale, createWindLayer, WIND_TINT, WIND_REACH_DEG } from '../src/wind.js';
 import { computeGeodesic } from '../src/geodesic.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -132,6 +142,9 @@ function createMockCanvas(width = 800, height = 600) {
     measureText: (text) => ({ width: text.length * 7 }),
     fillText: (text, x, y) => drawnElements.push({ type: 'fillText', text, x, y }),
     createRadialGradient: () => ({
+      addColorStop: () => {}
+    }),
+    createLinearGradient: () => ({
       addColorStop: () => {}
     })
   };
@@ -471,6 +484,44 @@ test('mouse drag and window mousemove alters projection rotation', () => {
   onWheel({ deltaY: 100, preventDefault: () => {} });
   assert.ok(controller.getScale() < initialScale * 1.15, 'Zoom out should decrease scale');
 
+  controller.destroy();
+});
+
+// 9b. A drag may roll the globe; it stays rolled until alignNorth()
+test('the globe keeps its roll after a drag and alignNorth() turns north back up', () => {
+  const { canvas } = createMockCanvas();
+  const container = createMockContainer(canvas);
+  let lastRotation = null;
+  const controller = createGlobeRenderer(container, null, {
+    canvas,
+    d3: createMockD3(),
+    topojson: createMockTopojson(),
+    width: 800,
+    height: 600,
+    initialRotation: [0, 0, 0],
+    onRotate: (rot) => { lastRotation = rot.slice(); }
+  });
+  assert.equal(typeof controller.alignNorth, 'function');
+  assert.equal(typeof controller.getRoll, 'function');
+  assert.equal(controller.getRoll(), 0, 'starts north up');
+
+  // An off-centre drag along the limb turns the globe about the line of sight.
+  canvas._getListeners().get('mousedown')[0]({ button: 0, clientX: 560, clientY: 180 });
+  globalThis.window._dispatch('mousemove', { clientX: 620, clientY: 300 });
+  globalThis.window._dispatch('mousemove', { clientX: 600, clientY: 420 });
+  const rolled = controller.getRoll();
+  assert.ok(Math.abs(rolled) > 1, `the drag rolls the globe (got ${rolled})`);
+  globalThis.window._dispatch('mouseup', {});
+  assert.ok(Math.abs(controller.getRoll() - rolled) < 1e-6, 'the roll is kept when the drag ends');
+  assert.ok(lastRotation && Math.abs(lastRotation[2] - rolled) < 1e-6, 'onRotate reports the resting orientation');
+
+  const before = controller.getRotation();
+  controller.alignNorth(false);
+  const after = controller.getRotation();
+  assert.equal(controller.getRoll(), 0, 'alignNorth() clears the roll');
+  assert.ok(Math.abs(after[0] - before[0]) < 1e-9 && Math.abs(after[1] - before[1]) < 1e-9,
+    'the centre of the view stays where it was');
+  assert.equal(lastRotation[2], 0, 'onRotate reports north up');
   controller.destroy();
 });
 
@@ -1018,6 +1069,417 @@ test('Neighborhood modes thin satellites of a larger city', () => {
   const flipped = selectPlaceDots(places, project, rect, { limit: 3, labelRect: twoSided });
   assert.deepEqual(flipped.map((d) => d.place.name), ['Metro', 'Far', 'Satellite']);
   assert.equal(flipped[2].labelRect.x1, 140 - 10);
+});
+
+// ---- Framing, camera turns and zoom reset ----
+
+test('orthographicFitScale keeps long routes at the whole-globe size and zooms short ones apart', () => {
+  const base = orthographicFitScale(0, 900, 700);
+  assert.equal(base, 700 * 0.46);
+  assert.equal(orthographicFitScale(8758, 900, 700), base, 'Los Angeles to London needs no zoom');
+  const parisLondon = orthographicFitScale(344, 900, 700, 4500);
+  const nyPhiladelphia = orthographicFitScale(130, 900, 700, 4500);
+  assert.ok(parisLondon > base * 5, 'Paris to London must be zoomed well past the default');
+  // The chord between the two cities spans 22% of the shorter free side.
+  const chordPx = (km, k) => 2 * Math.sin(km / 6371.0088 / 2) * k;
+  assert.ok(Math.abs(chordPx(344, parisLondon) - 700 * 0.22) < 0.01);
+  assert.equal(nyPhiladelphia, 4500, 'very short routes stop at the zoom cap');
+  assert.ok(chordPx(130, nyPhiladelphia) > 80, 'and the two pins are still far apart at the cap');
+});
+
+test('turnDuration grows with the angle turned, inside fixed bounds', () => {
+  assert.equal(turnDuration(0), 260);
+  assert.ok(turnDuration(20) < turnDuration(90));
+  assert.ok(turnDuration(90) < turnDuration(170));
+  assert.equal(turnDuration(1000), 1500);
+  assert.ok(turnDuration(10, 8) > turnDuration(10, 1), 'a zoom on the way adds time');
+});
+
+test('Recenter and a new route drop zoom left over from the last one', () => {
+  const { canvas } = createMockCanvas();
+  const controller = createGlobeRenderer(createMockContainer(canvas), null, {
+    canvas, d3: createMockD3(), terrain: false, width: 800, height: 600
+  });
+  const la = { lat: 34.05, lng: -118.24 }, london = { lat: 51.51, lng: -0.13 }, tokyo = { lat: 35.68, lng: 139.69 };
+  controller.setRoute(computeGeodesic(la, london), la, london, false);
+  const fit = controller.getScale();
+  assert.equal(fit, controller.getFitScale());
+  const onWheel = canvas._getListeners().get('wheel')[0];
+  for (let i = 0; i < 6; i++) onWheel({ deltaY: -200, preventDefault: () => {} });
+  assert.ok(controller.getScale() > fit * 1.5, 'wheel zooms in');
+  controller.recenter(false);
+  assert.equal(controller.getScale(), fit, 'Recenter restores the framing scale');
+  for (let i = 0; i < 6; i++) onWheel({ deltaY: -200, preventDefault: () => {} });
+  controller.setRoute(computeGeodesic(tokyo, la), tokyo, la, false);
+  assert.equal(controller.getScale(), controller.getFitScale(), 'a new route opens framed, not zoomed');
+  controller.destroy();
+});
+
+test('label budget constants: eight cities on desktop, six on a phone, cut off 65 degrees from centre', () => {
+  assert.equal(PLACE_LABELS_DESKTOP, 8);
+  assert.equal(PLACE_LABELS_PHONE, 6);
+  assert.equal(LABEL_CUTOFF_DEG, 65);
+});
+
+// ---- Rotation helpers (drag keeps the grabbed point under the cursor) ----
+
+test('Euler angles and matrices round-trip and put the centre of view on the camera axis', () => {
+  for (const euler of [[0, 0, 0], [118, -34, 0], [-72.6, -60.3, 0], [30, 45, 25], [-170, 80, -40]]) {
+    const back = matrixToEuler(eulerToMatrix(euler));
+    assert.ok(angleBetweenEulers(euler, back) < 1e-4, `round trip of ${euler}`);
+  }
+  // rotate([-lng, -lat, 0]) faces (lng, lat): its camera vector is "toward the viewer".
+  const cam = applyMatrix(eulerToMatrix([118.24, -34.05, 0]), geoToVec(-118.24, 34.05));
+  assert.ok(Math.abs(cam[0] - 1) < 1e-12 && Math.abs(cam[1]) < 1e-12 && Math.abs(cam[2]) < 1e-12);
+  const [lng, lat] = vecToGeo(geoToVec(151.2, -33.9));
+  assert.ok(Math.abs(lng - 151.2) < 1e-9 && Math.abs(lat + 33.9) < 1e-9);
+});
+
+test('dragEuler leaves the grabbed point exactly under the pointer', () => {
+  const start = [40, -25, 0];
+  const cx = 400, cy = 300, k = 280;
+  const from = pointerToCameraVec(330, 260, cx, cy, k);
+  const to = pointerToCameraVec(470, 345, cx, cy, k);
+  const next = dragEuler(start, from, to);
+  // The geographic point that was under the first position...
+  const geo = applyMatrix(transposeMatrix(eulerToMatrix(start)), from);
+  // ...is now seen along the second.
+  const seen = applyMatrix(eulerToMatrix(next), geo);
+  for (let i = 0; i < 3; i++) assert.ok(Math.abs(seen[i] - to[i]) < 1e-9);
+});
+
+test('interpolateEulers takes the short way and ends on its targets', () => {
+  const a = [170, -10, 0], b = [-170, 20, 0];
+  assert.ok(angleBetweenEulers(interpolateEulers(a, b, 0), a) < 1e-4);
+  assert.ok(angleBetweenEulers(interpolateEulers(a, b, 1), b) < 1e-4);
+  const total = angleBetweenEulers(a, b);
+  const half = interpolateEulers(a, b, 0.5);
+  assert.ok(Math.abs(angleBetweenEulers(a, half) - total / 2) < 1e-4, 'constant angular speed');
+  assert.ok(total < 40, 'across the antimeridian, not the long way round');
+});
+
+// ---- Typical jet stream layer ----
+
+test('windTint is warm into the wind, cool with it and violet when calm', () => {
+  const rgb = (c) => c.match(/\d+/g).slice(0, 3).map(Number);
+  assert.deepEqual(rgb(windTint(0)), WIND_TINT.calm);
+  assert.deepEqual(rgb(windTint(-400)), WIND_TINT.head);
+  assert.deepEqual(rgb(windTint(400)), WIND_TINT.tail);
+  const mild = rgb(windTint(-40));
+  assert.ok(mild[0] > WIND_TINT.calm[0] && mild[0] <= WIND_TINT.head[0], 'a light headwind is part-way to warm');
+  assert.equal(windTint(-41), windTint(-42), 'shades are quantised so neighbouring segments share a stroke');
+});
+
+test('streakCount follows the size of the map on screen', () => {
+  const span = 79; // Los Angeles to London, in degrees
+  assert.equal(streakCount(span, 7, 220), 220, 'a desktop globe fills up to the cap');
+  const flat = streakCount(span, 2.6, 220);
+  assert.ok(flat > 30 && flat < 120, 'the whole world on a desktop map gets a fraction of that');
+  const phone = streakCount(span, 0.9, 130);
+  assert.ok(phone >= 12 && phone < 30, 'a phone-sized world map gets a handful');
+  assert.equal(streakCount(5, 0.2, 130), 12, 'never fewer than a dozen');
+});
+
+test('streakScale keeps streaks the same size on screen once the map is zoomed in', () => {
+  assert.equal(streakScale(0.9), 1, 'a small world map draws them at full length');
+  assert.equal(streakScale(6.3), 1, 'so does a whole globe on a desktop');
+  // New York to Philadelphia opens at roughly 80 px per degree.
+  const tailPx = (pxPerDeg) => 8.5 * pxPerDeg * streakScale(pxPerDeg);
+  assert.ok(tailPx(80) <= 60, 'a short route does not stretch them across the screen');
+  assert.ok(Math.abs(tailPx(80) - tailPx(300)) < 1e-9, 'and zooming further changes nothing');
+});
+
+test('a resize whose new insets arrive late does not leave the globe zoomed', () => {
+  const make = (w, h, insets) => {
+    const { canvas } = createMockCanvas();
+    const c = createGlobeRenderer(createMockContainer(canvas), null, { canvas, d3: createMockD3(), terrain: false, width: w, height: h });
+    c.resize(w, h);
+    c.setViewportInsets(insets);
+    return c;
+  };
+  const phone = { top: 60, bottom: 250 };
+  const desktop = { left: 424, top: 20 };
+  const fresh = make(390, 844, phone);
+  const turned = make(844, 390, desktop);
+  // Turning the phone upright: the size changes first, against the old
+  // insets (wider than the new window), and the insets follow.
+  turned.resize(390, 844);
+  turned.setViewportInsets(phone);
+  assert.ok(Math.abs(turned.getScale() - fresh.getScale()) < 0.5,
+    `the turned view fits like a fresh one (${turned.getScale()} against ${fresh.getScale()})`);
+  // And back again.
+  const wide = make(844, 390, desktop);
+  turned.resize(844, 390);
+  turned.setViewportInsets(desktop);
+  assert.ok(Math.abs(turned.getScale() - wide.getScale()) < 0.5,
+    `and again on the way back (${turned.getScale()} against ${wide.getScale()})`);
+  fresh.destroy(); turned.destroy(); wide.destroy();
+});
+
+test('streakIsWhole rejects a streak whose ends land on opposite edges of the flat map', () => {
+  const even = [[100, 50], [106, 50], [112, 50], [118, 50], [124, 50]];
+  assert.ok(streakIsWhole(even), 'evenly spaced points are one streak');
+  const foreshortened = [[100, 50], [108, 51], [115, 52], [121, 53], [126, 54]];
+  assert.ok(streakIsWhole(foreshortened), 'a streak curving toward the limb of the globe is still whole');
+  const wrapped = [[1392, 50], [1398, 50], [6, 50], [12, 50], [18, 50]];
+  assert.ok(!streakIsWhole(wrapped), 'one stretch that crosses the map is not');
+});
+
+test('the wind layer never strokes across the flat map when a streak straddles its edge', () => {
+  const strokes = [];
+  let path = [];
+  const ctx2d = {
+    setTransform() {}, clearRect() {}, beginPath() { path = []; },
+    moveTo(x, y) { path.push([x, y]); }, lineTo(x, y) { path.push([x, y]); },
+    stroke() { strokes.push(path.slice()); },
+    createLinearGradient: () => ({ addColorStop() {} })
+  };
+  const canvas = { style: {}, getContext: () => ctx2d };
+  const doc = { createElement: () => canvas };
+  // A plain flat map 1440 px wide whose edge is the 180th meridian.
+  const project = (lng, lat) => [((((lng + 180) % 360) + 360) % 360) * 4, 450 - lat * 4, 1];
+  const layer = createWindLayer({
+    document: doc,
+    container: { appendChild() {} },
+    reducedMotion: () => true,
+    count: 400,
+    getView: () => ({ width: 1440, height: 900, dpr: 1, project, atRest: true, strength: 1 })
+  });
+  layer.setRoute([[150, 40], [165, 44], [180, 46], [-165, 44], [-150, 40]]);
+  assert.ok(strokes.length > 50, 'streaks are drawn around a route over the map edge');
+  for (const points of strokes) {
+    for (let i = 1; i < points.length; i++) {
+      assert.ok(Math.abs(points[i][0] - points[i - 1][0]) < 200, 'no stretch runs across the map');
+    }
+  }
+  layer.destroy();
+});
+
+test('spawnStreak places streaks near the route and only where the jet stream blows', () => {
+  let seed = 7;
+  const random = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+  const midLat = [[-118, 34], [-90, 45], [-60, 52], [-30, 55], [0, 51]];
+  let made = 0;
+  for (let i = 0; i < 400; i++) {
+    const s = spawnStreak(midLat, random);
+    if (!s) continue;
+    made++;
+    assert.ok(s.speed > 0 && s.near >= 0 && s.near <= 1 && s.life > 2);
+    assert.ok(midLat.some((p) => Math.abs(p[1] - s.lat) <= WIND_REACH_DEG + 1e-9), 'within reach of the route');
+  }
+  assert.ok(made > 100, 'a mid-latitude route gets streaks');
+  let equatorial = 0;
+  const alongEquator = [[100, 0], [110, 0], [120, 0]];
+  for (let i = 0; i < 400; i++) if (spawnStreak(alongEquator, random)) equatorial++;
+  assert.ok(equatorial < made * 0.75, 'a route along the equator gets fewer: only its fringes reach the jet stream');
+  assert.equal(spawnStreak([], random), null);
+});
+
+// ---- Unrolling the globe into the map ----
+
+test('unrollPoint is the globe at 0, the map at 1, and hides only what folds behind', () => {
+  const ortho = { cx: 500, cy: 400, k: 300 };
+  const flat = { ox: 520, oy: 380, k: 140 };
+  const row = (lat) => [2.6 * Math.cos(lat * Math.PI / 180 * 0.6), 0.016 * lat]; // stand-in pseudo-cylindrical map
+  const rad = Math.PI / 180;
+  // Globe: orthographic, north up; the far hemisphere is hidden.
+  let p = unrollPoint(30, 40, 0, ortho, flat, row(40));
+  assert.ok(Math.abs(p[0] - (500 + 300 * Math.cos(40 * rad) * Math.sin(30 * rad))) < 1e-9);
+  assert.ok(Math.abs(p[1] - (400 - 300 * Math.sin(40 * rad))) < 1e-9);
+  assert.equal(p[2], true);
+  assert.equal(unrollPoint(120, 40, 0, ortho, flat, row(40))[2], false);
+  assert.equal(unrollPoint(-91, 0, 0, ortho, flat, row(0))[2], false);
+  // Map: x is linear in longitude along each parallel and everything is in view.
+  p = unrollPoint(-180, 40, 1, ortho, flat, row(40));
+  assert.ok(Math.abs(p[0] - (520 - 140 * row(40)[0])) < 1e-9);
+  assert.ok(Math.abs(p[1] - (380 - 140 * row(40)[1])) < 1e-9);
+  assert.equal(p[2], true);
+  // In between: every parallel stays level, and the visible part of it never doubles back.
+  for (const unroll of [0.1, 0.35, 0.6, 0.9]) {
+    for (const lat of [-75, -30, 0, 45, 80]) {
+      let lastX = -Infinity;
+      let lastVisible = false;
+      let runs = 0;
+      const y0 = unrollPoint(0, lat, unroll, ortho, flat, row(lat))[1];
+      for (let d = -180; d <= 180; d += 1) {
+        const q = unrollPoint(d, lat, unroll, ortho, flat, row(lat));
+        assert.ok(Math.abs(q[1] - y0) < 1e-9, 'parallels stay horizontal');
+        if (q[2]) {
+          assert.ok(q[0] >= lastX - 1e-9, `visible x must not fold back (unroll ${unroll}, lat ${lat}, dLng ${d})`);
+          lastX = q[0];
+          if (!lastVisible) runs++;
+        }
+        lastVisible = q[2];
+      }
+      assert.equal(runs, 1, 'the visible part of a parallel is one piece around the central meridian');
+    }
+  }
+  assert.ok(UNROLL_MS >= 1000 && UNROLL_MS <= 1800);
+});
+
+test('buildRobinsonRows tabulates the map rows and declines without the projection', () => {
+  assert.equal(buildRobinsonRows(null), null);
+  assert.equal(buildRobinsonRows({}), null);
+  const fake = () => {
+    const proj = ([lng, lat]) => [lng * Math.PI / 180 * (1 - Math.abs(lat) / 180), -lat * Math.PI / 180];
+    for (const k of ['scale', 'translate', 'rotate', 'center']) proj[k] = () => proj;
+    return proj;
+  };
+  const row = buildRobinsonRows({ geoRobinson: fake });
+  assert.ok(typeof row === 'function');
+  assert.ok(Math.abs(row(0)[0] - Math.PI) < 1e-9 && Math.abs(row(0)[1]) < 1e-12);
+  assert.ok(Math.abs(row(45)[0] - Math.PI * 0.75) < 1e-9 && Math.abs(row(45)[1] - Math.PI / 4) < 1e-9);
+  assert.ok(Math.abs(row(45.25)[0] - Math.PI * (1 - 45.25 / 180)) < 1e-9, 'interpolates between half-degree rows');
+});
+
+test('straightLineOnMap measures the ruler line on the ground: never shorter than the geodesic', () => {
+  // Plate carree stand-in: straight lines on it are easy to reason about.
+  const unit = ([lng, lat]) => [lng * Math.PI / 180, -lat * Math.PI / 180];
+  unit.invert = ([x, y]) => [x * 180 / Math.PI, -y * 180 / Math.PI];
+  const la = [-118.24, 34.05], london = [-0.13, 51.51];
+  const geodesicKm = computeGeodesic({ lat: la[1], lng: la[0] }, { lat: london[1], lng: london[0] }).distanceKm;
+  const line = straightLineOnMap(unit, la, london);
+  assert.equal(line.coordinates.length, 241);
+  assert.deepEqual(line.coordinates[0], la);
+  assert.deepEqual(line.coordinates[240], london);
+  assert.ok(line.lengthKm > geodesicKm + 500, 'the straight line on the map is the longer way');
+  assert.ok(line.lengthKm < geodesicKm * 1.4);
+  // Along a meridian or the equator the map's straight line is the geodesic.
+  const meridian = straightLineOnMap(unit, [10, -20], [10, 50]);
+  assert.ok(Math.abs(meridian.lengthKm - 70 * Math.PI / 180 * 6371.0088) < 0.5);
+  const equator = straightLineOnMap(unit, [-30, 0], [45, 0]);
+  assert.ok(Math.abs(equator.lengthKm - 75 * Math.PI / 180 * 6371.0088) < 0.5);
+  assert.equal(straightLineOnMap(() => [0, 0], la, london), null, 'needs an invertible projection');
+});
+
+test('setProjectionType switches at once when there is nothing to animate, and reports the target view', () => {
+  const { canvas } = createMockCanvas();
+  const seen = [];
+  const controller = createGlobeRenderer(createMockContainer(canvas), null, {
+    canvas, d3: createMockD3(), terrain: false, onProjectionChange: (t) => seen.push(t)
+  });
+  controller.setProjectionType('robinson');
+  assert.equal(controller.getProjectionType(), 'robinson');
+  assert.equal(controller.isUnrolling(), false, 'no terrain mesh: no morph');
+  controller.setProjectionType('robinson');
+  controller.setProjectionType('orthographic', false);
+  assert.equal(controller.getProjectionType(), 'orthographic');
+  assert.deepEqual(seen, ['robinson', 'orthographic']);
+  controller.destroy();
+});
+
+// ---- Smoothness: no work without a change, and no work done twice ----
+
+// Runs fn with a hand-cranked requestAnimationFrame; frame(ms) plays one frame.
+function withFrames(fn) {
+  const saved = [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame];
+  let queue = new Map();
+  let id = 0;
+  let now = 1000;
+  globalThis.requestAnimationFrame = (cb) => { queue.set(++id, cb); return id; };
+  globalThis.cancelAnimationFrame = (n) => { queue.delete(n); };
+  const frame = (ms = 16) => {
+    now += ms;
+    const due = queue;
+    queue = new Map();
+    for (const cb of due.values()) cb(now);
+  };
+  try {
+    return fn({ frame, pending: () => queue.size });
+  } finally {
+    [globalThis.requestAnimationFrame, globalThis.cancelAnimationFrame] = saved;
+  }
+}
+
+test('a resting globe schedules no redraw, and several requests share one frame', () => {
+  withFrames(({ frame, pending }) => {
+    const { canvas } = createMockCanvas();
+    let draws = 0;
+    const controller = createGlobeRenderer(createMockContainer(canvas), null, {
+      canvas, d3: createMockD3(), terrain: false, wind: false, eclipseOverlay: { draw: () => { draws++; } }
+    });
+    for (let i = 0; i < 5; i++) frame();
+    assert.equal(pending(), 0, 'nothing is scheduled while idle');
+    draws = 0;
+    controller.requestRender();
+    controller.requestRender();
+    controller.requestRender();
+    assert.equal(draws, 0);
+    frame();
+    assert.equal(draws, 1, 'three requests, one redraw');
+    controller.requestRender();
+    controller.render();
+    frame();
+    assert.equal(draws, 2, 'a redraw made in the meantime serves the request');
+    assert.equal(pending(), 0);
+    controller.destroy();
+  });
+});
+
+test('the wind layer stops its clock once it has faded out, and starts again with the map', () => {
+  withFrames(({ frame, pending }) => {
+    let cleared = 0;
+    const ctx2d = {
+      setTransform() {}, clearRect() { cleared++; }, beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+      createLinearGradient: () => ({ addColorStop() {} })
+    };
+    const layerCanvas = { style: {}, getContext: () => ctx2d };
+    let atRest = true;
+    const layer = createWindLayer({
+      document: { createElement: () => layerCanvas },
+      container: { appendChild() {} },
+      getView: () => ({ width: 1440, height: 900, dpr: 1, project: (lng, lat) => [lng * 6, lat * 6, 1], atRest, strength: 1 })
+    });
+    layer.setRoute([[-118, 34], [-90, 45], [-60, 52], [-30, 55], [0, 51]]);
+    for (let i = 0; i < 60; i++) frame();
+    assert.ok(layer.getAlpha() > 0.5 && layer.getStreakCount() > 10, 'streaks drift while the view rests');
+    assert.equal(pending(), 1);
+    atRest = false;
+    for (let i = 0; i < 120; i++) frame();
+    assert.equal(pending(), 0, 'no frames are asked for while there is nothing to draw');
+    cleared = 0;
+    layer.onRender();
+    frame();
+    assert.equal(cleared, 0, 'an empty canvas is not cleared again');
+    atRest = true;
+    layer.onRender();
+    for (let i = 0; i < 60; i++) frame();
+    assert.ok(layer.getAlpha() > 0.5, 'streaks return');
+    layer.destroy();
+  });
+});
+
+test('needsUltra asks for the 16k terrain only when the view is close enough to show it', () => {
+  assert.equal(needsUltra(760), false, 'a whole globe on a 2x laptop screen');
+  assert.equal(needsUltra(1304), true, 'before the 8k texture is stretched');
+});
+
+test('prepared lines land where the camera puts them, stop at the limb and split at the map edge', () => {
+  const record = () => {
+    const parts = [];
+    return { parts, moveTo(x, y) { parts.push([[x, y]]); }, lineTo(x, y) { parts[parts.length - 1].push([x, y]); } };
+  };
+  const row = (lat) => [2.6 * Math.cos(lat * Math.PI / 180 * 0.6), 0.016 * lat];
+  const lines = prepareLines({ type: 'LineString', coordinates: [[0, 10], [150, 30]] }, row);
+  assert.ok(lines[0].n > 100, 'long stretches are subdivided');
+  const rot = [-20, -35, 12];
+  const globe = record();
+  traceGlobe(globe, lines, rot, 500, 400, 300, 1000, 800);
+  const start = applyMatrix(eulerToMatrix(rot), geoToVec(0, 10));
+  assert.equal(globe.parts.length, 1);
+  assert.ok(Math.hypot(globe.parts[0][0][0] - (500 + 300 * start[1]), globe.parts[0][0][1] - (400 - 300 * start[2])) < 1e-9);
+  const last = globe.parts[0][globe.parts[0].length - 1];
+  assert.ok(Math.abs(Math.hypot(last[0] - 500, last[1] - 400) - 300) < 1e-6, 'the hidden end stops at the limb');
+  const away = record();
+  traceGlobe(away, lines, rot, 5000, 400, 300, 1000, 800);
+  assert.equal(away.parts.length, 0, 'nothing is drawn outside the canvas');
+
+  const map = record();
+  traceFlat(map, prepareLines({ type: 'LineString', coordinates: [[170, 20], [-170, 20]] }, row), 0, 500, 400, 100, 1000, 800);
+  assert.equal(map.parts.length, 2, 'one piece at each edge of the map');
+  for (const part of map.parts) {
+    for (let i = 1; i < part.length; i++) assert.ok(Math.abs(part[i][0] - part[i - 1][0]) < 10);
+  }
 });
 
 console.log(`\nTest results: ${passed} passed, ${failed} failed.`);

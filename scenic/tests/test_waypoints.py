@@ -533,3 +533,14 @@ def test_reducer_row_eviction_preserves_waypoints(monkeypatch):
     assert ev_single.url == ref_single.url and ev_full.url == ref_full.url
     assert [p.url for p in ev_parts] == [p.url for p in ref_parts]
 
+
+
+def test_reducer_row_byte_budget_preserves_waypoints(monkeypatch):
+    from scenic.waypoints import _Reducer
+
+    g, _, open_nodes, _ = _chain_detour_graph(10)
+    ref_single, ref_full, ref_parts = split_waypoints(g, open_nodes)
+    monkeypatch.setattr(_Reducer, "MAX_ROW_BYTES", 1)  # every new row evicts all others
+    ev_single, ev_full, ev_parts = split_waypoints(g, open_nodes)
+    assert ev_single.url == ref_single.url and ev_full.url == ref_full.url
+    assert [p.url for p in ev_parts] == [p.url for p in ref_parts]

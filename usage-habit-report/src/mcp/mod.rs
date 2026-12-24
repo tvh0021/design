@@ -295,9 +295,14 @@ impl<'a> Server<'a> {
     /// The CLI's `priced` step: load rates, price rows that lack a cost.
     fn priced(&mut self) -> Result<rates::Rates> {
         let path = paths::config_dir()?.join("rates.json");
-        let r = rates::load(&path, self.offline, scan::now_ms(), rates::fetch_litellm);
-        let all = r.origin == rates::Origin::Fetched;
-        rates::price_requests(&mut self.store.conn, &r.file, all)?;
+        let (r, _) = rates::load_and_price(
+            &mut self.store.conn,
+            &path,
+            self.offline,
+            false,
+            scan::now_ms(),
+            rates::fetch_litellm,
+        )?;
         Ok(r)
     }
 

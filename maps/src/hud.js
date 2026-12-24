@@ -1,38 +1,19 @@
 /**
- * Geodesic Map - Modern Interactive Flight HUD & Controls
+ * Geodesic Map - Route caption and controls
  *
- * Glassmorphic HUD overlay featuring:
- * - Origin & Destination searchable autocomplete comboboxes (top 10k cities index)
- * - 1-Click Swap Cities button
- * - Recenter Globe / Map button
- * - Projection Toggle (3D Orthographic Globe vs 2D Robinson flat map)
- * - Real-time flight telemetry cards:
- *   * Geodesic Distance (km & nautical/statute miles)
- *   * Estimated Nonstop Flight Time (calibrated jet stream headwinds/tailwinds)
- *   * Wind effect indicator (tailwind assist / headwind delay / neutral crosswind)
- *   * Origin, Spherical Midpoint, and Destination coordinates
- * - Antipodal educational warning callout badge
- * - Minimizable mobile bottom drawer / desktop floating trigger
+ * A caption, not a dashboard:
+ * - one line naming the route ("Los Angeles to London"); each city is a button
+ *   that opens its search box (10k cities plus curated places)
+ * - distance and time in the air
+ * - one line for the typical jet stream's effect
+ * - a note when the two places are (nearly) antipodal
+ * - Swap and Recenter
+ * Outside the caption: the Globe / Map switch, the optional eclipse switch, a
+ * compass that appears while the globe is turned away from north-up, and a
+ * one-line legend at the bottom left for the drifting streaks.
  */
 
-import { CRUISE_SPEED_KMH } from './geodesic.js';
-
-/**
- * Converts decimal degrees latitude/longitude to formatted string with cardinal symbols.
- * Example: 48.8566, 2.3522 -> "48.86° N, 2.35° E"
- *
- * @param {number} lat
- * @param {number} lng
- * @returns {string}
- */
-export function formatCoordinate(lat, lng) {
-  if (typeof lat !== 'number' || typeof lng !== 'number' || isNaN(lat) || isNaN(lng)) {
-    return '—';
-  }
-  const latDir = lat >= 0 ? 'N' : 'S';
-  const lngDir = lng >= 0 ? 'E' : 'W';
-  return `${Math.abs(lat).toFixed(2)}° ${latDir}, ${Math.abs(lng).toFixed(2)}° ${lngDir}`;
-}
+import { EARTH_RADIUS_KM } from './geodesic.js';
 
 /**
  * Formats distance in km and miles with thousands separators.
@@ -70,57 +51,78 @@ export function formatDuration(hours) {
   return `${h}h ${m < 10 ? '0' : ''}${m}m`;
 }
 
+/** "33 min", "1 h 05 min" */
+function formatMinutes(minutes) {
+  if (minutes < 60) return `${minutes} min`;
+  const m = minutes % 60;
+  return `${Math.floor(minutes / 60)} h ${m < 10 ? '0' : ''}${m} min`;
+}
+
 /**
- * Generates an educational description of prevailing jet stream effects.
+ * One line for what the jet stream does to this route. The model is a fixed
+ * climatological band that depends on latitude only, so the wording says
+ * "typical" and never implies live wind.
  *
- * @param {number} prevailingWindAdjustmentHours
+ * The sign of the adjustment decides the wording: slower is a headwind, faster
+ * a tailwind. Only an effect that rounds to zero minutes is called none.
+ *
+ * @param {number} prevailingWindAdjustmentHours  positive = slower
  * @param {number} nominalFlightTimeHours
+ * @returns {{ text: string, type: 'headwind' | 'tailwind' | 'neutral', minutes: number }}
+ */
+export function describeWind(prevailingWindAdjustmentHours, nominalFlightTimeHours) {
+  const adj = prevailingWindAdjustmentHours;
+  if (typeof adj !== 'number' || isNaN(adj) || !(nominalFlightTimeHours > 0)) {
+    return { text: '', type: 'neutral', minutes: 0 };
+  }
+  const minutes = Math.round(Math.abs(adj) * 60);
+  if (minutes < 1) {
+    return { text: 'The typical jet stream makes no difference here', type: 'neutral', minutes: 0 };
+  }
+  return adj > 0
+    ? { text: `${formatMinutes(minutes)} slower into the typical jet stream`, type: 'headwind', minutes }
+    : { text: `${formatMinutes(minutes)} faster with the typical jet stream`, type: 'tailwind', minutes: -minutes };
+}
+
+/**
+ * Older shape of describeWind, kept for callers that want the percentage.
+ *
  * @returns {{ text: string, type: 'headwind' | 'tailwind' | 'neutral', penaltyPercent: number, penaltyMinutes: number }}
  */
 export function formatWindPenalty(prevailingWindAdjustmentHours, nominalFlightTimeHours) {
-  if (
-    typeof prevailingWindAdjustmentHours !== 'number' ||
-    isNaN(prevailingWindAdjustmentHours) ||
-    (prevailingWindAdjustmentHours === 0 && (nominalFlightTimeHours === 0 || !nominalFlightTimeHours))
-  ) {
-    return {
-      text: 'No active flight route',
-      type: 'neutral',
-      penaltyPercent: 0,
-      penaltyMinutes: 0
-    };
-  }
+  const wind = describeWind(prevailingWindAdjustmentHours, nominalFlightTimeHours);
+  const percent = wind.minutes && nominalFlightTimeHours > 0
+    ? Math.round((Math.abs(prevailingWindAdjustmentHours) / nominalFlightTimeHours) * 1000) / 10
+    : 0;
+  return {
+    text: wind.text || 'No route',
+    type: wind.type,
+    penaltyPercent: wind.type === 'tailwind' ? -percent : percent,
+    penaltyMinutes: wind.minutes
+  };
+}
 
-  if (Math.abs(prevailingWindAdjustmentHours) < 0.05) {
-    return {
-      text: 'Favorable tailwind / Neutral flow (optimal eastward or crosswind corridor)',
-      type: 'tailwind',
-      penaltyPercent: 0,
-      penaltyMinutes: 0
-    };
-  }
+/** The legend's one line: what the drifting streaks are. */
+export const LEGEND_TEXT = 'Jet stream: speeds up flights heading east, slows down flights heading west';
 
-  const penaltyMinutes = Math.round(Math.abs(prevailingWindAdjustmentHours) * 60);
-  const penaltyPercent =
-    nominalFlightTimeHours > 0
-      ? Math.round((Math.abs(prevailingWindAdjustmentHours) / nominalFlightTimeHours) * 1000) / 10
-      : 0;
+const COMPASS_SVG = '<svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path class="compass-north" d="M12 1L16 12H8Z"/><path class="compass-south" d="M12 23L8 12H16Z"/></svg>';
 
-  if (prevailingWindAdjustmentHours < 0) {
-    return {
-      text: `-${penaltyPercent}% (-${penaltyMinutes}m) tailwind assist (westerly jet stream)`,
-      type: 'tailwind',
-      penaltyPercent: -penaltyPercent,
-      penaltyMinutes: -penaltyMinutes
-    };
-  } else {
-    return {
-      text: `+${penaltyPercent}% (+${penaltyMinutes}m) headwind delay (westerly jet stream)`,
-      type: 'headwind',
-      penaltyPercent,
-      penaltyMinutes
-    };
-  }
+export const ANTIPODAL_CALLOUT_TEXT = 'These two places are exactly opposite each other, so every great circle through them is equally short. The route over the North Pole is shown.';
+
+/**
+ * Note for a pair that is, or is nearly, antipodal; '' otherwise. Short of
+ * exactly opposite there is one shortest path and it is the one drawn, so the
+ * note says so and gives how little longer the other way round would be.
+ */
+export function describeAntipodal(geodesic) {
+  if (!geodesic) return '';
+  if (geodesic.isAntipodal) return ANTIPODAL_CALLOUT_TEXT;
+  if (!geodesic.isNearAntipodal || typeof geodesic.angularDistanceDeg !== 'number') return '';
+  const shortBy = 180 - geodesic.angularDistanceDeg;
+  const extraKm = Math.round((2 * shortBy * Math.PI / 180) * EARTH_RADIUS_KM);
+  // One decimal, unless that would round an almost opposite pair up to 180.0
+  const apart = geodesic.angularDistanceDeg.toFixed(geodesic.angularDistanceDeg >= 179.95 ? 3 : 1);
+  return `Almost opposite each other: ${apart}° apart. The route shown is the one shortest path; the other way round the same circle is only ${extraKm.toLocaleString('en-US')} km longer.`;
 }
 
 /**
@@ -151,11 +153,16 @@ function normalizeCityRecord(city) {
   return null;
 }
 
-export const ANTIPODAL_CALLOUT_TEXT = 'Antipodal pair (~180° separation) — Multiple geodesic paths exist; polar route via North Pole selected.';
-
 /**
  * FlightHUD Component Class
  */
+/** A place's position to one decimal, as in "39.8°N 89.6°W". */
+export function positionLabel({ lat, lng }) {
+  const part = (value, positive, negative) =>
+    `${Math.abs(value).toFixed(1)}°${value < 0 ? negative : positive}`;
+  return `${part(lat, 'N', 'S')} ${part(lng, 'E', 'W')}`;
+}
+
 export class FlightHUD {
   /**
    * @param {HTMLElement} container - Container to mount the HUD into
@@ -180,8 +187,12 @@ export class FlightHUD {
     this.onDestSelect = options.onDestSelect || (() => {});
     this.onSwap = options.onSwap || (() => {});
     this.onRecenter = options.onRecenter || (() => {});
-    this.onCollapseChange = options.onCollapseChange || (() => {});
     this.onProjectionChange = options.onProjectionChange || (() => {});
+    this.onAlignNorth = options.onAlignNorth || (() => {});
+    this.compassBtn = null;
+    this.compassNeedle = null;
+    // Called when something outside the caption changes the free map area.
+    this.onLayoutChange = options.onLayoutChange || null;
     // [eclipse-overlay] Optional layer switch: { visible, onToggle(visible) }.
     // The control is only built when this option is supplied.
     this.eclipseOptions = options.eclipseToggle || null;
@@ -190,13 +201,13 @@ export class FlightHUD {
     this.eclipseBtn = null;
     this.eclipseCard = null;
     this.eclipseCardBody = null;
+    this.legendElement = null;
 
     // State
     this.originCity = normalizeCityRecord(options.initialOrigin);
     this.destCity = normalizeCityRecord(options.initialDest);
     this.projectionType = options.initialProjection || 'orthographic';
     this.geodesicResult = null;
-    this.isCollapsed = false;
 
     // Elements
     this.projToggle = null;
@@ -220,155 +231,162 @@ export class FlightHUD {
   }
 
   /**
-   * Builds the complete HUD DOM hierarchy.
+   * Builds the caption and the controls beside it.
    */
   _buildHUD() {
     const doc = this.doc;
+    const el = (tag, className, text) => {
+      const node = doc.createElement(tag);
+      if (className) node.className = className;
+      if (text !== undefined) node.textContent = text;
+      return node;
+    };
 
-    // Main HUD Card
-    const hud = doc.createElement('aside');
-    hud.className = 'geodesic-hud';
+    const hud = el('aside', 'geodesic-hud');
     hud.setAttribute('role', 'region');
-    hud.setAttribute('aria-label', 'Flight Route & Telemetry Controls');
+    hud.setAttribute('aria-label', 'Route');
+    this.hudElement = hud;
 
-    // Mobile Sheet Handle
-    const handleBar = doc.createElement('div');
-    handleBar.className = 'hud-drawer-handle';
-    handleBar.setAttribute('role', 'button');
-    handleBar.setAttribute('aria-expanded', 'true');
-    handleBar.setAttribute('tabindex', '0');
-    handleBar.setAttribute('aria-label', 'Toggle flight telemetry drawer');
-    handleBar.innerHTML = '<span class="hud-drawer-pill"></span>';
-    handleBar.addEventListener('click', () => {
-      this.toggleCollapse();
-    });
-    handleBar.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter' || e.key === ' ') {
-        if (typeof e.preventDefault === 'function') e.preventDefault();
-        this.toggleCollapse();
-      }
-    });
-    hud.appendChild(handleBar);
+    // "Los Angeles to London": each city is a button that opens its search box.
+    const routeLine = el('h1', 'caption-route');
+    const cityButton = (which) => {
+      const btn = el('button', `caption-city caption-city-${which}`, 'Choose a city');
+      btn.type = 'button';
+      btn.setAttribute('aria-expanded', 'false');
+      btn.setAttribute('title', which === 'origin' ? 'Change the departure city' : 'Change the arrival city');
+      // Pressing a city while the other one is being searched must not take
+      // focus from that search box first: on a phone the search sheet would
+      // close and the press would land on nothing.
+      btn.addEventListener('mousedown', (e) => { if (e.preventDefault) e.preventDefault(); });
+      btn.addEventListener('click', () => this.openSearch(which));
+      return btn;
+    };
+    this.originBtn = cityButton('origin');
+    this.destBtn = cityButton('dest');
+    routeLine.appendChild(this.originBtn);
+    routeLine.appendChild(el('span', 'caption-to', ' to '));
+    routeLine.appendChild(this.destBtn);
+    hud.appendChild(routeLine);
 
-    // Floating trigger button when collapsed
-    const floatingTrigger = doc.createElement('button');
-    floatingTrigger.className = 'hud-floating-trigger hidden';
-    floatingTrigger.type = 'button';
-    floatingTrigger.setAttribute('title', 'Expand flight controls');
-    floatingTrigger.setAttribute('aria-label', 'Expand flight controls');
-    floatingTrigger.innerHTML = `
-      <svg class="hud-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="10"></circle>
-        <line x1="2" y1="12" x2="22" y2="12"></line>
-        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
-      </svg>
-      <span class="trigger-summary">Flight Controls</span>
-    `;
-    floatingTrigger.addEventListener('click', () => {
-      this.expand();
-    });
-    this.container.appendChild(floatingTrigger);
-    this.floatingTrigger = floatingTrigger;
-    this.floatingSummaryEl = floatingTrigger.querySelector('.trigger-summary');
+    // Search boxes, one per city, shown only while that city is being changed.
+    const routeSection = el('div', 'caption-search');
+    const searchBox = (which, label, placeholder) => {
+      const container = el('div', `combobox-container combobox-${which}`);
+      container.style.display = 'none';
+      const labelEl = el('label', 'combobox-label', label);
+      labelEl.htmlFor = `hud-${which}-input`;
+      const box = this._createCombobox({
+        id: `hud-${which}-input`,
+        placeholder,
+        ariaLabel: which === 'origin' ? 'Search origin city' : 'Search destination city',
+        onSelect: (city) => {
+          if (which === 'origin') {
+            this.originCity = city;
+            this._syncCityButtons();
+            this.onOriginSelect(city);
+          } else {
+            this.destCity = city;
+            this._syncCityButtons();
+            this.onDestSelect(city);
+          }
+        },
+        onClose: () => this.closeSearch(which),
+        onKeyboardDone: () => {
+          const btn = which === 'origin' ? this.originBtn : this.destBtn;
+          if (btn && typeof btn.focus === 'function') btn.focus();
+        }
+      });
+      // Shown only on the phone's full-screen search sheet.
+      const cancel = el('button', 'combobox-cancel', 'Cancel');
+      cancel.type = 'button';
+      cancel.setAttribute('tabindex', '-1');   // for touch; Escape does this from the keyboard
+      cancel.addEventListener('click', () => box.input.blur());
+      const head = el('div', 'combobox-head');
+      head.appendChild(labelEl);
+      head.appendChild(cancel);
+      container.appendChild(head);
+      container.appendChild(box.inputWrapper);
+      routeSection.appendChild(container);
+      box.container = container;
+      return box;
+    };
+    this.originCombobox = searchBox('origin', 'Leaving from', 'City or place');
+    this.destCombobox = searchBox('dest', 'Arriving at', 'City or place');
+    hud.appendChild(routeSection);
 
-    // HUD Header
-    const header = doc.createElement('header');
-    header.className = 'hud-header';
+    // Distance and time
+    const facts = el('p', 'caption-facts');
+    this.distanceKmEl = el('span', 'caption-km', '—');
+    this.distanceKmEl.setAttribute('data-telemetry', 'distance-km');
+    this.distanceMilesEl = el('span', 'caption-mi', '');
+    this.distanceMilesEl.setAttribute('data-telemetry', 'distance-mi');
+    this.durationEffectiveEl = el('span', 'caption-time', '');
+    this.durationEffectiveEl.setAttribute('data-telemetry', 'duration-effective');
+    facts.appendChild(this.distanceKmEl);
+    facts.appendChild(this.distanceMilesEl);
+    facts.appendChild(this.durationEffectiveEl);
+    hud.appendChild(facts);
+    this.telemetryCard = facts;
 
-    const headerLeft = doc.createElement('div');
-    headerLeft.className = 'hud-branding';
+    // Typical jet stream, one line
+    this.windLineEl = el('p', 'caption-wind', '');
+    this.windLineEl.setAttribute('data-telemetry', 'wind-line');
+    hud.appendChild(this.windLineEl);
 
-    const titleBadge = doc.createElement('div');
-    titleBadge.className = 'hud-status-pulse';
-    titleBadge.setAttribute('aria-hidden', 'true');
+    // Key to the route's shading, shown only when the route is shaded
+    this.windKeyEl = el('p', 'caption-key');
+    this.windKeyEl.style.display = 'none';
+    const keyPart = (cls, text) => {
+      const part = el('span', 'caption-key-part');
+      part.appendChild(el('i', `caption-swatch ${cls}`));
+      part.appendChild(el('span', '', text));
+      return part;
+    };
+    this.windKeyHeadEl = keyPart('swatch-head', 'route into the wind');
+    this.windKeyTailEl = keyPart('swatch-tail', 'route with the wind');
+    this.windKeyEl.appendChild(this.windKeyHeadEl);
+    this.windKeyEl.appendChild(this.windKeyTailEl);
+    hud.appendChild(this.windKeyEl);
 
-    const titleGroup = doc.createElement('div');
-    titleGroup.className = 'hud-title-group';
+    // (Nearly) antipodal note
+    const antipodalBadge = el('p', 'caption-note hud-antipodal-badge', '');
+    antipodalBadge.setAttribute('role', 'status');
+    antipodalBadge.style.display = 'none';
+    hud.appendChild(antipodalBadge);
+    this.antipodalBadge = antipodalBadge;
 
-    const title = doc.createElement('h1');
-    title.className = 'hud-title';
-    title.textContent = 'Flight path visualizer';
+    // Swap and Recenter
+    const actions = el('div', 'caption-actions');
+    const swapBtn = el('button', 'hud-btn hud-btn-swap', 'Swap');
+    swapBtn.type = 'button';
+    swapBtn.setAttribute('aria-label', 'Swap the two cities');
+    swapBtn.addEventListener('click', () => this.swapCities());
+    const recenterBtn = el('button', 'hud-btn hud-btn-recenter', 'Recenter');
+    recenterBtn.type = 'button';
+    recenterBtn.setAttribute('aria-label', 'Recenter the view on the route');
+    recenterBtn.addEventListener('click', () => this.onRecenter());
+    actions.appendChild(swapBtn);
+    actions.appendChild(recenterBtn);
+    hud.appendChild(actions);
 
-    titleGroup.appendChild(title);
-    headerLeft.appendChild(titleBadge);
-    headerLeft.appendChild(titleGroup);
-    header.appendChild(headerLeft);
+    // The way back to the Projects page, beside the two buttons
+    const backLink = el('a', 'caption-back', 'Back to Projects');
+    backLink.setAttribute('href', '../');
+    hud.appendChild(backLink);
+    this.backLink = backLink;
+    this.swapBtn = swapBtn;
+    this.recenterBtn = recenterBtn;
 
-    // Header Actions Group
-    const headerActions = doc.createElement('div');
-    headerActions.className = 'hud-header-actions';
-
-    // Projection Toggle (Globe / Robinson)
-    const projToggle = doc.createElement('div');
-    projToggle.className = 'hud-proj-toggle';
-    projToggle.setAttribute('role', 'group');
-    projToggle.setAttribute('aria-label', 'Map Projection Toggle');
-
-    const orthoBtn = doc.createElement('button');
-    orthoBtn.className = `hud-proj-btn hud-proj-ortho ${this.projectionType === 'orthographic' ? 'is-active' : ''}`;
-    orthoBtn.type = 'button';
-    orthoBtn.setAttribute('title', 'Switch to 3D Orthographic Globe projection');
-    orthoBtn.setAttribute('aria-label', '3D Orthographic Globe projection');
-    orthoBtn.setAttribute('aria-pressed', String(this.projectionType === 'orthographic'));
-    orthoBtn.innerHTML = `
-      <svg class="hud-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="10"></circle>
-        <line x1="2" y1="12" x2="22" y2="12"></line>
-        <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path>
-      </svg>
-      <span class="btn-text">Globe</span>
-    `;
-
-    const robinsonBtn = doc.createElement('button');
-    robinsonBtn.className = `hud-proj-btn hud-proj-robinson ${this.projectionType === 'robinson' ? 'is-active' : ''}`;
-    robinsonBtn.type = 'button';
-    robinsonBtn.setAttribute('title', 'Switch to 2D Robinson flat map projection centered on route');
-    robinsonBtn.setAttribute('aria-label', '2D Robinson flat map projection');
-    robinsonBtn.setAttribute('aria-pressed', String(this.projectionType === 'robinson'));
-    robinsonBtn.innerHTML = `
-      <svg class="hud-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"></polygon>
-        <line x1="8" y1="2" x2="8" y2="18"></line>
-        <line x1="16" y1="6" x2="16" y2="22"></line>
-      </svg>
-      <span class="btn-text">Robinson</span>
-    `;
-
-    orthoBtn.addEventListener('click', () => {
-      this.setProjection('orthographic');
-    });
-    robinsonBtn.addEventListener('click', () => {
-      this.setProjection('robinson');
-    });
-
-    projToggle.appendChild(orthoBtn);
-    projToggle.appendChild(robinsonBtn);
-    this.container.appendChild(projToggle);
-
-    this.projToggle = projToggle;
-    this.orthoBtn = orthoBtn;
-    this.robinsonBtn = robinsonBtn;
-
-    // [eclipse-overlay] Eclipse layer switch, mounted under the projection toggle.
+    // [eclipse-overlay] Eclipse layer switch, beside the view switch.
     if (this.eclipseOptions) {
-      const eclipseToggle = doc.createElement('div');
-      eclipseToggle.className = 'hud-proj-toggle hud-eclipse-toggle';
+      const eclipseToggle = el('div', 'hud-eclipse-toggle');
       eclipseToggle.setAttribute('role', 'group');
       eclipseToggle.setAttribute('aria-label', 'Map overlays');
 
-      const eclipseBtn = doc.createElement('button');
-      eclipseBtn.className = `hud-proj-btn hud-eclipse-btn ${this.eclipseVisible ? 'is-active' : ''}`;
+      const eclipseBtn = el('button', `hud-proj-btn hud-eclipse-btn ${this.eclipseVisible ? 'is-active' : ''}`, this.eclipseOptions.label || 'Eclipse 2027');
       eclipseBtn.type = 'button';
-      eclipseBtn.setAttribute('title', 'Show or hide the 2 August 2027 total solar eclipse path');
-      eclipseBtn.setAttribute('aria-label', 'Toggle the 2 August 2027 solar eclipse overlay');
+      eclipseBtn.setAttribute('title', 'Show or hide the 2 August 2027 total solar eclipse');
       eclipseBtn.setAttribute('aria-pressed', String(this.eclipseVisible));
-      eclipseBtn.innerHTML = `
-        <svg class="hud-icon" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="8"></circle>
-          <path d="M12 4a8 8 0 0 1 0 16 6 6 0 0 0 0-16z" fill="currentColor" stroke="none" opacity="0.6"></path>
-        </svg>
-        <span class="btn-text">${this.eclipseOptions.label || 'Eclipse 2027'}</span>
-      `;
       eclipseBtn.addEventListener('click', () => {
         const next = !this.eclipseVisible;
         this.setEclipseVisible(next);
@@ -380,20 +398,24 @@ export class FlightHUD {
       this.eclipseToggle = eclipseToggle;
       this.eclipseBtn = eclipseBtn;
 
-      // Short description card, shown when the overlay is switched on by click.
-      const card = doc.createElement('div');
-      card.className = 'hud-eclipse-card';
+      // Description card, shown when the overlay is switched on by click.
+      const card = el('div', 'hud-eclipse-card');
       card.setAttribute('role', 'note');
       card.setAttribute('aria-label', 'About the 2 August 2027 eclipse');
       card.style.display = 'none';
-      const closeBtn = doc.createElement('button');
-      closeBtn.className = 'hud-eclipse-card-close';
+      const closeBtn = el('button', 'hud-eclipse-card-close', '×');
       closeBtn.type = 'button';
       closeBtn.setAttribute('aria-label', 'Dismiss eclipse description');
-      closeBtn.textContent = '×';
-      closeBtn.addEventListener('click', () => this.hideEclipseCard());
-      const body = doc.createElement('div');
-      body.className = 'hud-eclipse-card-body';
+      // With the time slider the card is the eclipse's only control, so
+      // closing it switches the eclipse off, also while the slider's data is
+      // still on its way; otherwise it only hides the text.
+      closeBtn.addEventListener('click', () => {
+        if (this.eclipseOptions.scrubber || this.eclipseOptions.closeSwitchesOff) this.setEclipseVisible(false);
+        else this.hideEclipseCard();
+        // The button that was pressed is gone: focus goes back to the switch
+        if (typeof eclipseBtn.focus === 'function') eclipseBtn.focus();
+      });
+      const body = el('div', 'hud-eclipse-card-body');
       card.appendChild(closeBtn);
       card.appendChild(body);
       this.container.appendChild(card);
@@ -401,215 +423,101 @@ export class FlightHUD {
       this.eclipseCardBody = body;
     }
 
-    const recenterBtn = doc.createElement('button');
-    recenterBtn.className = 'hud-btn hud-btn-recenter';
-    recenterBtn.type = 'button';
-    recenterBtn.setAttribute('title', 'Recenter map to route midpoint');
-    recenterBtn.setAttribute('aria-label', 'Recenter projection to route midpoint');
-    recenterBtn.innerHTML = `
-      <svg class="hud-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <circle cx="12" cy="12" r="9"></circle>
-        <line x1="12" y1="2" x2="12" y2="6"></line>
-        <line x1="12" y1="18" x2="12" y2="22"></line>
-        <line x1="2" y1="12" x2="6" y2="12"></line>
-        <line x1="18" y1="12" x2="22" y2="12"></line>
-      </svg>
-      <span class="btn-text">Recenter</span>
-    `;
-    recenterBtn.addEventListener('click', () => {
-      this.onRecenter();
-    });
-    headerActions.appendChild(recenterBtn);
+    // View switch (Globe / Map), outside the caption
+    const projToggle = el('div', 'hud-proj-toggle segmented');
+    projToggle.setAttribute('role', 'group');
+    projToggle.setAttribute('aria-label', 'View');
+    const viewButton = (type, label, title) => {
+      const btn = el('button', `hud-proj-btn hud-proj-${type === 'orthographic' ? 'ortho' : 'robinson'}`, label);
+      btn.type = 'button';
+      btn.setAttribute('title', title);
+      btn.setAttribute('aria-pressed', String(this.projectionType === type));
+      if (this.projectionType === type) btn.classList.add('is-active');
+      btn.addEventListener('click', () => this.setProjection(type));
+      return btn;
+    };
+    const orthoBtn = viewButton('orthographic', 'Globe', 'Globe (orthographic projection)');
+    const robinsonBtn = viewButton('robinson', 'Map', 'Flat map (Robinson projection)');
+    projToggle.appendChild(orthoBtn);
+    projToggle.appendChild(robinsonBtn);
+    this.container.appendChild(projToggle);
+    this.projToggle = projToggle;
+    this.orthoBtn = orthoBtn;
+    this.robinsonBtn = robinsonBtn;
 
-    const toggleBtn = doc.createElement('button');
-    toggleBtn.className = 'hud-btn hud-btn-toggle';
-    toggleBtn.type = 'button';
-    toggleBtn.setAttribute('title', 'Minimize flight panel to view full map');
-    toggleBtn.setAttribute('aria-label', 'Minimize flight panel to view full map');
-    toggleBtn.innerHTML = `
-      <svg class="hud-icon toggle-icon-collapse" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <polyline points="6 9 12 15 18 9"></polyline>
-      </svg>
-      <svg class="hud-icon toggle-icon-expand" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display: none;">
-        <polyline points="18 15 12 9 6 15"></polyline>
-      </svg>
-      <span class="btn-text">Hide</span>
-    `;
-    toggleBtn.addEventListener('click', () => {
-      this.toggleCollapse();
-    });
-    headerActions.appendChild(toggleBtn);
+    // Compass, under the view switch. It is shown only while the globe is
+    // turned away from north-up; pressing it turns north back to the top.
+    const compassBtn = el('button', 'hud-compass');
+    compassBtn.type = 'button';
+    compassBtn.setAttribute('aria-label', 'Turn the globe north up');
+    compassBtn.setAttribute('title', 'North up');
+    compassBtn.style.display = 'none';
+    const compassNeedle = el('span', 'compass-needle');
+    compassNeedle.innerHTML = COMPASS_SVG;
+    compassBtn.appendChild(compassNeedle);
+    compassBtn.addEventListener('click', () => this.onAlignNorth());
+    this.container.appendChild(compassBtn);
+    this.compassBtn = compassBtn;
+    this.compassNeedle = compassNeedle;
 
-    header.appendChild(headerActions);
-    hud.appendChild(header);
-
-    // Route Selection Section
-    const routeSection = doc.createElement('section');
-    routeSection.className = 'hud-route-section';
-    routeSection.setAttribute('aria-label', 'City Selection');
-
-    // Origin Combobox Container
-    const originContainer = doc.createElement('div');
-    originContainer.className = 'combobox-container combobox-origin combobox-group';
-
-    const originLabel = doc.createElement('label');
-    originLabel.className = 'combobox-label combobox-label-row';
-    originLabel.textContent = 'ORIGIN';
-    originLabel.htmlFor = 'hud-origin-input';
-
-    const originBadge = doc.createElement('span');
-    originBadge.className = 'combobox-dot indicator-amber';
-    if (typeof originLabel.prepend === 'function') { originLabel.prepend(originBadge); } else { originLabel.appendChild(originBadge); }
-
-    this.originCombobox = this._createCombobox({
-      id: 'hud-origin-input',
-      placeholder: 'Search origin (e.g. Singapore, London)...',
-      ariaLabel: 'Search origin city',
-      onSelect: (city) => {
-        this.originCity = city;
-        this.onOriginSelect(city);
-      }
-    });
-
-    originContainer.appendChild(originLabel);
-    originContainer.appendChild(this.originCombobox.inputWrapper);
-    routeSection.appendChild(originContainer);
-
-    // 1-Click Swap Button
-    const swapContainer = doc.createElement('div');
-    swapContainer.className = 'swap-btn-container';
-
-    const swapBtn = doc.createElement('button');
-    swapBtn.className = 'hud-btn-swap';
-    swapBtn.type = 'button';
-    swapBtn.setAttribute('title', 'Swap Origin and Destination');
-    swapBtn.setAttribute('aria-label', 'Swap Origin and Destination cities');
-    swapBtn.innerHTML = `
-      <svg class="swap-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M7 16V4M7 4L3 8M7 4L11 8"></path>
-        <path d="M17 8V20M17 20L21 16M17 20L13 16"></path>
-      </svg>
-    `;
-    swapBtn.addEventListener('click', () => {
-      this.swapCities();
-    });
-    swapContainer.appendChild(swapBtn);
-    routeSection.appendChild(swapContainer);
-
-    // Destination Combobox Container
-    const destContainer = doc.createElement('div');
-    destContainer.className = 'combobox-container combobox-dest combobox-group';
-
-    const destLabel = doc.createElement('label');
-    destLabel.className = 'combobox-label combobox-label-row';
-    destLabel.textContent = 'DESTINATION';
-    destLabel.htmlFor = 'hud-dest-input';
-
-    const destBadge = doc.createElement('span');
-    destBadge.className = 'combobox-dot indicator-emerald';
-    if (typeof destLabel.prepend === 'function') { destLabel.prepend(destBadge); } else { destLabel.appendChild(destBadge); }
-
-    this.destCombobox = this._createCombobox({
-      id: 'hud-dest-input',
-      placeholder: 'Search destination (e.g. New York, London)...',
-      ariaLabel: 'Search destination city',
-      onSelect: (city) => {
-        this.destCity = city;
-        this.onDestSelect(city);
-      }
-    });
-
-    destContainer.appendChild(destLabel);
-    destContainer.appendChild(this.destCombobox.inputWrapper);
-    routeSection.appendChild(destContainer);
-
-    hud.appendChild(routeSection);
-
-    // Antipodal Educational Callout Warning Badge
-    const antipodalBadge = doc.createElement('div');
-    antipodalBadge.className = 'hud-antipodal-badge';
-    antipodalBadge.setAttribute('role', 'status');
-    antipodalBadge.style.display = 'none';
-    antipodalBadge.innerHTML = `
-      <div class="antipodal-badge-inner">
-        <svg class="antipodal-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <circle cx="12" cy="12" r="10"></circle>
-          <line x1="12" y1="8" x2="12" y2="12"></line>
-          <line x1="12" y1="16" x2="12.01" y2="16"></line>
-        </svg>
-        <span class="antipodal-message">${ANTIPODAL_CALLOUT_TEXT}</span>
-      </div>
-    `;
-    hud.appendChild(antipodalBadge);
-    this.antipodalBadge = antipodalBadge;
-
-    // Flight Telemetry Card
-    const telemetryCard = doc.createElement('section');
-    telemetryCard.className = 'hud-telemetry-card';
-    telemetryCard.setAttribute('aria-label', 'Flight Telemetry');
-
-    telemetryCard.innerHTML = `
-      <div class="telemetry-grid">
-        <!-- Distance Metric -->
-        <div class="telemetry-metric-block metric-distance">
-          <div class="metric-label">GREAT CIRCLE DISTANCE</div>
-          <div class="metric-value-primary" data-telemetry="distance-km">—</div>
-          <div class="metric-value-secondary" data-telemetry="distance-mi">—</div>
-        </div>
-
-        <!-- Duration Metric -->
-        <div class="telemetry-metric-block metric-duration">
-          <div class="metric-label">FLIGHT TIME</div>
-          <div class="metric-value-primary" data-telemetry="duration-effective">—</div>
-          <div class="metric-value-secondary" data-telemetry="duration-nominal">—</div>
-        </div>
-      </div>
-
-      <!-- Jet Stream Atmospheric Wind Penalty -->
-      <div class="telemetry-wind-block" data-telemetry="wind-block">
-        <div class="wind-label-row">
-          <span class="wind-label">JET STREAM EFFECT</span>
-          <span class="wind-badge" data-telemetry="wind-badge">Awaiting Route</span>
-        </div>
-        <div class="wind-description" data-telemetry="wind-desc">Select departure and arrival cities to calculate prevailing winds.</div>
-      </div>
-
-      <!-- Geographic Coordinates Row -->
-      <div class="telemetry-coords-block">
-        <div class="coord-item coord-origin">
-          <span class="coord-tag origin-tag">ORIGIN</span>
-          <span class="coord-val" data-telemetry="origin-coord">—</span>
-        </div>
-        <div class="coord-item coord-midpoint">
-          <span class="coord-tag midpoint-tag">MIDPOINT</span>
-          <span class="coord-val" data-telemetry="midpoint-coord">—</span>
-        </div>
-        <div class="coord-item coord-dest">
-          <span class="coord-tag dest-tag">DESTINATION</span>
-          <span class="coord-val" data-telemetry="dest-coord">—</span>
-        </div>
-      </div>
-    `;
-    hud.appendChild(telemetryCard);
-
-    // Save metric elements for dynamic updates
-    this.distanceKmEl = telemetryCard.querySelector('[data-telemetry="distance-km"]');
-    this.distanceMilesEl = telemetryCard.querySelector('[data-telemetry="distance-mi"]');
-    this.durationEffectiveEl = telemetryCard.querySelector('[data-telemetry="duration-effective"]');
-    this.durationNominalEl = telemetryCard.querySelector('[data-telemetry="duration-nominal"]');
-    this.windBadgeEl = telemetryCard.querySelector('[data-telemetry="wind-badge"]');
-    this.windDescEl = telemetryCard.querySelector('[data-telemetry="wind-desc"]');
-    this.originCoordEl = telemetryCard.querySelector('[data-telemetry="origin-coord"]');
-    this.midpointCoordEl = telemetryCard.querySelector('[data-telemetry="midpoint-coord"]');
-    this.destCoordEl = telemetryCard.querySelector('[data-telemetry="dest-coord"]');
+    // Legend, bottom left: one line for the streaks. Attached before the
+    // caption, so the caption and its search list are drawn over it where the
+    // two meet on a short screen.
+    const legend = el('p', 'map-legend');
+    const legendMark = el('i', 'legend-mark mark-wind');
+    legendMark.setAttribute('aria-hidden', 'true');
+    legend.appendChild(legendMark);
+    legend.appendChild(el('span', 'legend-text', LEGEND_TEXT));
+    this.container.appendChild(legend);
+    this.legendElement = legend;
 
     this.container.appendChild(hud);
-    this.hudElement = hud;
-    this.recenterBtn = recenterBtn;
-    this.toggleBtn = toggleBtn;
-    this.swapBtn = swapBtn;
-    this.handleBar = handleBar;
-    this.telemetryCard = telemetryCard;
+    this._syncCityButtons();
+  }
+
+  /**
+   * Points the compass. `rollDeg` is how far the globe is rolled from north-up
+   * (the third of d3's rotation angles); at 0 the compass is put away.
+   */
+  setCompass(rollDeg) {
+    if (!this.compassBtn) return;
+    const roll = typeof rollDeg === 'number' && isFinite(rollDeg) ? rollDeg : 0;
+    const shown = Math.abs(roll) >= 0.5;
+    // Put away while it holds the keyboard focus, it hands the focus to the Globe button above it.
+    if (!shown && this.doc && this.doc.activeElement === this.compassBtn && this.orthoBtn && typeof this.orthoBtn.focus === 'function') this.orthoBtn.focus();
+    this.compassBtn.style.display = shown ? '' : 'none';
+    // The red tip points at north on the screen.
+    this.compassNeedle.style.transform = `rotate(${(-roll).toFixed(1)}deg)`;
+  }
+
+  /** Writes the two city names into the caption line. */
+  _syncCityButtons() {
+    if (this.originBtn) this.originBtn.textContent = this.originCity ? this.originCity.name : 'Choose a city';
+    if (this.destBtn) this.destBtn.textContent = this.destCity ? this.destCity.name : 'Choose a city';
+    // The spoken name keeps the city, so the heading still reads as the route.
+    if (this.originBtn) this.originBtn.setAttribute('aria-label', `${this.originBtn.textContent}, change the departure city`);
+    if (this.destBtn) this.destBtn.setAttribute('aria-label', `${this.destBtn.textContent}, change the arrival city`);
+  }
+
+  /** Opens the search box for 'origin' or 'dest' and focuses it. */
+  openSearch(which) {
+    const box = which === 'origin' ? this.originCombobox : this.destCombobox;
+    const other = which === 'origin' ? this.destCombobox : this.originCombobox;
+    if (!box) return;
+    if (other && other.container) other.container.style.display = 'none';
+    box.container.style.display = '';
+    (which === 'origin' ? this.originBtn : this.destBtn).setAttribute('aria-expanded', 'true');
+    (which === 'origin' ? this.destBtn : this.originBtn).setAttribute('aria-expanded', 'false');
+    box.input.focus();
+    if (typeof box.input.select === 'function') box.input.select();
+  }
+
+  /** Hides the search box for 'origin' or 'dest'. */
+  closeSearch(which) {
+    const box = which === 'origin' ? this.originCombobox : this.destCombobox;
+    if (!box || !box.container) return;
+    box.container.style.display = 'none';
+    (which === 'origin' ? this.originBtn : this.destBtn).setAttribute('aria-expanded', 'false');
   }
 
   /**
@@ -637,6 +545,7 @@ export class FlightHUD {
     const clearBtn = doc.createElement('button');
     clearBtn.type = 'button';
     clearBtn.className = 'combobox-clear-btn';
+    clearBtn.setAttribute('tabindex', '-1');   // for the pointer; the keyboard clears the box by typing
     clearBtn.setAttribute('title', 'Clear selection');
     clearBtn.setAttribute('aria-label', 'Clear selection');
     clearBtn.innerHTML = `
@@ -651,6 +560,8 @@ export class FlightHUD {
     dropdown.className = 'combobox-dropdown';
     dropdown.setAttribute('role', 'listbox');
     dropdown.setAttribute('aria-label', `${config.ariaLabel} results`);
+    dropdown.id = `${config.id}-list`;
+    input.setAttribute('aria-controls', dropdown.id);
     dropdown.style.display = 'none';
 
     inputWrapper.appendChild(input);
@@ -676,6 +587,7 @@ export class FlightHUD {
       isOpen = false;
       dropdown.style.display = 'none';
       input.setAttribute('aria-expanded', 'false');
+      input.removeAttribute('aria-activedescendant');
       activeIndex = -1;
     };
 
@@ -689,9 +601,12 @@ export class FlightHUD {
       if (activeIndex >= 0 && items[activeIndex]) {
         items[activeIndex].classList.add('active', 'is-active');
         items[activeIndex].setAttribute('aria-selected', 'true');
+        input.setAttribute('aria-activedescendant', items[activeIndex].id);
         if (typeof items[activeIndex].scrollIntoView === 'function') {
           items[activeIndex].scrollIntoView({ block: 'nearest' });
         }
+      } else {
+        input.removeAttribute('aria-activedescendant');
       }
     };
 
@@ -708,6 +623,16 @@ export class FlightHUD {
         return;
       }
 
+      // Several towns share a name and a country (five Springfields in the
+      // United States), and the data has no state or region to tell them
+      // apart, so those rows carry their position.
+      const shown = new Map();
+      for (const city of results) {
+        const key = `${city.name}\n${city.country}`;
+        shown.set(key, (shown.get(key) || 0) + 1);
+      }
+      const isRepeated = (city) => shown.get(`${city.name}\n${city.country}`) > 1;
+
       results.forEach((city, index) => {
         const li = doc.createElement('li');
         li.className = 'combobox-option';
@@ -721,7 +646,9 @@ export class FlightHUD {
 
         const countrySpan = doc.createElement('span');
         countrySpan.className = 'option-country-tag';
-        countrySpan.textContent = city.country;
+        countrySpan.textContent = isRepeated(city)
+          ? `${city.country} · ${positionLabel(city)}`
+          : city.country;
 
         const textRow = doc.createElement('div');
         textRow.className = 'option-text-row';
@@ -785,7 +712,7 @@ export class FlightHUD {
       }, searchDebounceMs);
     };
 
-    const selectCity = (city) => {
+    const selectCity = (city, byKeyboard = false) => {
       if (debounceTimer) clearTimeout(debounceTimer);
       debounceTimer = null;
       selectedCity = city;
@@ -794,6 +721,8 @@ export class FlightHUD {
       closeDropdown();
       config.onSelect(city);
       input.blur();
+      // A keyboard user is put back on the city they just changed.
+      if (byKeyboard && typeof config.onKeyboardDone === 'function') config.onKeyboardDone();
     };
 
     // Input handlers
@@ -822,6 +751,7 @@ export class FlightHUD {
       input.value = selectedLabel();
       clearBtn.style.display = input.value ? 'block' : 'none';
       this.hudElement.classList.remove('is-searching');
+      if (typeof config.onClose === 'function') config.onClose();
     });
 
     // Keyboard Navigation
@@ -841,15 +771,31 @@ export class FlightHUD {
           updateActiveItem(prevIndex);
         }
       } else if (e.key === 'Enter') {
-        if (isOpen && activeIndex >= 0 && results[activeIndex]) {
+        // A search still waiting on its delay runs now, so Enter straight
+        // after typing works. With nothing highlighted, the top result is taken.
+        if (debounceTimer) {
+          clearTimeout(debounceTimer);
+          debounceTimer = null;
+          executeSearch(input.value);
+        }
+        const pick = results[activeIndex >= 0 ? activeIndex : 0];
+        if (isOpen && pick) {
           if (e.preventDefault) e.preventDefault();
-          selectCity(results[activeIndex]);
+          selectCity(pick, true);
         }
       } else if (e.key === 'Escape') {
-        if (isOpen) {
-          if (e.preventDefault) e.preventDefault();
-          closeDropdown();
+        if (e.preventDefault) e.preventDefault();
+        if (isOpen) closeDropdown();
+        else {
+          input.blur();
+          if (typeof config.onKeyboardDone === 'function') config.onKeyboardDone();
         }
+      } else if (e.key === 'Tab') {
+        // Leaving the box closes the search. Focus lands on the city that was
+        // being changed, not on the page behind it.
+        if (e.preventDefault) e.preventDefault();
+        input.blur();
+        if (typeof config.onKeyboardDone === 'function') config.onKeyboardDone();
       }
     });
 
@@ -913,7 +859,7 @@ export class FlightHUD {
     this.originCity = tempDest;
     this.destCity = tempOrigin;
 
-    // Trigger visual rotation on button
+    this._syncCityButtons();
     this.swapBtn.classList.add('swapping');
     setTimeout(() => {
       this.swapBtn.classList.remove('swapping');
@@ -934,28 +880,22 @@ export class FlightHUD {
   }
 
   /**
-   * Updates all telemetry metrics based on geodesic engine result and selected endpoints.
+   * Updates the caption from a geodesic result and the two endpoints.
    */
   updateTelemetry(geodesicResult, origin = null, dest = null) {
     this.geodesicResult = geodesicResult || null;
     if (origin) this.originCity = normalizeCityRecord(origin);
     if (dest) this.destCity = normalizeCityRecord(dest);
+    this._syncCityButtons();
 
     if (!geodesicResult) {
-      if (this.distanceKmEl) this.distanceKmEl.textContent = '— km';
-      if (this.distanceMilesEl) this.distanceMilesEl.textContent = '— mi';
-      if (this.durationEffectiveEl) this.durationEffectiveEl.textContent = '0h 00m';
-      if (this.durationNominalEl) this.durationNominalEl.textContent = `Cruise ${CRUISE_SPEED_KMH} km/h`;
-      if (this.windBadgeEl) {
-        this.windBadgeEl.className = 'wind-badge wind-badge-neutral';
-        this.windBadgeEl.textContent = 'Neutral';
-      }
-      if (this.windDescEl) this.windDescEl.textContent = 'No active flight route';
-      if (this.originCoordEl) this.originCoordEl.textContent = '—';
-      if (this.midpointCoordEl) this.midpointCoordEl.textContent = '—';
-      if (this.destCoordEl) this.destCoordEl.textContent = '—';
-      if (this.antipodalBadge) this.antipodalBadge.style.display = 'none';
-      if (this.floatingSummaryEl) this.floatingSummaryEl.textContent = 'Flight Controls';
+      this.distanceKmEl.textContent = 'Choose two places to draw a route';
+      this.distanceMilesEl.textContent = '';
+      this.durationEffectiveEl.textContent = '';
+      this.windLineEl.textContent = '';
+      this.windKeyEl.style.display = 'none';
+      this.antipodalBadge.textContent = '';
+      this.antipodalBadge.style.display = 'none';
       return;
     }
 
@@ -964,91 +904,42 @@ export class FlightHUD {
       distanceMiles,
       nominalFlightTimeHours,
       effectiveFlightTimeHours,
-      prevailingWindAdjustmentHours,
-      sphericalMidpoint,
-      isAntipodal
+      prevailingWindAdjustmentHours
     } = geodesicResult;
 
-    // 1. Distance
     const dist = formatDistance(distanceKm, distanceMiles);
-    if (this.floatingSummaryEl) {
-      if (this.originCity && this.destCity && dist) {
-        this.floatingSummaryEl.textContent = `${this.originCity.name} → ${this.destCity.name} · ${dist.km}`;
-      } else {
-        this.floatingSummaryEl.textContent = 'Flight Controls';
-      }
-    }
-    if (this.distanceKmEl) this.distanceKmEl.textContent = dist.km;
-    if (this.distanceMilesEl) this.distanceMilesEl.textContent = dist.miles;
-
-    // 2. Flight Duration
     const effHours = typeof effectiveFlightTimeHours === 'number'
       ? effectiveFlightTimeHours
       : nominalFlightTimeHours + (prevailingWindAdjustmentHours || 0);
-    const nomHours = typeof nominalFlightTimeHours === 'number'
-      ? nominalFlightTimeHours
-      : (distanceKm / CRUISE_SPEED_KMH);
 
-    if (this.durationEffectiveEl) {
-      this.durationEffectiveEl.textContent = formatDuration(effHours);
-    }
-    if (this.durationNominalEl) {
-      if (Math.abs(prevailingWindAdjustmentHours) > 0.05) {
-        this.durationNominalEl.textContent = `Nominal ${formatDuration(nomHours)} · ${CRUISE_SPEED_KMH} km/h`;
-      } else {
-        this.durationNominalEl.textContent = `Cruise ${CRUISE_SPEED_KMH} km/h`;
-      }
+    // The same place at both ends is not a route; say so, not "0 km".
+    if (!(distanceKm > 0)) {
+      this.distanceKmEl.textContent = 'Both ends are the same place. Change one to draw a route';
+      this.distanceMilesEl.textContent = '';
+      this.durationEffectiveEl.textContent = '';
+      this.windLineEl.textContent = '';
+      this.windKeyEl.style.display = 'none';
+      this.antipodalBadge.textContent = '';
+      this.antipodalBadge.style.display = 'none';
+      return;
     }
 
-    // 3. Jet Stream Prevailing Wind Breakdown
-    const windInfo = formatWindPenalty(prevailingWindAdjustmentHours, nomHours);
-    if (this.windBadgeEl) {
-      this.windBadgeEl.className = `wind-badge wind-badge-${windInfo.type}`;
-      if (windInfo.type === 'headwind') {
-        this.windBadgeEl.textContent = `+${windInfo.penaltyMinutes}m Headwind`;
-      } else if (windInfo.type === 'tailwind') {
-        if (windInfo.penaltyMinutes < 0) {
-          this.windBadgeEl.textContent = `${windInfo.penaltyMinutes}m Tailwind`;
-        } else {
-          this.windBadgeEl.textContent = 'Optimal Tailwind';
-        }
-      } else {
-        this.windBadgeEl.textContent = 'Neutral';
-      }
-    }
-    if (this.windDescEl) {
-      this.windDescEl.textContent = windInfo.text;
-    }
+    this.distanceKmEl.textContent = dist.km;
+    this.distanceMilesEl.textContent = ` (${dist.miles})`;
+    // A no-break space keeps "air" from dropping to a line of its own.
+    this.durationEffectiveEl.textContent = effHours > 0 ? `, ${formatDuration(effHours)} in the\u00a0air` : '';
+    this.windLineEl.textContent = describeWind(prevailingWindAdjustmentHours, nominalFlightTimeHours).text;
+    // The key names only the shades this route is drawn in.
+    const wind = Array.isArray(geodesicResult.alongTrackWindKmh) ? geodesicResult.alongTrackWindKmh : [];
+    const into = wind.some((w) => w <= -6);
+    const along = wind.some((w) => w >= 6);
+    this.windKeyHeadEl.style.display = into ? '' : 'none';
+    this.windKeyTailEl.style.display = along ? '' : 'none';
+    this.windKeyEl.style.display = into || along ? '' : 'none';
 
-    // 4. Coordinates
-    if (this.originCoordEl) {
-      this.originCoordEl.textContent = this.originCity
-        ? formatCoordinate(this.originCity.lat, this.originCity.lng)
-        : '—';
-    }
-    if (this.destCoordEl) {
-      this.destCoordEl.textContent = this.destCity
-        ? formatCoordinate(this.destCity.lat, this.destCity.lng)
-        : '—';
-    }
-    if (this.midpointCoordEl) {
-      if (sphericalMidpoint) {
-        const midLat = typeof sphericalMidpoint.lat === 'number'
-          ? sphericalMidpoint.lat
-          : (Array.isArray(sphericalMidpoint) ? sphericalMidpoint[1] : 0);
-        const midLng = typeof sphericalMidpoint.lng === 'number'
-          ? sphericalMidpoint.lng
-          : (Array.isArray(sphericalMidpoint) ? sphericalMidpoint[0] : 0);
-        this.midpointCoordEl.textContent = formatCoordinate(midLat, midLng);
-      } else {
-        this.midpointCoordEl.textContent = '—';
-      }
-    }
-
-    // 5. Antipodal Educational Callout Badge
-    if (this.antipodalBadge) {
-      this.antipodalBadge.style.display = isAntipodal ? 'block' : 'none';
-    }
+    const note = describeAntipodal(geodesicResult);
+    this.antipodalBadge.textContent = note;
+    this.antipodalBadge.style.display = note ? 'block' : 'none';
   }
 
   /**
@@ -1106,32 +997,123 @@ export class FlightHUD {
   }
 
   /**
-   * [eclipse-overlay] Fills and shows the description card. Content comes from
-   * eclipseToggle.getDescription(), which returns { title, lines: string[] }.
+   * [eclipse-overlay] Fills and shows the eclipse card.
+   *
+   * With eclipseToggle.scrubber (the event trial) the card is one line, name
+   * and readout, over a play button and a time slider:
+   *   scrubber = { title, min, max, step, value, startLabel, endLabel,
+   *                format(value) -> string, onInput(value), onPlay(playing) }
+   * Without it the card shows eclipseToggle.getDescription(): { title, lines }.
    */
   showEclipseCard() {
     if (!this.eclipseCard || !this.eclipseOptions) return;
-    const getter = this.eclipseOptions.getDescription;
-    const desc = (typeof getter === 'function' ? getter() : null) || { title: 'Total solar eclipse', lines: [] };
     const doc = this.doc;
     const body = this.eclipseCardBody;
     while (body.firstChild) body.removeChild(body.firstChild);
-    const title = doc.createElement('div');
-    title.className = 'hud-eclipse-card-title';
-    title.textContent = desc.title || '';
-    body.appendChild(title);
-    for (const line of desc.lines || []) {
-      const p = doc.createElement('p');
-      p.className = 'hud-eclipse-card-line';
-      p.textContent = line;
-      body.appendChild(p);
+    const scrubber = this.eclipseOptions.scrubber;
+    this.eclipseRange = null;
+    this.eclipseReadout = null;
+    this.eclipsePlayBtn = null;
+
+    if (scrubber) {
+      const line = doc.createElement('p');
+      line.className = 'eclipse-line';
+      const name = doc.createElement('span');
+      name.className = 'eclipse-name';
+      name.textContent = scrubber.title || 'Total solar eclipse';
+      const readout = doc.createElement('span');
+      readout.className = 'eclipse-readout';
+      readout.setAttribute('aria-live', 'off');
+      line.appendChild(name);
+      line.appendChild(readout);
+      body.appendChild(line);
+
+      const row = doc.createElement('div');
+      row.className = 'eclipse-scrub';
+      const play = doc.createElement('button');
+      play.type = 'button';
+      play.className = 'eclipse-play';
+      // The sweep may already be running when the card opens.
+      play.setAttribute('aria-label', scrubber.playing ? 'Pause the shadow' : 'Play the shadow along its track');
+      play.setAttribute('aria-pressed', String(!!scrubber.playing));
+      play.addEventListener('click', () => {
+        const next = play.getAttribute('aria-pressed') !== 'true';
+        this.setEclipsePlaying(next);
+        if (typeof scrubber.onPlay === 'function') scrubber.onPlay(next);
+      });
+      const range = doc.createElement('input');
+      range.type = 'range';
+      range.className = 'eclipse-range';
+      range.min = String(scrubber.min);
+      range.max = String(scrubber.max);
+      range.step = String(scrubber.step || 1);
+      range.value = String(scrubber.value);
+      range.setAttribute('aria-label', 'Time, Universal Time');
+      range.addEventListener('input', () => {
+        const value = Number(range.value);
+        this.setEclipseTime(value);
+        if (typeof scrubber.onInput === 'function') scrubber.onInput(value);
+      });
+      const end = (text) => {
+        const span = doc.createElement('span');
+        span.className = 'eclipse-end';
+        span.textContent = text || '';
+        return span;
+      };
+      row.appendChild(play);
+      row.appendChild(end(scrubber.startLabel));
+      row.appendChild(range);
+      row.appendChild(end(scrubber.endLabel));
+      body.appendChild(row);
+
+      this.eclipseRange = range;
+      this.eclipseReadout = readout;
+      this.eclipsePlayBtn = play;
+      this.setEclipseTime(Number(scrubber.value));
+    } else {
+      const getter = this.eclipseOptions.getDescription;
+      const desc = (typeof getter === 'function' ? getter() : null) || { title: 'Total solar eclipse', lines: [] };
+      const title = doc.createElement('div');
+      title.className = 'hud-eclipse-card-title';
+      title.textContent = desc.title || '';
+      body.appendChild(title);
+      for (const text of desc.lines || []) {
+        const p = doc.createElement('p');
+        p.className = 'hud-eclipse-card-line';
+        p.textContent = text;
+        body.appendChild(p);
+      }
     }
     this.eclipseCard.style.display = '';
+    if (typeof this.onLayoutChange === 'function') this.onLayoutChange();
+  }
+
+  /** [eclipse-overlay] Moves the slider and rewrites the readout. */
+  setEclipseTime(value) {
+    const scrubber = this.eclipseOptions && this.eclipseOptions.scrubber;
+    if (!scrubber || !this.eclipseRange) return;
+    this.eclipseRange.value = String(value);
+    const text = typeof scrubber.format === 'function' ? scrubber.format(value) : '';
+    this.eclipseReadout.textContent = text;
+    this.eclipseRange.setAttribute('aria-valuetext', text);
+  }
+
+  /** [eclipse-overlay] Reflects whether the sweep is playing. */
+  setEclipsePlaying(playing) {
+    if (!this.eclipsePlayBtn) return;
+    this.eclipsePlayBtn.setAttribute('aria-pressed', String(!!playing));
+    this.eclipsePlayBtn.setAttribute('aria-label', playing ? 'Pause the shadow' : 'Play the shadow along its track');
+  }
+
+  /** [eclipse-overlay] Height the card takes from the bottom of the view, in px. */
+  getBottomInset() {
+    return this.isEclipseCardVisible() ? (this.eclipseCard.offsetHeight || 0) + 16 : 0;
   }
 
   /** [eclipse-overlay] */
   hideEclipseCard() {
     if (this.eclipseCard) this.eclipseCard.style.display = 'none';
+    if (typeof this.onLayoutChange === 'function') this.onLayoutChange();
   }
 
   /** [eclipse-overlay] */
@@ -1147,6 +1129,7 @@ export class FlightHUD {
     if (this.originCombobox) {
       this.originCombobox.setSelectedCity(this.originCity);
     }
+    this._syncCityButtons();
     if (triggerCallback) {
       this.onOriginSelect(this.originCity);
     }
@@ -1160,6 +1143,7 @@ export class FlightHUD {
     if (this.destCombobox) {
       this.destCombobox.setSelectedCity(this.destCity);
     }
+    this._syncCityButtons();
     if (triggerCallback) {
       this.onDestSelect(this.destCity);
     }
@@ -1174,66 +1158,6 @@ export class FlightHUD {
   }
 
   /**
-   * Collapses/minimizes the HUD panel, revealing the full globe.
-   */
-  collapse() {
-    this.isCollapsed = true;
-    this.hudElement.classList.add('is-minimized');
-    if (this.handleBar) this.handleBar.setAttribute('aria-expanded', 'false');
-    if (this.floatingTrigger) this.floatingTrigger.classList.remove('hidden');
-    if (this.toggleBtn) {
-      const textEl = this.toggleBtn.querySelector('.btn-text');
-      if (textEl) textEl.textContent = 'Show';
-      const cIcon = this.toggleBtn.querySelector('.toggle-icon-collapse');
-      if (cIcon) cIcon.style.display = 'none';
-      const eIcon = this.toggleBtn.querySelector('.toggle-icon-expand');
-      if (eIcon) eIcon.style.display = '';
-    }
-    if (typeof this.onCollapseChange === 'function') {
-      this.onCollapseChange(true);
-    }
-  }
-
-  /**
-   * Expands the HUD panel to display complete flight controls and telemetry.
-   */
-  expand() {
-    this.isCollapsed = false;
-    this.hudElement.classList.remove('is-minimized');
-    if (this.handleBar) this.handleBar.setAttribute('aria-expanded', 'true');
-    if (this.floatingTrigger) this.floatingTrigger.classList.add('hidden');
-    if (this.toggleBtn) {
-      const textEl = this.toggleBtn.querySelector('.btn-text');
-      if (textEl) textEl.textContent = 'Hide';
-      const cIcon = this.toggleBtn.querySelector('.toggle-icon-collapse');
-      if (cIcon) cIcon.style.display = '';
-      const eIcon = this.toggleBtn.querySelector('.toggle-icon-expand');
-      if (eIcon) eIcon.style.display = 'none';
-    }
-    if (typeof this.onCollapseChange === 'function') {
-      this.onCollapseChange(false);
-    }
-  }
-
-  /**
-   * Toggles between expanded and minimized panel states.
-   */
-  toggleCollapse() {
-    if (this.isCollapsed) {
-      this.expand();
-    } else {
-      this.collapse();
-    }
-  }
-
-  /**
-   * Returns current collapse status.
-   */
-  getIsCollapsed() {
-    return this.isCollapsed;
-  }
-
-  /**
    * Returns a map of key DOM elements for automated test assertions.
    */
   getElements() {
@@ -1245,9 +1169,10 @@ export class FlightHUD {
       destInput: this.destCombobox?.input,
       destDropdown: this.destCombobox?.dropdown,
       destClearBtn: this.destCombobox?.clearBtn,
+      originBtn: this.originBtn,
+      destBtn: this.destBtn,
       swapBtn: this.swapBtn,
       recenterBtn: this.recenterBtn,
-      toggleBtn: this.toggleBtn,
       projToggle: this.projToggle,
       projectionToggle: this.projToggle,
       orthoBtn: this.orthoBtn,
@@ -1255,20 +1180,20 @@ export class FlightHUD {
       eclipseToggle: this.eclipseToggle, // [eclipse-overlay]
       eclipseBtn: this.eclipseBtn, // [eclipse-overlay]
       eclipseCard: this.eclipseCard, // [eclipse-overlay]
-      handleBar: this.handleBar,
-      floatingTrigger: this.floatingTrigger,
-      floatingSummary: this.floatingSummaryEl,
+      eclipseRange: this.eclipseRange, // [eclipse-overlay]
+      eclipseReadout: this.eclipseReadout, // [eclipse-overlay]
+      eclipsePlayBtn: this.eclipsePlayBtn, // [eclipse-overlay]
+      compassBtn: this.compassBtn,
+      compassNeedle: this.compassNeedle,
+      legend: this.legendElement,
+      backLink: this.backLink,
       antipodalBadge: this.antipodalBadge,
       telemetryCard: this.telemetryCard,
       distanceKm: this.distanceKmEl,
       distanceMiles: this.distanceMilesEl,
       durationEffective: this.durationEffectiveEl,
-      durationNominal: this.durationNominalEl,
-      windBadge: this.windBadgeEl,
-      windDesc: this.windDescEl,
-      originCoord: this.originCoordEl,
-      midpointCoord: this.midpointCoordEl,
-      destCoord: this.destCoordEl
+      windLine: this.windLineEl,
+      windKey: this.windKeyEl
     };
   }
 
@@ -1284,14 +1209,17 @@ export class FlightHUD {
     if (this.projToggle && this.projToggle.parentElement) {
       this.projToggle.parentElement.removeChild(this.projToggle);
     }
+    if (this.compassBtn && this.compassBtn.parentElement) {
+      this.compassBtn.parentElement.removeChild(this.compassBtn);
+    }
+    if (this.legendElement && this.legendElement.parentElement) {
+      this.legendElement.parentElement.removeChild(this.legendElement);
+    }
     if (this.eclipseToggle && this.eclipseToggle.parentElement) { // [eclipse-overlay]
       this.eclipseToggle.parentElement.removeChild(this.eclipseToggle);
     }
     if (this.eclipseCard && this.eclipseCard.parentElement) { // [eclipse-overlay]
       this.eclipseCard.parentElement.removeChild(this.eclipseCard);
-    }
-    if (this.floatingTrigger && this.floatingTrigger.parentElement) {
-      this.floatingTrigger.parentElement.removeChild(this.floatingTrigger);
     }
   }
 }

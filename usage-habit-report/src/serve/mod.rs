@@ -9,7 +9,7 @@
 
 pub mod data;
 pub mod html;
-mod radar;
+mod mix;
 pub mod routes;
 pub mod snapshot;
 pub mod value_html;

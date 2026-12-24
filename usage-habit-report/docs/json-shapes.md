@@ -215,7 +215,7 @@ own transcript, not its subagents.
 | `tools[].complete_months` | integer |
 | `tools[].mean_monthly_cost_usd` | number? |
 | `tools[].mean_multiple` | number? |
-| `tools[].pace` | `{ days: number, monthly_cost_usd: number?, multiple: number?, price_usd: number?, paid_usd: number?, plans: integer }?`; `monthly_cost_usd` is plan-covered cost as in `months[].multiple`; prices weighted as in `months[]` over the same days, `plans` counts plan lines with a list price that ran any of them, and `multiple` is over `price_usd` |
+| `tools[].pace` | `{ days: number, monthly_cost_usd: number?, multiple: number?, price_usd: number?, paid_usd: number?, plans: integer }?`; `monthly_cost_usd` is plan-covered cost as in `months[].multiple`, and 0 (not null) when the days hold no request at all, so an idle plan still counts in `combined`; prices weighted as in `months[]` over the same days, `plans` counts plan lines with a list price that ran any of them, and `multiple` is over `price_usd` |
 | `tools[].credits` | `{ first_at, last_at: string, first_balance, last_balance, spent, spent_at_limit, spent_near_resets, added: number, credit_funded: Tokens }?` (Codex; each account's balance followed on its own, then added up) |
 | `tools[].session_shares[]` | `{ plan: string, session_pool, weekly_pool: string?, windows: integer, weekly_percent: number? }`, per tier |
 

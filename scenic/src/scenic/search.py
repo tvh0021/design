@@ -54,7 +54,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-from .route import MIN_COST, RoadGraph, Route
+from .route import MIN_COST, RoadGraph, Route, road_name
 
 if TYPE_CHECKING:
     from .history import HistoryBias
@@ -162,6 +162,7 @@ class Moments:
     feature: np.ndarray | None = None  # named lake, bay, river, falls ...; None if unnamed or generic
     group: np.ndarray | None = None  # the water body a bay belongs to (parent_feature), else feature
     town_of_edge: np.ndarray | None = None  # id of the town whose main street the edge is on, -1 if none
+    road: np.ndarray | None = None  # the road named in the label, as in edges.parquet
 
     @classmethod
     def from_table(cls, t, n_edges: int) -> "Moments":
@@ -178,9 +179,12 @@ class Moments:
                                      dtype=object)
         feat = named(col("feature"))
         group = named(col("parent_feature")) if "parent_feature" in t.column_names else feat
+        road = col("road") if "road" in t.column_names else np.full(len(ids), None, dtype=object)
+        label = np.asarray([lab.replace(r, road_name(r)) if r and ";" in r else lab
+                            for lab, r in zip(col("label"), road)], dtype=object)
         return cls(id=ids[order], m=num("m").astype(np.float64), x=num("x"), y=num("y"), lon=num("lon"),
-                   lat=num("lat"), edge=num("edge_idx").astype(np.int64), type=col("type"), label=col("label"),
-                   of_edge=of_edge, feature=feat, group=group, town_of_edge=town_of_edge)
+                   lat=num("lat"), edge=num("edge_idx").astype(np.int64), type=col("type"), label=label,
+                   of_edge=of_edge, feature=feat, group=group, town_of_edge=town_of_edge, road=road)
 
     @property
     def body(self) -> np.ndarray | None:
@@ -199,17 +203,22 @@ class Moments:
                    np.zeros(0, object), np.full(n_edges, -1, np.int32), np.zeros(0, object), np.zeros(0, object))
 
 
+REASONS = ("water", "hills", "views", "countryside")  # the four signals of the raw score: W, H, V, L
+
+
 @dataclass
 class Context:
     g: RoadGraph
     S: np.ndarray
     moments: Moments
     cfg: dict  # the [route] section of config/score.toml
+    parts: np.ndarray | None = None  # per edge, each signal's share of the raw score (REASONS order)
 
     @classmethod
     def load(cls, graph_dir: Path | None = None, score_dir: Path | None = None, cfg: dict | None = None,
              g: RoadGraph | None = None) -> "Context":
         import pyarrow as pa
+        import pyarrow.parquet as pq
 
         from . import data_dir
         from .graph import edges_fingerprint, read_edges_fingerprint
@@ -219,9 +228,16 @@ class Context:
         graph_dir = Path(graph_dir or data_dir() / "graph")
         score_dir = Path(score_dir or data_dir() / "score")
         g = g or RoadGraph.load(graph_dir)
+        names = set(pq.read_schema(score_dir / "scores.parquet").names)
+        has_parts = {"W", "H", "V", "L"} <= names
         t = load(graph_dir / "edges.parquet", score_dir / "scores.parquet",
-                 columns=["S"], edges_table=g.edges_table)
+                 columns=["S", *("WHVL" if has_parts else "")], edges_table=g.edges_table)
         S = np.array(t.column("S").to_numpy(), dtype=np.float64, copy=True)
+        parts = None
+        if has_parts:  # raw = 0.40 W + 0.30 H + 0.15 V + 0.15 L (scenic.score.combine)
+            w = load_config()["combine"]
+            parts = np.column_stack([np.float32(w[k]) * t.column(c).to_numpy() for c, k in
+                                     (("W", "w_water"), ("H", "w_hills"), ("V", "w_views"), ("L", "w_land"))])
         del t
         mp = score_dir / "moments.parquet"
         if mp.exists():
@@ -233,7 +249,7 @@ class Context:
             mom = Moments.empty(g.n_edges)
         pa.default_memory_pool().release_unused()
         cfg = cfg if cfg is not None else load_config()["route"]
-        return cls(g=g, S=S, moments=mom, cfg=cfg)
+        return cls(g=g, S=S, moments=mom, cfg=cfg, parts=parts)
 
 
 # --------------------------------------------------------------------------
@@ -400,6 +416,93 @@ def passed_moments(route: Route, g: RoadGraph, mom: Moments, cfg: dict) -> tuple
     return ids, np.asarray([pos[k] for k in ids])
 
 
+def edge_point_ends(g: RoadGraph, edges: np.ndarray) -> np.ndarray:
+    """Index in a route's geometry of the last point of each edge driven
+    (`RoadGraph._geometry` joins edges at their shared node)."""
+    edges = np.asarray(edges, dtype=np.int64)
+    if g.geom_off is None:
+        return np.arange(1, len(edges) + 1)
+    off = np.asarray(g.geom_off)
+    return np.cumsum(off[edges + 1] - off[edges] - 1)
+
+
+@dataclass
+class Stop:
+    """Where a route meets a moment."""
+
+    lat: float
+    lon: float
+    minutes: float  # drive time from the start
+    edge: int | None  # the edge driven there (None when the geometry does not follow the edges)
+    moved: bool  # the route misses the moment's own point
+
+
+def moment_stops(route: Route, g: RoadGraph, mom: Moments, ids, radius_m: float = 100.0) -> dict[int, Stop]:
+    """The point of the route that stands for each moment in `ids`.
+
+    A moment is a cluster of road edges up to 2 km long, on one or more
+    roads, and its own point is the middle of the best edge. A route earns
+    it by driving any member edge, so that point can be over a km away on a
+    road the route never takes. The stop is therefore the nearest point of
+    the route when it passes within `radius_m`, and otherwise the nearest
+    point on the member edges it drives. When two passes are equally near
+    (out and back), it is the first."""
+    from scipy.spatial import cKDTree
+
+    e = np.asarray(route.edges, dtype=np.int64)
+    geo = np.asarray(route.geometry, dtype=np.float64).reshape(-1, 2)
+    ids = [int(i) for i in ids]
+    if not ids or len(e) == 0 or len(geo) < 2:
+        return {}
+    x, y = _to5070(geo[:, 0], geo[:, 1])
+    cum = np.concatenate([[0.0], np.cumsum(np.hypot(np.diff(x), np.diff(y)))])  # distance at each point
+    cum_s = np.concatenate([[0.0], np.cumsum(g.time_s[e])])
+    px, py, along = _densify(x, y, 10.0)
+    ends = edge_point_ends(g, e)
+    if ends[-1] == len(geo) - 1:
+        knots = cum[np.concatenate([[0], ends])]  # distance at each edge boundary
+        at = np.clip(np.searchsorted(knots, along, side="right") - 1, 0, len(e) - 1)  # edge driven at each sample
+    else:  # geometry does not follow the edge layout: spread time by distance
+        knots = cum_s / cum_s[-1] * cum[-1] if cum_s[-1] > 0 else np.linspace(0, cum[-1], len(cum_s))
+        at = None
+    pts = np.column_stack([px, py])
+    tree = cKDTree(pts)
+    out: dict[int, Stop] = {}
+    for i in ids:
+        p = np.array([mom.x[i], mom.y[i]], dtype=np.float64)
+        d, _ = tree.query(p)
+        near = np.asarray(tree.query_ball_point(p, d + 10.0))
+        moved = d > radius_m
+        if moved and at is not None:
+            member = mom.town_of_edge if mom.is_town[i] and mom.town_of_edge is not None else mom.of_edge
+            on = np.flatnonzero(member[e[at]] == i)
+            if len(on):
+                dd = np.hypot(px[on] - p[0], py[on] - p[1])
+                near = on[dd <= dd.min() + 10.0]
+        k = int(near.min())
+        s = along[k]
+        out[i] = Stop(lat=float(np.interp(s, cum, geo[:, 1])), lon=float(np.interp(s, cum, geo[:, 0])),
+                      minutes=float(np.interp(s, knots, cum_s)) / 60, edge=int(e[at[k]]) if at is not None else None,
+                      moved=bool(moved))
+    return out
+
+
+def stop_label(g: RoadGraph, mom: Moments, i: int, stop: Stop | None) -> str:
+    """The moment's label, naming the road the route is on when the stop had
+    to move to another road ("Skaneateles Lake on US 20 near Mandana")."""
+    label = str(mom.label[i])
+    old = road_name(mom.road[i]) if mom.road is not None else ""
+    if stop is None or not stop.moved or stop.edge is None or not old or g.edges_table is None:
+        return label
+    row = g.edges_table.select(["ref", "name"]).slice(stop.edge, 1).to_pylist()[0]
+    new = road_name(row["ref"] or row["name"])
+    if not new or new == old or old in (road_name(row["ref"]), road_name(row["name"])):
+        return label
+    if f" on {old}" in label:
+        return label.replace(f" on {old}", f" on {new}", 1)
+    return new + label[len(old):] if label.startswith(old) else label
+
+
 def credit_moments(ids: np.ndarray, pos: np.ndarray, m: np.ndarray, spacing_m: float, cap: int,
                    feature=None, feature_spacing_m: float = 0.0) -> np.ndarray:
     """Moments that earn credit: best m first, each at least `spacing_m`
@@ -536,6 +639,7 @@ class SearchResult:
     spur_rejections: int = 0
     shared: dict = field(default_factory=dict)  # budget -> smaller budget whose pick it repeats
     history: dict | None = None
+    truncated: bool = False  # the time budget ran out before every candidate was built
 
 
 def route_overlap(a: Route, b: Route, length_m: np.ndarray) -> float:
@@ -688,7 +792,12 @@ def search(
     log=None,
     *,
     history: HistoryBias | None = None,
+    time_budget_s: float | None = None,
 ) -> SearchResult | None:
+    """`time_budget_s`: stop building candidate routes this long after the
+    start and pick among those built so far (`truncated` is then true). The
+    fastest route is always built; candidates come in a fixed order, so a
+    larger budget only ever adds routes. None (default): build them all."""
     g, S, mom, cfg = ctx.g, ctx.S, ctx.moments, ctx.cfg
     hist_active = _history_active(history, ctx)
     edge_mult = (
@@ -703,6 +812,11 @@ def search(
     )
     secs: dict[str, float] = {}
     t_start = time.monotonic()
+    truncated = False
+
+    def late() -> bool:
+        return time_budget_s is not None and time.monotonic() - t_start > time_budget_s
+
     budgets = sorted(cfg["budgets"])
     cap = budgets[-1]
     src, ds = g.snap(*a_latlon)
@@ -737,6 +851,9 @@ def search(
     lam_v = float(cfg["via_lambda"])
     GV: CostGraph | None = T if (lam_v == 0.0 and not hist_active) else None
     for lam in cfg["lambdas"]:
+        if late():
+            truncated = True
+            break
         cost = g.time_s * (1 + lam * (1 - S))
         if edge_mult is not None:
             cost = cost * edge_mult
@@ -756,6 +873,9 @@ def search(
         for sr in kept.routes:
             used[sr.route.edges] = True
         for lam in cfg["alt_lambdas"]:
+            if late():
+                truncated = True
+                break
             cost = g.time_s * (1 + lam * (1 - S))
             if edge_mult is not None:
                 cost = cost * edge_mult
@@ -830,6 +950,9 @@ def search(
     for seed in seeds:
         seq = [seed]
         for step in range(int(cfg["via_max_moments"])):
+            if late():
+                truncated = True
+                break
             ids = "+".join(str(v[3]) for v in seq)
             rv = _build_via(g, GV, src, dst, seq)
             kept.add(rv, f"via {ids} (lambda {lam_v:g})", [v[3] for v in seq])
@@ -905,6 +1028,7 @@ def search(
         spur_rejections=kept.spur_rejections,
         shared=shared,
         history=dict(history.diagnostics) if hist_active and history is not None else None,
+        truncated=truncated,
     )
 
 
@@ -916,16 +1040,21 @@ def main_roads(g: RoadGraph, route: Route, top: int = 4, min_km: float = 1.0) ->
     return [(lab, km) for lab, km in g.road_summary(route, top=top) if km >= min_km]
 
 
-def describe(ctx: Context, sr: ScenicRoute) -> dict:
+def describe(ctx: Context, sr: ScenicRoute, stops: dict[int, Stop] | None = None) -> dict:
+    """The route's numbers and its credited moments, each at the point where
+    the route meets it (`moment_stops`, passed in when already at hand)."""
     mom = ctx.moments
+    if stops is None:
+        stops = moment_stops(sr.route, ctx.g, mom, sr.moments, ctx.cfg["moment_radius_m"])
+    pos = lambda i: (stops[i].lat, stops[i].lon) if i in stops else (float(mom.lat[i]), float(mom.lon[i]))  # noqa: E731
     out = {
         "origin": sr.origin,
         "minutes": round(sr.minutes, 1), "ratio": round(sr.ratio, 3), "km": round(sr.km, 1),
         "scenic_minutes": round(sr.scenic_min, 1), "moment_points": round(sr.moment_pts, 2),
         "score": round(sr.score, 1), "mean_S": round(sr.mean_S, 3),
         "moments": [{"id": int(i), "type": str(mom.type[i]), "m": round(float(mom.m[i]), 2),
-                     "label": str(mom.label[i]), "lat": round(float(mom.lat[i]), 5),
-                     "lon": round(float(mom.lon[i]), 5)} for i in sr.moments],
+                     "label": stop_label(ctx.g, mom, i, stops.get(i)), "lat": round(pos(i)[0], 5),
+                     "lon": round(pos(i)[1], 5)} for i in sr.moments],
         "moments_passed": len(sr.passed),
         "roads": [(lab, round(km, 1)) for lab, km in main_roads(ctx.g, sr.route, top=6)],
     }

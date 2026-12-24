@@ -6,6 +6,8 @@ Date: 2026-10-21
 
 Accepted. Extends the progressive WebGL terrain texture pipeline.
 
+Amended 2026-12-23: the 16k texture is no longer fetched straight after the 8k one. It is fetched the first time the view is close enough to show it (`needsUltra`, 70% of the 8k texture's own resolution). The 8k and 16k images are decoded in a worker and uploaded in strips into a second texture, so the texture in use is still there if memory runs out and nothing has to be uploaded again.
+
 ## Context
 
 The globe renderer previously used a progressive two-tier terrain pipeline: a 4096x2048 base texture (`etopo.jpg`, 1.8 MB) loaded on first paint, followed by an 8192x4096 high-resolution texture (`etopo-8k.jpg`, 6.1 MB) on GPUs with `MAX_TEXTURE_SIZE >= 8192` and `deviceMemory >= 4`. At regional zoom on a desktop display the 8k texture (about 2.7 km per texel at the equator) is visibly soft.

@@ -214,6 +214,9 @@ pub fn check(
         if needles.iter().any(|candidate| body.contains(candidate)) {
             bail!("privacy guard failed: private store value found in export");
         }
+        if let Some(found) = habit_findings(&body).first() {
+            bail!("privacy guard failed: habit data found in export ({found})");
+        }
         if without_public_urls(&body, public_projects).contains("https://") {
             bail!("privacy guard failed: unapproved external URL found in export");
         }
@@ -344,4 +347,315 @@ pub fn audit(
             word_match,
         })
         .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Habit data: nothing finer than one week
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAY_WORDS: [&str; 14] = [
+    "Mon",
+    "Tue",
+    "Wed",
+    "Thu",
+    "Fri",
+    "Sat",
+    "Sun",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+];
+/// Markup and copy that only the weekday-by-hour activity map produces.
+const ACTIVITY_MARKERS: [&str; 9] = [
+    "id=\"activity\"",
+    "id=\"map\"",
+    "class=\"map\"",
+    "data-readout",
+    "hour-bar",
+    "day-bar",
+    "Peak slot",
+    "busiest hour",
+    "by weekday",
+];
+
+/// Whether `text` holds a clock time such as `09:20` or `7:05`: one or two
+/// digits, a colon, two digits, with no digit on either side.
+fn has_clock_time(text: &str) -> bool {
+    let b = text.as_bytes();
+    (0..b.len()).any(|i| {
+        if b[i] != b':' || i == 0 || i + 2 >= b.len() {
+            return false;
+        }
+        let digits_before = b[..i]
+            .iter()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .count();
+        let boundary_before = b[..i - digits_before]
+            .last()
+            .is_none_or(|c| !c.is_ascii_alphanumeric() && *c != b'.');
+        (1..=2).contains(&digits_before)
+            && boundary_before
+            && b[i + 1].is_ascii_digit()
+            && b[i + 2].is_ascii_digit()
+            && b.get(i + 3).is_none_or(|c| !c.is_ascii_digit())
+    })
+}
+
+/// Day numbers (days since year 0, 365-day years) of every calendar date in
+/// `text`: `16 Dec`, `16 Dec 2026` and `2026-12-16`. A date with no year gets
+/// year 0, so only its place in the year counts.
+fn day_dates(text: &str) -> Vec<i64> {
+    const BEFORE: [i64; 12] = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334];
+    let b = text.as_bytes();
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let s = text.get(from..from + len)?;
+        s.bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| s.parse().ok())?
+    };
+    let mut out = Vec::new();
+    for i in 0..b.len() {
+        if !b[i].is_ascii_digit() || (i > 0 && b[i - 1].is_ascii_alphanumeric()) {
+            continue;
+        }
+        // 2026-12-16
+        if let (Some(y), Some(m), Some(d)) = (num(i, 4), num(i + 5, 2), num(i + 8, 2))
+            && b.get(i + 4) == Some(&b'-')
+            && b.get(i + 7) == Some(&b'-')
+            && b.get(i + 10).is_none_or(|c| !c.is_ascii_digit())
+            && (1..=12).contains(&m)
+            && (1..=31).contains(&d)
+        {
+            out.push(y * 365 + BEFORE[m as usize - 1] + d);
+            continue;
+        }
+        // 16 Dec, 16 Dec 2026
+        let len = if b.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            2
+        } else {
+            1
+        };
+        let (Some(d), Some(name)) = (num(i, len), text.get(i + len + 1..i + len + 4)) else {
+            continue;
+        };
+        let Some(m) = MONTHS.iter().position(|k| *k == name) else {
+            continue;
+        };
+        if b[i + len] != b' '
+            || !(1..=31).contains(&d)
+            || b.get(i + len + 4).is_some_and(u8::is_ascii_alphanumeric)
+        {
+            continue;
+        }
+        let year = (b.get(i + len + 4) == Some(&b' '))
+            .then(|| num(i + len + 5, 4))
+            .flatten()
+            .unwrap_or(0);
+        out.push(year * 365 + BEFORE[m] + d);
+    }
+    out
+}
+
+/// Whether two of the dates in one chart or table sit less than a week apart,
+/// which makes it a per-day series. Dates without a year compare by their
+/// place in the year, across the new year too.
+fn has_daily_series(chunk: &str) -> bool {
+    let dates = day_dates(chunk);
+    dates.iter().enumerate().any(|(i, a)| {
+        dates[i + 1..].iter().any(|b| {
+            let gap = if *a < 366 || *b < 366 {
+                let g = (a % 365 - b % 365).abs();
+                g.min(365 - g)
+            } else {
+                (a - b).abs()
+            };
+            (1..7).contains(&gap)
+        })
+    })
+}
+
+/// Habit data in one exported document, as short fixed descriptions that
+/// never quote the page. The public snapshot may hold weekly and monthly
+/// totals and other aggregates, and nothing that resolves usage by hour of
+/// day, by weekday, or by single day:
+///
+/// - the weekday-by-hour activity map, its sentence and its readout;
+/// - a weekday name or a clock time anywhere in the markup;
+/// - a table or chart whose dates are less than a week apart.
+///
+/// Inline styles and scripts are not data and are skipped.
+pub fn habit_findings(document: &str) -> Vec<&'static str> {
+    let body = body_text(document);
+    let mut found = Vec::new();
+    if ACTIVITY_MARKERS.iter().any(|m| body.contains(m)) {
+        found.push("activity map");
+    }
+    if WEEKDAY_WORDS.iter().any(|w| contains_whole_word(&body, w)) {
+        found.push("weekday label");
+    }
+    if has_clock_time(&body) {
+        found.push("hour-of-day label");
+    }
+    for (open, close) in [("<table", "</table>"), ("<svg", "</svg>")] {
+        let mut rest = body.as_str();
+        while let Some(start) = rest.find(open) {
+            let end = rest[start..]
+                .find(close)
+                .map_or(rest.len(), |e| start + e + close.len());
+            if has_daily_series(&rest[start..end]) {
+                found.push("per-day series");
+                break;
+            }
+            rest = &rest[end..];
+        }
+    }
+    found.dedup();
+    found
+}
+
+#[cfg(test)]
+mod habit_tests {
+    use super::*;
+
+    #[test]
+    fn clock_times_weekdays_and_daily_series_are_found() {
+        assert!(has_clock_time("to 09:20, local"));
+        assert!(has_clock_time("Mon 7:05"));
+        assert!(has_clock_time("UTC-05:00"));
+        for clean in ["flex:12.00", "width:45.0%", "ratio 3:1", "v1.2:30", "12:345", "a:12"] {
+            assert!(!has_clock_time(clean), "{clean}");
+        }
+        assert_eq!(day_dates("from 9 Dec, 16 Dec 2026 and 2026-12-16, 40 Dec, 3 Decks"), [
+            343,
+            2026 * 365 + 350,
+            2026 * 365 + 350
+        ]);
+        // Weekly labels are a week apart; daily ones are not.
+        assert!(!has_daily_series("<td>from 2 Dec</td><td>from 9 Dec</td><td>from 16 Dec</td>"));
+        assert!(!has_daily_series("<td>from 23 Dec</td><td>from 30 Dec</td><td>from 6 Jan</td>"));
+        assert!(has_daily_series("<td>9 Dec</td><td>10 Dec</td>"));
+        assert!(has_daily_series("<td>30 Dec</td><td>2 Jan</td>"));
+        assert!(has_daily_series("<td>2026-12-09</td><td>2026-12-12</td>"));
+
+        assert_eq!(habit_findings("<body><p>4 weeks to 16 Dec 2026.</p></body>"), [""; 0]);
+        assert_eq!(
+            habit_findings("<style>.x{a:12:30}</style><body><section id=\"activity\"></section></body>"),
+            ["activity map"]
+        );
+        assert_eq!(habit_findings("<body>Generated Wed 16 Dec</body>"), ["weekday label"]);
+        assert_eq!(habit_findings("<body>Wednesday</body>"), ["weekday label"]);
+        assert_eq!(habit_findings("<body>Wedge Sunset Monitor</body>"), [""; 0]);
+        assert_eq!(habit_findings("<body title=\"at 23:00\"></body>"), ["hour-of-day label"]);
+        assert_eq!(
+            habit_findings("<body><table><tr><th>9 Dec 2026</th><th>11 Dec 2026</th></tr></table></body>"),
+            ["per-day series"]
+        );
+        // Plan dates in prose are not a series; a table of weeks is not daily.
+        assert_eq!(
+            habit_findings("<body><p>from 9 Dec 2026, until 10 Dec 2026</p><table><tr><th>from 2 Dec</th><th>from 9 Dec</th></tr></table></body>"),
+            [""; 0]
+        );
+    }
+
+    /// The one full date a public page may state is the day it was generated.
+    fn exact_dates_except(page: &str, generated: &str) -> Vec<i64> {
+        day_dates(&body_text(page).replace(generated, ""))
+            .into_iter()
+            .filter(|d| *d >= 1000 * 365)
+            .collect()
+    }
+
+    /// The guard the publish step runs: every page of a generated public
+    /// snapshot is free of habit data, and the same store's private pages are
+    /// not, so the check is known to see what it forbids.
+    #[test]
+    fn generated_public_snapshot_holds_nothing_finer_than_a_week() {
+        let now = 1_797_400_000_000i64;
+        let store = populated_template_store(now).unwrap();
+        let subs = crate::config::parse(
+            "[subscriptions]\ncodex = 20 \"P1\" until=2026-12-04\ncodex = 40 \"P2\" from=2026-12-05",
+        )
+            .unwrap()
+            .subscriptions;
+        let pages = crate::serve::snapshot::render_pages_with(
+            &store.conn,
+            None,
+            BTreeMap::new(),
+            &subs,
+            now,
+        )
+        .unwrap();
+        assert_eq!(pages.len(), 17);
+        // The one date is the Sunday that closes the last whole week.
+        let closed = crate::value::week_close(now, &chrono::Local);
+        let generated = crate::serve::routes::date_label(closed, &chrono::Local);
+        for (name, page) in &pages {
+            assert!(page.contains(&format!("in whole weeks to {generated}.")), "{name}");
+            assert_eq!(exact_dates_except(page, &generated), [0i64; 0], "{name}");
+            assert_eq!(habit_findings(page), [""; 0], "{name}");
+            for marker in [
+                "<section id=\"activity\"",
+                "id=\"map\"",
+                "id=\"readout\"",
+                "Runs averaged",
+                "local time",
+                "UTC",
+            ] {
+                assert!(!page.contains(marker), "{name} holds {marker}");
+            }
+        }
+        // The weekly spend chart and the monthly history are still there.
+        let index = &pages.iter().find(|p| p.0 == "index.html").unwrap().1;
+        assert!(index.contains("<section id=\"spend\""));
+        assert!(index.contains("Exact weekly figures"));
+        let value = &pages.iter().find(|p| p.0 == "value.html").unwrap().1;
+        assert!(value.contains("Monthly history"));
+        // Plans print as they are counted, in whole months: the change of
+        // 5 Dec counts from the first, so P1 reads as ending with November.
+        assert!(value.contains("until Nov 2026"));
+        assert!(value.contains("from Dec 2026"));
+        // The pace always spans the full 28 days, so no tool is marked as
+        // short of them: a shorter span would date its first use.
+        assert!(!value.contains("under 28d"));
+        // Nothing is stated for one stretch of hours or days.
+        assert!(!value.contains("&ge; $"));
+
+        // Negative control: the private pages of this store do hold habit data.
+        let tz = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let private = crate::serve::routes::load_page_with(
+            &store.conn,
+            crate::serve::routes::Params::default(),
+            &subs,
+            now,
+            &tz,
+            None,
+            crate::value::Detail::Exact,
+        )
+        .unwrap();
+        let found = habit_findings(&crate::serve::html::render(&private));
+        for kind in ["activity map", "weekday label", "hour-of-day label"] {
+            assert!(found.contains(&kind), "private page lacks {kind}");
+        }
+        let value = crate::serve::routes::load_value_page_with(
+            &store.conn,
+            &subs,
+            now,
+            &tz,
+            None,
+            crate::value::Detail::Exact,
+        )
+        .unwrap();
+        let html = crate::serve::value_html::render(&value);
+        assert!(html.contains("Runs averaged"));
+        let found = habit_findings(&html);
+        assert!(found.contains(&"hour-of-day label"), "{found:?}");
+        assert!(found.contains(&"weekday label"), "{found:?}");
+    }
 }

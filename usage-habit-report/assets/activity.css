@@ -1,0 +1,253 @@
+
+/* Private activity map (weekday by hour). Appended to dashboard.css on the
+   local dashboard only; the public snapshot never carries these rules. */
+/* Activity heatmap table with integrated hourly + weekday cadence bars */
+.activity {
+  margin-top: 20px;
+  --bar: var(--all);
+}
+
+.activity[data-tool] {
+  --bar: var(--ramp);
+}
+
+.map-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+table.map {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 4px;
+  table-layout: fixed;
+  font: 13px var(--mono);
+  color: var(--muted);
+}
+
+table.map th,
+table.map td {
+  border: 0;
+  padding: 0;
+  background: transparent;
+}
+
+table.map col.col-day {
+  width: 42px;
+}
+
+table.map col.col-total {
+  width: 12%;
+}
+
+table.map tr.hour-bars th.hour-bar {
+  height: 68px;
+  vertical-align: bottom;
+}
+
+table.map .hbar {
+  display: flex;
+  align-items: flex-end;
+  height: 68px;
+  padding: 0 12%;
+}
+
+table.map .hbar i {
+  display: block;
+  width: 100%;
+  background: var(--bar);
+  border-radius: 3px;
+  min-height: 2px;
+}
+
+table.map .hbar i.zero {
+  min-height: 0;
+  height: 0;
+}
+
+table.map tr.hour-ticks th {
+  font: 12px var(--mono);
+  color: var(--muted);
+  text-align: center;
+  padding: 2px 0 4px;
+  font-weight: 400;
+}
+
+table.map tr.hour-ticks th.h-total {
+  padding-left: 10px;
+  text-align: left;
+}
+
+table.map tbody th {
+  font: 13px var(--mono);
+  color: var(--muted);
+  text-align: left;
+  font-weight: 400;
+  padding-right: 4px;
+}
+
+table.map tbody tr:hover {
+  background: transparent;
+}
+
+table.map td.c {
+  height: clamp(24px, 2.3vw, 34px);
+  border-radius: 5px;
+  background: var(--wash);
+  cursor: crosshair;
+}
+
+table.map td.c:hover,
+table.map td.c:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+table.map td.day-bar {
+  padding-left: 10px;
+  vertical-align: middle;
+}
+
+table.map .dbar {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+table.map .dbar i {
+  display: block;
+  height: 14px;
+  background: var(--bar);
+  border-radius: 3px;
+  min-width: 2px;
+}
+
+table.map .dbar i.zero {
+  min-width: 0;
+  width: 0;
+}
+
+.map-foot {
+  margin-top: 14px;
+  padding: 12px 16px;
+  background: var(--wash);
+  border-radius: 8px;
+}
+
+.readout {
+  margin: 0;
+  font: 13px var(--mono);
+  color: var(--ink);
+}
+
+@media (max-width: 1000px) and (min-width: 741px) {
+  table.map tr.hour-ticks th:not([data-major]):not(.h-total):not(.corner) {
+    font-size: 0;
+  }
+}
+
+
+@media (max-width: 740px) {
+
+  table.map {
+    border-spacing: 2px;
+  }
+
+  table.map col.col-day {
+    width: 28px;
+  }
+
+  table.map col.col-total {
+    width: 9%;
+  }
+
+  table.map tr.hour-bars th.hour-bar,
+  table.map .hbar {
+    height: 44px;
+  }
+
+  table.map tr.hour-ticks th {
+    font-size: 0;
+    overflow: visible;
+  }
+
+  table.map tr.hour-ticks th[data-mobile-tick] {
+    font-size: 10px;
+  }
+
+  table.map tr.hour-ticks th.h-total {
+    font-size: 0;
+    padding-left: 2px;
+  }
+
+  table.map tbody th {
+    font-size: 10px;
+  }
+
+  table.map td.c {
+    border-radius: 2px;
+    height: 15px;
+  }
+
+  table.map td.day-bar {
+    padding-left: 3px;
+  }
+
+  table.map .dbar i {
+    height: 9px;
+  }
+
+  .map-foot {
+    padding: 10px 12px;
+  }
+
+  .readout {
+    font-size: 12px;
+    min-height: 36px;
+  }
+}
+
+
+@media print {
+  table.map {
+    break-inside: avoid;
+  }
+
+  .map-wrap {
+    overflow: visible;
+  }
+}
+
+/* Colour scale: continuous, square-root, with numbers. */
+.scale {
+  display: grid;
+  grid-template-columns: auto minmax(160px, 240px);
+  gap: 2px 12px;
+  align-items: center;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.scale .ramp {
+  height: 12px;
+  border-radius: 3px;
+  background: linear-gradient(to right in oklab, var(--wash), var(--bar));
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+
+.scale .ticks {
+  grid-column: 2;
+  display: flex;
+  justify-content: space-between;
+  font: 11.5px var(--mono);
+}
+
+@media (max-width: 740px) {
+  .scale {
+    grid-template-columns: 100%;
+  }
+
+  .scale .ticks {
+    grid-column: 1;
+  }
+}

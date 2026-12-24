@@ -22,6 +22,13 @@ from .graph import EARTH_RADIUS_M, edges_fingerprint, haversine_m, read_edge_del
 MIN_COST = 1e-6  # csgraph needs strictly positive weights on stored entries
 
 
+def road_name(label: str | None) -> str:
+    """A road's name for people: OSM joins the numbers of a shared road with
+    semicolons ("US 20;NY 5"); this gives "US 20 and NY 5"."""
+    parts = list(dict.fromkeys(x.strip() for x in (label or "").split(";") if x.strip()))
+    return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}" if parts else ""
+
+
 def load_delay_time(path: Path, edges) -> np.ndarray:
     """time_s from edge_delays.parquet, which must have been built for
     `edges` (the edges.parquet table): same rows in the same order, checked
@@ -279,6 +286,6 @@ class RoadGraph:
         sub = self.edges_table.select(["ref", "name", "highway"]).take(route.edges).to_pylist()
         km: dict[str, float] = {}
         for row, e in zip(sub, route.edges):
-            label = row["ref"] or row["name"] or _CLASS_WORDS.get(row["highway"], row["highway"])
+            label = road_name(row["ref"] or row["name"]) or _CLASS_WORDS.get(row["highway"], row["highway"])
             km[label] = km.get(label, 0.0) + self.length_m[e] / 1000
         return sorted(km.items(), key=lambda kv: -kv[1])[:top]

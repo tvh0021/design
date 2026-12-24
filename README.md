@@ -1,6 +1,6 @@
 # design
 
-Small, standalone projects that I built. The first two are live at
+Small, standalone projects that I built. The first three are live at
 [tvh0021.github.io/design](https://tvh0021.github.io/design/); the rest are
 command-line tools in `cli/`.
 
@@ -9,7 +9,8 @@ command-line tools in `cli/`.
 Browser app in `maps/`. Pick two cities and it draws the shortest path between
 them on an orthographic globe, with the distance, the spherical midpoint, and
 an estimated flight time. Plain JavaScript, no build step. The city list is the
-10,000 most populous cities.
+10,000 most populous cities in the [SimpleMaps World Cities Database](https://simplemaps.com/data/world-cities)
+(basic edition, CC BY 4.0).
 
 Live at [/design/map/](https://tvh0021.github.io/design/map/).
 Design notes are in `maps/docs/`.
@@ -19,12 +20,24 @@ npm start   # serve locally
 npm test    # run the test suite
 ```
 
+## Maps for Wanderers
+
+Route planner in `scenic/`. It finds scenic drives across New York State from
+OpenStreetMap data: a route between two places with a little extra time to
+spend, or a loop from one place. Python, with a static page of ready-made
+drives in `scenic/site/`.
+
+Live at [/design/wanderers/](https://tvh0021.github.io/design/wanderers/).
+See `scenic/README.md` and `scenic/docs/`.
+
 ## usage-habit-report
 
 Rust CLI in `usage-habit-report/`. It reads the local logs of Claude Code,
 Codex and Antigravity into SQLite and reports token usage, estimated API cost,
 model mix, task labels, subagent fan-out, and active time with idle gaps
-removed. No prompt or response text is stored. `serve` opens a local dashboard
+removed. No response text is stored, and of the prompts only the first line of
+each session's opening prompt, kept locally as the session's name; the public
+snapshot carries no session names. `serve` opens a local dashboard
 and regenerates the public snapshot in `usage-habit-report/site/`, which the
 Pages deploy publishes from `main` to [/design/usage/](https://tvh0021.github.io/design/usage/).
 `publish` builds the snapshot commit directly on top of `origin/main` and

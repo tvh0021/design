@@ -1,0 +1,12 @@
+# What `scenic serve`, `scenic runtime` and `scenic setup --prebuilt/--bundle` import.
+# The data-building commands (setup without a bundle, build-graph, score, calibrate,
+# places build, --png maps) also need osmium, rasterio, pyshp and matplotlib: for those,
+# install the package normally (`pip install .`).
+#
+#   pip install -r requirements-serve.txt
+#   pip install --no-deps .
+numpy>=1.26
+scipy>=1.11
+pyarrow>=15
+pyproj>=3.6
+shapely>=2.0

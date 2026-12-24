@@ -10,6 +10,11 @@ Features (all WGS 84 lon/lat):
   - "marker":   one point every 1000 km along the central line either side of
                 greatest eclipse, with the duration of totality and the local
                 clock time of mid-totality there.
+  - "shadow":   no geometry of its own; properties.frames holds the outline of
+                the umbra on the ground every 2 minutes (24 points each), with
+                the UT, shadow-axis position, duration of totality and local
+                clock offset at that instant. The app interpolates between
+                frames to sweep the shadow along the track.
 
 Everything is derived from the Besselian elements published by NASA GSFC
 (Fred Espenak, https://eclipse.gsfc.nasa.gov/SEsearch/SEdata.php?Ecl=20270802)
@@ -154,6 +159,30 @@ def umbra_point(el, side):
         sx, sy = el.surface_velocity(xi, eta1, zeta1)
         vx, vy = el.dx - sx, el.dy - sy
     return el.to_geographic(xi, eta1, zeta1)
+
+
+def umbra_outline(el, points=24):
+    """Outline of the umbra on the ground at instant `el`: `points` positions
+    around the shadow axis, or None while any part of the edge misses the Earth
+    (the first and last minute or so, when the shadow lies along the limb).
+
+    Each edge point is where the shadow cone, whose radius shrinks with height
+    above the fundamental plane, meets the ellipsoid; the radius is refined by
+    the same fixed-point iteration umbra_point() uses."""
+    ring = []
+    for i in range(points):
+        q = 2.0 * math.pi * i / points
+        radius = -el.l2
+        for _ in range(8):
+            xi = el.x + radius * math.cos(q)
+            eta = el.y + radius * math.sin(q)
+            z = el.zeta_from_plane(xi, eta)
+            if z is None:
+                return None
+            eta1, zeta1, zeta = z
+            radius = -(el.l2 - zeta * TAN_F2)
+        ring.append(el.to_geographic(xi, eta1, zeta1))
+    return ring
 
 
 def central_point(el):
@@ -357,6 +386,32 @@ def build_markers(t_greatest, spacing_km=1000.0, step_minutes=0.25):
     return markers
 
 
+def build_shadow_frames(t_start, t_end, step_minutes=2.0):
+    """Umbra outlines at even steps of UT across totality. Frames where the
+    outline is incomplete (shadow on the limb) are left out, so the first and
+    last frames sit a minute or two inside the published contact times."""
+    frames = []
+    step = step_minutes / 60.0
+    # Start on a whole step of UT so frame times are round numbers.
+    ut0 = math.ceil(ut_hours(t_start) / step) * step
+    t = t_start + (ut0 - ut_hours(t_start))
+    while t <= t_end + 1e-9:
+        el = Elements(t)
+        ring = umbra_outline(el)
+        if ring is not None:
+            centre, props = describe_instant(t)
+            frames.append({
+                "ut": int(round(ut_hours(t) * 3600.0)),  # seconds after 00:00 UT
+                "centre": [round(centre[0], 3), round(centre[1], 3)],
+                "durationSeconds": props["durationSeconds"],
+                "utcOffset": props["utcOffset"],
+                "zone": props["zone"],
+                "ring": [[round(lon, 3), round(lat, 3)] for lon, lat in ring]
+            })
+        t += step
+    return frames
+
+
 def build(dest_path=OUTPUT_JSON):
     print("Computing path of totality...")
     total_ring, central_line, (t_c0, t_c1) = build_umbra()
@@ -368,6 +423,8 @@ def build(dest_path=OUTPUT_JSON):
                            "pathWidthKm": round(umbra_width_km(Elements(tg)))})
     markers = build_markers(tg)
     print("  %d markers every 1000 km along the central line" % len(markers))
+    frames = build_shadow_frames(t_c0, t_c1)
+    print("  %d umbra outlines, %s -> %s" % (len(frames), hms(frames[0]["ut"] / 3600.0), hms(frames[-1]["ut"] / 3600.0)))
 
     collection = {
         "type": "FeatureCollection",
@@ -402,7 +459,15 @@ def build(dest_path=OUTPUT_JSON):
                 "properties": greatest_props,
                 "geometry": {"type": "Point", "coordinates": [round(greatest[0], 3), round(greatest[1], 3)]}
             }
-        ] + markers
+        ] + markers + [
+            {
+                "type": "Feature",
+                "id": "shadow",
+                "properties": {"kind": "shadow", "label": "Umbra outline every 2 minutes",
+                               "stepSeconds": 120, "frames": frames},
+                "geometry": None
+            }
+        ]
     }
 
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)

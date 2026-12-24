@@ -101,12 +101,15 @@ scenic serve --open
 
 To browse preset routes without running a Python server, `scenic demo build`
 writes a static site with five A-to-B drives and Finger Lakes drive-around
-loops, documented in `docs/PUBLISH.md`.
+loops, documented in `docs/PUBLISH.md`. With `--live-url` that page can also plan
+new drives on a small server of your own (`scenic serve --public`,
+`docs/PI.md`); when the server is busy or down it offers the ready-made drives.
 
 ## Using the browser planner
 
-The left panel holds two planning tabs, `mi` and `km` unit buttons, route
-comparisons, scenic stops, and Google Maps links. `docs/WEB.md` documents the
+The left panel holds two planning tabs, route choices, scenic stops, Google
+Maps links, and the miles or kilometers switch. A ribbon under the map shows
+the chosen drive's scenery from start to end. `docs/WEB.md` documents the
 HTTP API and security model.
 
 ### A to B tab
@@ -117,11 +120,10 @@ HTTP API and security model.
    starter buttons **Rochester to Watkins Glen**, **Kingston to Oneonta**, and
    **Lake George to Lake Placid** run a sample drive in one click.
 2. **Compare time budgets.** Click **Find routes**, or press `Cmd+Enter` on
-   macOS or `Ctrl+Enter` on Windows and Linux. In about 3 seconds, the map and
-   table compare the **fastest** route in dashed grey against the most scenic
-   route within `+15%`, `+30%`, and `+50%` of the fastest travel time in blue,
-   orange, and reddish purple. When two budgets pick the same path, they merge
-   into one row such as `+30% = +50%`. **Swap** reverses `A` and `B`, and
+   macOS or `Ctrl+Enter` on Windows and Linux. In about 3 seconds, the page
+   compares the **fastest** route with the most scenic route within `+15%`,
+   `+30%`, and `+50%` of the fastest travel time. When two budgets pick the
+   same path, it appears once. **Swap** reverses `A` and `B`, and
    **Clear** resets the tab.
 
 ### Drive-around tab
@@ -147,19 +149,23 @@ finish at pin `S` without retracing their own roads, documented in
 
 ### Reading results and opening Google Maps
 
-- **Table and scenery strips.** Each row lists drive minutes, extra minutes over
-  the fastest route on **A to B**, distance, and **scenic minutes**, above a
-  start-to-end color strip and the route's main roads. Click a row or map line
-  to select it, or focus a row and press `Enter`, `Space`, `Up`, or `Down`. The
-  checkbox on each row hides or shows that route on the map.
-- **Color by scenery.** Checked by default, this setting colors the selected
-  route in five YlGnBu bands representing fifths of New York road miles ranked
-  by scenery score `S`, from pale yellow in the bottom fifth to dark blue in
-  the top fifth.
-- **Scenic stops.** White dots on the map and the numbered list in the detail
-  pane list credited water views, vistas, gorges, and landmarks in drive order,
-  with minutes from the start and a Google Maps satellite link. Consecutive
-  stops along one lake or river fold into one expandable line.
+- **Route choices.** Each line gives the extra minutes over the fastest route
+  (or a loop's whole time), a scenery strip drawn to drive time, and the named
+  lakes, gorges, and landmarks the route adds. Options that add almost no
+  scenic road are dimmed and say so. Click a line or a route on the map, or
+  use `Up` and `Down` in the list.
+- **Scenery colors.** The chosen route runs from dusk blue in the bottom fifth
+  of New York road miles, ranked by scenery score `S`, through mauve,
+  apricot and gold to pale gold in the top fifth. Each step is also lighter
+  than the last. The other routes stay as thin lines with a time label.
+- **Ribbon.** Height and brightness show the same five steps against drive
+  time. Move along it, or along the road, and a dot marks the same spot in
+  both, with the minute, the nearest stop, and what the stretch is mostly
+  scored for, such as "Top fifth, mostly water: Keuka Lake".
+- **Scenic stops.** Glyphs on the map and the list in the detail pane show
+  water, viewpoints, gorges, and landmarks in drive order, with minutes from
+  the start and a Google Maps satellite link. Consecutive stops along one lake
+  or river fold into one expandable line.
 - **Google Maps link.** Click **Get a Google Maps link** on the selected route
   to place mid-road waypoints that keep Google's router on the scenic path and
   report the route overlap percentage. Google Maps locks route editing above 9
@@ -170,8 +176,8 @@ finish at pin `S` without retracing their own roads, documented in
   in browser `localStorage` under `scenic.home`, kept on your own machine, and
   **From home** fills `A` or `S`. The URL hash records your pins, mode, and
   selected route for bookmarking. Search dropdowns accept `Up`, `Down`,
-  `Enter`, and `Escape`. Narrow screens stack the panel above the map and show
-  a **Larger map** toggle in the header.
+  `Enter`, and `Escape`. On a phone the map fills the screen, with the drives
+  in a row on top and the ribbon and routes in a bottom sheet with two heights.
 
 ## Command-line reference
 
@@ -334,7 +340,8 @@ water and edges stages at about 9.6 GB. It writes these files to
 
 - `scores.parquet`: one row per edge, in the same order as `edges.parquet`,
   with S, the six signals (W, H, V, L, Q, C), penalty, raw, smooth and
-  excluded.
+  excluded. The web app reads S for the route and W, H, V, L for the reasons
+  it gives.
 - `heatmap.png`: a statewide map of S.
 - `summary.md`: distributions of the signals and how they correlate.
 - `validation.json`: the byway, spot-check and Rochester to Syracuse checks,

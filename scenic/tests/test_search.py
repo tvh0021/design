@@ -1,9 +1,11 @@
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
-from scenic.route import RoadGraph
-from scenic.search import (CostGraph, Context, Moments, ScenicRoute, _to5070, _top_distinct, credit_moments,
-                           geojson, passed_moments, score_route, search)
+from scenic.route import RoadGraph, road_name
+from scenic.search import (CostGraph, Context, Moments, ScenicRoute, Stop, _to5070, _top_distinct, credit_moments,
+                           geojson, moment_stops, passed_moments, score_route, search, stop_label)
 
 CFG = {"budgets": [1.15, 1.30, 1.50], "lambdas": [0.5, 1.0, 3.0, 8.0], "alt_lambdas": [1.0], "alt_rounds": 1,
        "reuse_penalty": 1.0, "via_lambda": 1.0, "via_top": 4, "via_top_per_band": 2, "via_max_moments": 2,
@@ -90,6 +92,44 @@ def test_passed_moments_by_distance_and_by_edge():
     # far from the point but driving a member edge still counts
     far = Moments(**{**ctx.moments.__dict__, "x": ctx.moments.x + 1e5})
     assert list(passed_moments(top, g, far, ctx.cfg)[0]) == [0]
+
+
+def test_stop_sits_on_the_route_when_the_moments_own_point_does_not():
+    """A moment on two roads: its point is on the bottom road, the drive takes the top one."""
+    ctx = ladder()
+    g = ctx.g
+    top = g.route(0, 4, edge_cost=np.array([9.0] * 4 + [1.0] * 4))
+    x, y = _to5070([-76.925], [43.0])
+    off = Moments(**{**ctx.moments.__dict__, "x": x, "y": y, "lat": np.array([43.0])})
+    stop = moment_stops(top, g, off, [0])[0]
+    assert stop.moved and stop.edge == 6  # the member edge it drives
+    assert stop.lat == pytest.approx(43.03, abs=1e-4) and -76.941 < stop.lon < -76.909
+    assert 2.5 <= stop.minutes <= 4.5
+    # the moment's own point is kept when the route goes by it
+    near = moment_stops(top, g, ctx.moments, [0])[0]
+    assert not near.moved and near.lon == pytest.approx(-76.925, abs=2e-4)
+    assert near.minutes == pytest.approx(3.5, abs=0.02)
+    assert moment_stops(top, g, ctx.moments, []) == {}
+
+
+def test_stop_label_names_the_road_driven_only_when_the_stop_moved():
+    import pyarrow as pa
+
+    ctx = ladder()
+    ctx.g.edges_table = pa.table({"ref": [None] * 6 + ["US 20;NY 5", None], "name": ["Low Road"] * 6 + ["Main Street", None]})
+    mom = Moments(**{**ctx.moments.__dict__, "label": np.array(["Toy Lake on CR 1 near Toyville"], dtype=object),
+                     "road": np.array(["CR 1"], dtype=object)})
+    moved = Stop(lat=43.03, lon=-76.92, minutes=3.0, edge=6, moved=True)
+    assert stop_label(ctx.g, mom, 0, moved) == "Toy Lake on US 20 and NY 5 near Toyville"
+    assert stop_label(ctx.g, mom, 0, replace(moved, moved=False)) == "Toy Lake on CR 1 near Toyville"
+    assert stop_label(ctx.g, mom, 0, replace(moved, edge=7)) == "Toy Lake on CR 1 near Toyville"  # unnamed road
+    assert stop_label(ctx.g, mom, 0, None) == "Toy Lake on CR 1 near Toyville"
+
+
+def test_road_name_reads_as_words():
+    assert road_name("US 20;NY 5") == "US 20 and NY 5"
+    assert road_name("I 90; I 87;I 90;NY 5") == "I 90, I 87 and NY 5"
+    assert road_name("CR 12") == "CR 12" and road_name("") == road_name(None) == ""
 
 
 def test_town_counts_only_when_its_main_street_is_driven():

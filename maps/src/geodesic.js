@@ -23,7 +23,13 @@ export const JET_MAX_SPEED_KMH = 100; // Peak mid-latitude westerly jet stream s
 export const JET_CORE_LAT_DEG = 40; // Core latitude of mid-latitude jet stream
 export const JET_LAT_WIDTH_DEG = 16; // Gaussian standard deviation width
 export const WESTWARD_WIND_PENALTY_FACTOR = 0.14; // Backward-compatibility reference
-export const DEFAULT_ANTIPODAL_THRESHOLD_DEG = 178.5;
+// Two points count as antipodal only when they are opposite to within a
+// thousandth of a degree (about 100 m). There the shortest path is not unique
+// and the polar convention applies. A pair that is merely close to opposite
+// (see NEAR_ANTIPODAL_DEG) still has exactly one shortest path, which is
+// computed and drawn like any other route.
+export const DEFAULT_ANTIPODAL_THRESHOLD_DEG = 179.999;
+export const NEAR_ANTIPODAL_DEG = 178.5;
 
 /**
  * Normalizes a longitude degree value into [-180, 180).
@@ -114,7 +120,10 @@ export function getJetStreamSpeed(lat) {
  *   distanceKm: number,
  *   distanceMiles: number,
  *   sphericalMidpoint: { lat: number, lng: number },
+ *   angularDistanceDeg: number,
  *   isAntipodal: boolean,
+ *   isNearAntipodal: boolean,
+ *   alongTrackWindKmh: number[],
  *   initialBearingDeg: number,
  *   finalBearingDeg: number,
  *   nominalFlightTimeHours: number,
@@ -151,7 +160,10 @@ export function computeGeodesic(origin, dest, options = {}) {
       distanceKm: 0,
       distanceMiles: 0,
       sphericalMidpoint: { lat: lat1, lng: wrapLng(lng1) },
+      angularDistanceDeg: 0,
       isAntipodal: false,
+      isNearAntipodal: false,
+      alongTrackWindKmh: [0],
       initialBearingDeg: 0,
       finalBearingDeg: 0,
       nominalFlightTimeHours: 0,
@@ -269,6 +281,9 @@ export function computeGeodesic(origin, dest, options = {}) {
   let nominalFlightTimeHours = 0;
   let effectiveFlightTimeHours = 0;
   let prevailingWindAdjustmentHours = 0;
+  // Typical jet stream component along each segment of pathCoordinates, in
+  // km/h: positive is a tailwind, negative a headwind.
+  const alongTrackWindKmh = [];
 
   if (distanceKm > 0 && pathCoordinates.length > 1) {
     let rawNominalTime = CLIMB_ALLOWANCE_HOURS;
@@ -303,6 +318,7 @@ export function computeGeodesic(origin, dest, options = {}) {
 
       // Tailwind (+) / Headwind (-) along-track component: uJet * sin(bearing)
       const wAlong = uJet * Math.sin(segBearingRad);
+      alongTrackWindKmh.push(wAlong);
       // Crosswind component: uJet * cos(bearing)
       const wCross = uJet * Math.cos(segBearingRad);
 
@@ -321,7 +337,10 @@ export function computeGeodesic(origin, dest, options = {}) {
     distanceKm,
     distanceMiles,
     sphericalMidpoint,
+    angularDistanceDeg,
     isAntipodal,
+    isNearAntipodal: !isAntipodal && angularDistanceDeg >= NEAR_ANTIPODAL_DEG,
+    alongTrackWindKmh,
     initialBearingDeg,
     finalBearingDeg,
     nominalFlightTimeHours,

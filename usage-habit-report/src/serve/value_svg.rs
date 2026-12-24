@@ -1,7 +1,7 @@
 //! Figures for the subscription value page: offline inline SVG with zero
 //! `url(...)` references, pure-CSS radio tabs, and tool-hue color encoding.
 
-use super::html::{display_tool, esc, fmt_usd_whole, nice_step};
+use super::html::{display_tool, esc, fmt_usd_whole, mono_width, nice_step};
 use super::value_html::ValuePage;
 use crate::value::{self, DRIFT_MIN_RUNS, ToolValue, WindowEstimate, dollars};
 use std::fmt::Write;
@@ -73,10 +73,15 @@ pub(super) fn value_squares(p: &ValuePage) -> String {
     let cell_h = 30.0;
     let step_x = cell_w + gap;
 
-    let mut out = String::from(
+    let mut out = format!(
         "<div class=\"value-subhead\"><h2>What each plan buys</h2>\
-        <p>Each colored block represents one month at that tool's list price, weighted by active days. Read pairs from left to right, top to bottom.</p></div>\
+        <p>Each colored block represents one month at that tool's list price, {}. Read pairs from left to right, top to bottom.</p></div>\
         <div class=\"buy-list\">",
+        if p.audience.is_public() {
+            "with each plan counted in whole months"
+        } else {
+            "weighted by active days"
+        }
     );
 
     for (t, price, cost, times, pace) in &plans {
@@ -92,7 +97,14 @@ pub(super) fn value_squares(p: &ValuePage) -> String {
             .map(|paid| format!(" &middot; {} paid", p.usd(Some(paid))))
             .unwrap_or_default();
         let short_sub = (pace.days < r.pace_days as f64 - 0.5)
-            .then(|| format!(" &middot; {:.0}d", pace.days))
+            .then(|| {
+                // The exact length would date the tool's first request.
+                if p.audience.is_public() {
+                    format!(" &middot; under {}d", r.pace_days)
+                } else {
+                    format!(" &middot; {:.0}d", pace.days)
+                }
+            })
             .unwrap_or_default();
 
         let mut bg_path = String::new();
@@ -228,15 +240,36 @@ pub(super) fn drift_chart(t: &ToolValue, panels: &[WindowPanel]) -> String {
     if drawn.is_empty() {
         return String::new();
     }
-    let key = match t.reference_model.as_deref() {
-        Some(m) => format!(
-            "Solid line at each month's prices. Dashes use <code>{}</code> throughout. Hollow dots mark fewer than {DRIFT_MIN_RUNS} full windows.",
-            esc(m)
-        ),
-        None => format!(
-            "Solid line at each month's prices. Hollow dots mark fewer than {DRIFT_MIN_RUNS} full windows."
-        ),
-    };
+    // The two lines are named at their right ends, so the caption only has
+    // to explain the hollow dots and the breaks, where there are any.
+    fn charted<'a>(p: &WindowPanel<'a>) -> Vec<&'a crate::value::DriftPoint> {
+        p.window
+            .drift
+            .iter()
+            .filter(|d| d.per_window.estimated_cost_usd.is_some())
+            .collect()
+    }
+    let hollow = drawn
+        .iter()
+        .any(|(p, _)| charted(p).iter().any(|d| d.runs < DRIFT_MIN_RUNS));
+    let broken = drawn.iter().any(|(p, _)| {
+        charted(p)
+            .windows(2)
+            .any(|w| !months_adjoin(&w[0].month, &w[1].month))
+    });
+    let mut key = String::new();
+    if hollow {
+        let _ = write!(
+            key,
+            "Hollow dots mark months with fewer than {DRIFT_MIN_RUNS} full windows."
+        );
+    }
+    if broken {
+        if !key.is_empty() {
+            key.push(' ');
+        }
+        key.push_str("The line breaks where a month is left out for too few full windows.");
+    }
     let drawn = drawn
         .into_iter()
         .map(|(p, svg)| {
@@ -322,13 +355,32 @@ fn toggled_figure(
     format!(
         "<figure class=\"chart-fig toggled {class}\" data-tool=\"{tool}\">{inputs}\
         <figcaption><h3>{heading}</h3>{sub_label}{toggle}</figcaption>\
-        {bodies}<p class=\"note\">{caption}</p></figure>"
+        {bodies}{note}</figure>",
+        note = if caption.is_empty() {
+            String::new()
+        } else {
+            format!("<p class=\"note\">{caption}</p>")
+        }
     )
 }
 
 /// Monthly drift SVGs (`560 × 250` desktop `.value-wide`, `360 × 236` mobile
 /// `.value-narrow`) with Y-axis gridlines, translucent area, dashed reference
-/// baseline, and non-overlapping dollar labels.
+/// baseline, non-overlapping dollar labels, and each line named in a gutter
+/// at its right end.
+/// Whether month keys ("2026-07", "2026-08") are one month apart. Keys that
+/// do not parse count as adjoining, so nothing is broken on a guess.
+fn months_adjoin(a: &str, b: &str) -> bool {
+    let index = |k: &str| {
+        let (y, m) = k.split_once('-')?;
+        Some(y.parse::<i64>().ok()? * 12 + m.parse::<i64>().ok()?)
+    };
+    match (index(a), index(b)) {
+        (Some(a), Some(b)) => b - a == 1,
+        _ => true,
+    }
+}
+
 fn drift_svg(t: &ToolValue, w: &WindowEstimate, window: &str) -> Option<String> {
     let wide = drift_svg_sized(t, w, window, true)?;
     let narrow = drift_svg_sized(t, w, window, false)?;
@@ -357,10 +409,12 @@ fn drift_svg_sized(t: &ToolValue, w: &WindowEstimate, window: &str, wide: bool) 
     let step = nice_step(peak, 4);
     let axis_max = step * 4.0;
     let (vw, vh, grid_x0, grid_x1, y_label_x, x0, x1, y_top, y_base, x_label_y, dot_r) = if wide {
-        (560.0, 250.0, 64.0, 548.0, 58.0, 84.0, 526.0, 42.0, 212.0, 236.0, 5.0)
+        (560.0, 250.0, 64.0, 420.0, 58.0, 84.0, 406.0, 42.0, 212.0, 236.0, 5.0)
     } else {
-        (360.0, 236.0, 48.0, 352.0, 44.0, 62.0, 338.0, 34.0, 198.0, 224.0, 4.5)
+        (360.0, 236.0, 48.0, 242.0, 44.0, 62.0, 232.0, 34.0, 198.0, 224.0, 4.5)
     };
+    // Gutter right of the plot for the two line labels.
+    let (label_x, label_chars) = if wide { (428.0, 18) } else { (249.0, 15) };
     let plot_h = y_base - y_top;
     let n = points.len();
     let x = |i: usize| x0 + i as f64 * (x1 - x0) / (n - 1) as f64;
@@ -379,26 +433,51 @@ fn drift_svg_sized(t: &ToolValue, w: &WindowEstimate, window: &str, wide: bool) 
         );
     }
 
-    let own_pts: String = (0..n)
-        .map(|i| format!("{:.1},{:.1}", x(i), y(points[i].1)))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let _ = write!(
-        body,
-        "<polygon class=\"dr-area\" points=\"{x0:.1},{y_base:.1} {own_pts} {x1:.1},{y_base:.1}\"/>"
-    );
-    if reference.is_some() {
-        let ref_pts: String = (0..n)
-            .filter_map(|i| Some(format!("{:.1},{:.1}", x(i), y(points[i].0.per_window.reference_cost_usd?))))
-            .collect::<Vec<_>>()
-            .join(" ");
-        if !ref_pts.is_empty() {
-            let _ = write!(body, "<polyline class=\"dr-ref\" points=\"{ref_pts}\"/>");
+    // Runs of months with none missing between them: a line across a month
+    // that is left out would draw a value for it.
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for i in 0..n {
+        match spans.last_mut() {
+            Some(s) if months_adjoin(&points[i - 1].0.month, &points[i].0.month) => s.1 = i,
+            _ => spans.push((i, i)),
         }
     }
-    let _ = write!(body, "<polyline class=\"dr-own\" points=\"{own_pts}\"/>");
+    let pts = |a: usize, b: usize, of: &dyn Fn(usize) -> Option<f64>| -> String {
+        (a..=b)
+            .filter_map(|i| Some(format!("{:.1},{:.1}", x(i), y(of(i)?))))
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let own = |i: usize| Some(points[i].1);
+    let refc = |i: usize| points[i].0.per_window.reference_cost_usd;
+    for &(a, b) in spans.iter().filter(|(a, b)| b > a) {
+        let _ = write!(
+            body,
+            "<polygon class=\"dr-area\" points=\"{:.1},{y_base:.1} {} {:.1},{y_base:.1}\"/>",
+            x(a),
+            pts(a, b, &own),
+            x(b)
+        );
+    }
+    if reference.is_some() {
+        for &(a, b) in &spans {
+            let ref_pts = pts(a, b, &refc);
+            if ref_pts.contains(' ') {
+                let _ = write!(body, "<polyline class=\"dr-ref\" points=\"{ref_pts}\"/>");
+            }
+        }
+    }
+    for &(a, b) in spans.iter().filter(|(a, b)| b > a) {
+        let _ = write!(body, "<polyline class=\"dr-own\" points=\"{}\"/>", pts(a, b, &own));
+    }
 
-    let thin_labels = if wide { n > 8 } else { n > 5 };
+    // Months are labelled in even steps back from the newest, wide enough for
+    // the longest value; the first month keeps its label and its neighbour goes.
+    let widest = points
+        .iter()
+        .map(|(_, own)| mono_width(&dollars(*own), if wide { 12.5 } else { 12.0 }))
+        .fold(mono_width("May", 12.5), f64::max);
+    let stride = ((widest + 4.0) / (x(1) - x(0))).ceil().max(1.0) as usize;
     let mut desc = Vec::new();
     for (i, (d, own)) in points.iter().enumerate() {
         let (cx, cy) = (x(i), y(*own));
@@ -426,11 +505,7 @@ fn drift_svg_sized(t: &ToolValue, w: &WindowEstimate, window: &str, wide: bool) 
             "<g><title>{}</title><circle class=\"dr-dot{hollow}\" cx=\"{cx:.1}\" cy=\"{cy:.1}\" r=\"{dot_r:.1}\"/>",
             esc(&tip)
         );
-        let show_label = if !thin_labels {
-            true
-        } else {
-            i == 0 || i == n - 1 || (i % 2 == 0 && (x(n - 1) - cx) >= 48.0)
-        };
+        let show_label = i == 0 || (i >= stride && (n - 1 - i) % stride == 0) || i == n - 1;
         if show_label {
             // Place the actual-price label close to the actual dot, staying clear
             // of the dashed reference line when reference is close above.
@@ -465,6 +540,59 @@ fn drift_svg_sized(t: &ToolValue, w: &WindowEstimate, window: &str, wide: bool) 
         body.push_str("</g>");
         desc.push(tip);
     }
+    // Direct labels: each line is named where it ends. When the two ends sit
+    // close together the labels move apart and keep their order.
+    let own_end = y(points[n - 1].1);
+    let ref_end = (0..n)
+        .rev()
+        .find_map(|i| points[i].0.per_window.reference_cost_usd)
+        .filter(|_| reference.is_some())
+        .map(y);
+    let (mut own_y, mut ref_y) = (own_end, ref_end);
+    if let Some(r) = ref_y {
+        let gap = 34.0;
+        if (own_y - r).abs() < gap {
+            let mid = (own_y + r) / 2.0;
+            let (hi, lo) = (mid - gap / 2.0, mid + gap / 2.0);
+            if own_end <= r {
+                (own_y, ref_y) = (hi, Some(lo));
+            } else {
+                (own_y, ref_y) = (lo, Some(hi));
+            }
+        }
+        let floor = y_base - 16.0;
+        let ceil = y_top - 14.0;
+        let over = (own_y.max(ref_y.unwrap_or(own_y)) - floor).max(0.0);
+        let under = (ceil - own_y.min(ref_y.unwrap_or(own_y))).max(0.0);
+        own_y += under - over;
+        ref_y = ref_y.map(|v| v + under - over);
+    }
+    let mut end_label = |cls: &str, at: f64, from: f64, lines: [String; 2]| {
+        let _ = write!(
+            body,
+            "<path class=\"dr-lead\" d=\"M{:.1} {from:.1}L{:.1} {:.1}\"/>\
+            <text class=\"dr-label{cls}\" x=\"{label_x:.0}\" y=\"{:.1}\"><tspan>{}</tspan><tspan x=\"{label_x:.0}\" dy=\"14\">{}</tspan></text>",
+            x1 + dot_r + 2.0,
+            label_x - 4.0,
+            at,
+            at - 2.0,
+            esc(&lines[0]),
+            esc(&lines[1])
+        );
+    };
+    end_label("", own_y, own_end, ["at each month's".into(), "prices".into()]);
+    if let (Some(at), Some(from), Some(m)) = (ref_y, ref_end, reference) {
+        end_label(
+            " ref",
+            at,
+            from,
+            [
+                format!("at {}", short_model_label(m, label_chars - 3)),
+                "prices throughout".into(),
+            ],
+        );
+    }
+
     let cls = if wide { "value-wide" } else { "value-narrow" };
     let id_prefix = if wide { "drift" } else { "drift-m" };
     Some(format!(
@@ -476,6 +604,121 @@ fn drift_svg_sized(t: &ToolValue, w: &WindowEstimate, window: &str, wide: bool) 
         window = esc(window),
         id = format!("{}-{}", esc(&t.tool), window_key(t, w)),
     ))
+}
+
+/// The tool's monthly multiple of list price as a small bar series, for a
+/// chapter with no window chart to show. One bar a month on a shared axis
+/// with a line at 1x, where usage is worth exactly the plan's list price;
+/// partial months are drawn lighter.
+pub(super) fn multiple_bars(t: &ToolValue) -> String {
+    let months: Vec<_> = t
+        .months
+        .iter()
+        .filter_map(|m| Some((m, m.multiple.filter(|v| *v >= 0.0)?)))
+        .collect();
+    let peak = months.iter().map(|m| m.1).fold(0.0, f64::max);
+    if months.is_empty() || peak <= 0.0 {
+        return String::new();
+    }
+    let step = nice_step(peak.max(1.0), 3);
+    let axis_max = step * 3.0;
+    // Drawn twice, as the window charts are: a phone gets its own drawing
+    // at its own width, so the text is not a desktop chart scaled down.
+    let draw = |wide: bool| {
+        let (vw, left, top, plot_h) = if wide {
+            (560.0, 52.0, 26.0, 132.0)
+        } else {
+            (340.0, 46.0, 26.0, 132.0)
+        };
+        let base = top + plot_h;
+        let dx = (vw - left - 8.0) / months.len() as f64;
+        let bar_w = (dx * 0.6).min(64.0);
+        let y = |v: f64| base - plot_h * v / axis_max;
+        // Values and months are named every `n`th bar, counted back from
+        // the newest, where every bar's would run into the next.
+        let every = |chars: usize| ((chars as f64 * 7.4 + 8.0) / dx).ceil().max(1.0) as usize;
+        let widest = months
+            .iter()
+            .map(|m| format!("{:.1}x", m.1).len())
+            .max()
+            .unwrap_or(4);
+        let (value_every, month_every) = (every(widest), every(3));
+        let mut body = String::new();
+        for j in 0..=3 {
+            let v = step * j as f64;
+            let gy = y(v);
+            let _ = write!(
+                body,
+                "<path d=\"M{left:.0} {gy:.1}L{:.0} {gy:.1}\" class=\"grid\"/><text x=\"{:.0}\" y=\"{:.1}\" text-anchor=\"end\">{v:.0}&times;</text>",
+                vw - 4.0,
+                left - 8.0,
+                gy + 4.5,
+            );
+        }
+        let mut desc = Vec::new();
+        for (i, (m, v)) in months.iter().enumerate() {
+            let mid = left + (i as f64 + 0.5) * dx;
+            let month = month_abbr(&m.month);
+            let back = months.len() - 1 - i;
+            let tip = format!(
+                "{month}{}: {v:.1} times the list price",
+                if m.complete { "" } else { " (partial month)" }
+            );
+            let _ = write!(
+                body,
+                "<g><title>{}</title><rect{} x=\"{:.1}\" y=\"{:.1}\" width=\"{bar_w:.1}\" height=\"{:.1}\" rx=\"2\"/>",
+                esc(&tip),
+                if m.complete { "" } else { " class=\"partial\"" },
+                mid - bar_w / 2.0,
+                y(*v),
+                (base - y(*v)).max(1.0),
+            );
+            if back % value_every == 0 {
+                let _ = write!(
+                    body,
+                    "<text class=\"num halo\" x=\"{mid:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{v:.1}&times;</text>",
+                    y(*v) - 7.0,
+                );
+            }
+            if back % month_every == 0 {
+                let _ = write!(
+                    body,
+                    "<text x=\"{mid:.1}\" y=\"{:.1}\" text-anchor=\"middle\">{}</text>",
+                    base + 20.0,
+                    esc(&month)
+                );
+            }
+            body.push_str("</g>");
+            desc.push(tip);
+        }
+        let par = y(1.0);
+        let _ = write!(
+            body,
+            "<path class=\"par\" d=\"M{left:.0} {par:.1}L{:.0} {par:.1}\"/>",
+            vw - 4.0
+        );
+        let tool = esc(&t.tool);
+        let (cls, id) = if wide {
+            ("value-wide", "mult")
+        } else {
+            ("value-narrow", "mult-m")
+        };
+        format!(
+            "<svg class=\"mult-bars {cls}\" viewBox=\"0 0 {vw:.0} {:.0}\" role=\"img\" aria-labelledby=\"{id}-{tool}-title {id}-{tool}-desc\">\
+            <title id=\"{id}-{tool}-title\">{}: estimated API cost as a multiple of the plan's list price, by month</title>\
+            <desc id=\"{id}-{tool}-desc\">{}</desc>{body}</svg>",
+            base + 30.0,
+            esc(display_tool(&t.tool)),
+            esc(&desc.join("; "))
+        )
+    };
+    format!(
+        "<figure class=\"chart-fig mult-fig\" data-tool=\"{}\"><figcaption><h3>Monthly value against list price</h3></figcaption>{}{}\
+        <p class=\"note\">The dashed line is 1&times;, where a month's usage is worth exactly its list price. Lighter bars are partial months.</p></figure>",
+        esc(&t.tool),
+        draw(true),
+        draw(false),
+    )
 }
 
 /// "Jun" from "2026-06"; the key itself when it does not parse.
@@ -500,12 +743,21 @@ pub(super) fn model_chart(t: &ToolValue, panels: &[WindowPanel]) -> String {
     if drawn.is_empty() {
         return String::new();
     }
+    // The public page carries no range: see `drop_habit_detail`.
+    let ranged = panels
+        .iter()
+        .flat_map(|p| &p.window.by_model)
+        .any(|m| m.max_cost_usd > m.min_cost_usd);
     toggled_figure(
         "model-windows",
         t,
         |_| "Full windows by main model".to_string(),
         None,
-        "Lines span the lowest to highest estimate. The dot marks the median; the final number counts full windows.",
+        if ranged {
+            "Lines span the lowest to highest estimate. The dot marks the median; the final number counts full windows."
+        } else {
+            "The dot marks the median; the final number counts full windows."
+        },
         &drawn,
     )
 }
@@ -575,22 +827,34 @@ fn model_svg_sized(t: &ToolValue, w: &WindowEstimate, window: &str, wide: bool) 
     let mut desc = Vec::new();
     for (i, m) in rows.iter().enumerate() {
         let mid = top + (i as f64 + 0.5) * row_step;
-        let tip = format!(
-            "{}: {} a full {window} window (median of {}), {} to {}",
+        let ranged = m.max_cost_usd > m.min_cost_usd;
+        let mut tip = format!(
+            "{}: {} a full {window} window (median of {})",
             m.model,
             dollars(m.median_cost_usd),
             m.windows,
-            dollars(m.min_cost_usd),
-            dollars(m.max_cost_usd)
         );
+        if ranged {
+            let _ = write!(
+                tip,
+                ", {} to {}",
+                dollars(m.min_cost_usd),
+                dollars(m.max_cost_usd)
+            );
+        }
         let x_lo = x(m.min_cost_usd);
         let x_hi = x(m.max_cost_usd).max(x_lo + 1.0);
         let x_med = x(m.median_cost_usd);
+        let range = if ranged {
+            format!("<path class=\"mw-range\" d=\"M{x_lo:.1} {mid:.1}H{x_hi:.1}\"/>")
+        } else {
+            String::new()
+        };
         let _ = write!(
             body,
             "<g><title>{}</title>\
             <text class=\"num\" x=\"2\" y=\"{:.1}\" text-anchor=\"start\">{}</text>\
-            <path class=\"mw-range\" d=\"M{x_lo:.1} {mid:.1}H{x_hi:.1}\"/>\
+            {range}\
             <circle class=\"mw-dot\" cx=\"{x_med:.1}\" cy=\"{mid:.1}\" r=\"{dot_r:.1}\"/>\
             <text class=\"num\" x=\"{right_x:.0}\" y=\"{:.1}\" text-anchor=\"end\">{} &middot; {}</text></g>",
             esc(&tip),
@@ -620,6 +884,44 @@ fn model_svg_sized(t: &ToolValue, w: &WindowEstimate, window: &str, wide: bool) 
 mod tests {
     use super::*;
     use crate::value::ModelWindow;
+
+    #[test]
+    fn drift_labels_never_collide_for_any_number_of_months() {
+        for n in 2..=14usize {
+            let w = WindowEstimate {
+                window: "weekly".into(),
+                drift: (0..n)
+                    .map(|i| crate::value::DriftPoint {
+                        month: format!("{}-{:02}", 2025 + i / 12, i % 12 + 1),
+                        runs: 5,
+                        per_window: crate::value::Capacity {
+                            estimated_cost_usd: Some(12_000.0 + i as f64),
+                            ..Default::default()
+                        },
+                        main_model: None,
+                        main_model_share: None,
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let t = ToolValue { tool: "codex".into(), ..Default::default() };
+            for (wide, font) in [(true, 12.5), (false, 12.0)] {
+                let svg = drift_svg_sized(&t, &w, "weekly", wide).unwrap();
+                let spans: Vec<(f64, f64)> = svg
+                    .split("<text class=\"num-tone halo\" x=\"")
+                    .skip(1)
+                    .map(|s| {
+                        let x: f64 = s.split('"').next().unwrap().parse().unwrap();
+                        let label = s.split_once('>').unwrap().1.split('<').next().unwrap();
+                        let half = label.chars().count() as f64 * font * 0.3;
+                        (x - half, x + half)
+                    })
+                    .collect();
+                assert!(spans.len() >= 2, "{n} months: first and newest are labelled");
+                assert!(spans.windows(2).all(|p| p[0].1 < p[1].0), "{n} months: {spans:?}");
+            }
+        }
+    }
 
     #[test]
     fn every_tab_of_a_two_plan_tool_shows_its_panel_and_plan_names_are_escaped() {
@@ -726,5 +1028,122 @@ mod tests {
         )));
         assert!(!css.contains(&format!("nth-of-type({})", TABS + 1)));
         assert!(!css.contains(".toggled .panel-more"));
+    }
+
+    /// The two drift lines are named where they end, in order and apart,
+    /// and the legend sentence that used to explain them is gone.
+    #[test]
+    fn drift_lines_are_labelled_at_their_right_ends() {
+        let point = |month: &str, own: f64, reference: f64| crate::value::DriftPoint {
+            month: month.into(),
+            runs: 4,
+            per_window: crate::value::Capacity {
+                tokens: 1e6,
+                estimated_cost_usd: Some(own),
+                reference_cost_usd: Some(reference),
+                ..Default::default()
+            },
+            main_model: None,
+            main_model_share: None,
+        };
+        let t = ToolValue {
+            tool: "claude-code".into(),
+            reference_model: Some("claude-opus-5-5-with-a-long-name".into()),
+            windows: vec![WindowEstimate {
+                window: "session".into(),
+                window_hours: 5,
+                drift: vec![
+                    point("2026-09", 40.0, 44.0),
+                    point("2026-10", 62.0, 50.0),
+                    point("2026-11", 80.0, 78.0),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let panels = [WindowPanel {
+            window: &t.windows[0],
+            name: "5 hr".into(),
+            sentence: None,
+        }];
+        let html = drift_chart(&t, &panels);
+        println!("{html}");
+        assert_eq!(html.matches("at each month&#39;s").count(), 2, "wide and narrow");
+        assert_eq!(html.matches("prices throughout").count(), 2);
+        assert!(html.contains("<tspan>at claude-opus-5…</tspan>"));
+        assert!(!html.contains("Solid line") && !html.contains("Dashes use"));
+        // Every month here has enough windows and none is missing, so the
+        // caption has nothing to explain.
+        assert!(!html.contains("Hollow dots") && !html.contains("line breaks"));
+        assert_eq!(html.matches("<polyline class=\"dr-own\"").count(), 2);
+        // A thin month is hollow, and a missing one breaks the line.
+        let mut gapped = t.clone();
+        gapped.windows[0].drift[1].month = "2026-07".into();
+        gapped.windows[0].drift[0].month = "2026-06".into();
+        gapped.windows[0].drift[0].runs = 1;
+        let panels = [WindowPanel {
+            window: &gapped.windows[0],
+            name: "5 hr".into(),
+            sentence: None,
+        }];
+        let broken = drift_chart(&gapped, &panels);
+        assert!(broken.contains("Hollow dots mark months with fewer than"));
+        assert!(broken.contains("The line breaks where a month is left out"));
+        // June to July is drawn; July to November is not.
+        assert_eq!(broken.matches("<polyline class=\"dr-own\"").count(), 2);
+        assert_eq!(broken.matches("<polyline class=\"dr-ref\"").count(), 2);
+        let line = broken.split("<polyline class=\"dr-own\" points=\"").nth(1).unwrap();
+        assert_eq!(line.split('"').next().unwrap().split(' ').count(), 2);
+        // The ends are 2 dollars apart, so the labels are pushed apart.
+        let ys: Vec<f64> = html
+            .split("<text class=\"dr-label")
+            .skip(1)
+            .take(2)
+            .map(|s| {
+                let s = &s[s.find("y=\"").unwrap() + 3..];
+                s[..s.find('"').unwrap()].parse().unwrap()
+            })
+            .collect();
+        assert!(ys[0] > ys[1] + 30.0 || ys[1] > ys[0] + 30.0, "{ys:?}");
+        // The own line ends above the reference line (80 > 78), so its label does too.
+        assert!(ys[0] < ys[1], "{ys:?}");
+
+        let ag = ToolValue {
+            tool: "antigravity".into(),
+            months: vec![
+                crate::value::MonthValue {
+                    month: "2026-11".into(),
+                    complete: true,
+                    usage: Default::default(),
+                    multiple: Some(33.2),
+                    price_usd: Some(20.0),
+                    paid_usd: Some(20.0),
+                    days_covered: 30.0,
+                    projected_cost_usd: None,
+                    credit_funded_cost_usd: None,
+                },
+                crate::value::MonthValue {
+                    month: "2026-12".into(),
+                    complete: false,
+                    usage: Default::default(),
+                    multiple: Some(31.4),
+                    price_usd: Some(20.0),
+                    paid_usd: Some(20.0),
+                    days_covered: 30.0,
+                    projected_cost_usd: None,
+                    credit_funded_cost_usd: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let bars = multiple_bars(&ag);
+        // Two bars, in the desktop drawing and again in the phone's.
+        assert_eq!(bars.matches("<rect").count(), 4);
+        assert!(bars.contains("class=\"mult-bars value-wide\" viewBox=\"0 0 560 "));
+        assert!(bars.contains("class=\"mult-bars value-narrow\" viewBox=\"0 0 340 "));
+        assert_eq!(bars.matches("33.2&times;</text>").count(), 2);
+        assert!(bars.contains("Nov: 33.2 times the list price"));
+        assert!(bars.contains("<rect class=\"partial\""));
+        assert!(multiple_bars(&ToolValue::default()).is_empty());
     }
 }

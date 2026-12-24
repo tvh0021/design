@@ -181,6 +181,7 @@ fn command(tmp: &Path, args: &[&str]) -> std::process::Output {
         .args(["--offline"])
         .args(args)
         .env("HOME", tmp)
+        .env_remove("CLAUDE_CONFIG_DIR") // a Claude session running the tests sets this
         .env_remove("CODEX_HOME")
         .env("XDG_CONFIG_HOME", tmp.join("config"))
         .output()

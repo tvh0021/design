@@ -4,7 +4,7 @@
 
 use super::data::StoreFacts;
 pub(super) use super::html::display_tool;
-use super::html::{Audience, CSS, esc, fmt_int, masthead, section};
+use super::html::{Audience, esc, fmt_int, masthead, section};
 use crate::value::{
     self, Capacity, Finding, MonthValue, Run, ToolValue, ValueReport, WindowEstimate,
 };
@@ -26,6 +26,10 @@ pub struct ValuePage {
     pub rates_fetched_at: Option<String>,
     pub load_ms: f64,
 }
+
+/// The fewest full windows a month needs for its per-window average to be
+/// drawn on the public page.
+const PUBLIC_DRIFT_RUNS: i64 = 3;
 
 impl ValuePage {
     /// Round every dollar figure for the public export, as the main page does.
@@ -60,6 +64,11 @@ impl ValuePage {
                 for d in &mut w.drift {
                     cap(&mut d.per_window);
                 }
+                for m in &mut w.by_model {
+                    m.median_cost_usd = m.median_cost_usd.round();
+                    m.min_cost_usd = m.min_cost_usd.round();
+                    m.max_cost_usd = m.max_cost_usd.round();
+                }
                 if let Some(s) = &mut w.spread {
                     r(&mut s.cost_min);
                     r(&mut s.cost_median);
@@ -72,6 +81,38 @@ impl ValuePage {
                 r(&mut m.credit_funded_cost_usd);
             }
         }
+    }
+
+    /// For the public export: drop each run's start and end time, which place
+    /// usage on a day and an hour, and state the generation day without a clock.
+    /// The window estimates and monthly figures built from the runs stay.
+    /// A tool's first month loses its projection: cost over projected cost is
+    /// the share of the month with history, which gives away its first day.
+    pub fn drop_habit_detail(&mut self, generated: String) {
+        self.run_labels.clear();
+        for t in &mut self.report.tools {
+            for w in &mut t.windows {
+                w.runs.clear();
+                // The busiest five hours or seven days at any offset is a
+                // figure for one stretch of days, so it goes too.
+                w.lower_bound = None;
+                // A month drawn from one or two full windows is close to
+                // the cost of a single one, so it goes too.
+                w.drift.retain(|d| d.runs >= PUBLIC_DRIFT_RUNS);
+                // The lowest and highest window of a model are single
+                // windows too. The median and the count stay.
+                for m in &mut w.by_model {
+                    m.min_cost_usd = m.median_cost_usd;
+                    m.max_cost_usd = m.median_cost_usd;
+                }
+                w.spread = None;
+            }
+            if let Some(first) = t.months.first_mut() {
+                first.projected_cost_usd = None;
+            }
+        }
+        self.now_label = generated;
+        self.tz_label.clear();
     }
 
     /// "$1,305" in the public export, "$1,305.27" locally.
@@ -106,6 +147,10 @@ fn fmt_tokens(n: f64) -> String {
 /// The mark for a cell with too little data to fill, explained by
 /// [`noted`] under its table.
 const NO_DATA: &str = "*";
+
+/// The mark on a price weighted over plans that changed. Not [`NO_DATA`]'s
+/// asterisk: a cell can carry both, and each has its own note.
+const WEIGHTED_MARK: &str = "<sup class=\"fn-mark\">&Dagger;</sup>";
 
 /// `tables` with a "not enough data" note when any cell holds [`NO_DATA`].
 fn noted(mut tables: String) -> String {
@@ -167,24 +212,42 @@ fn plan_name(p: &ValuePage, plan: &value::PlanValue) -> String {
     s
 }
 
-/// Format "2026-12-09T14:14" as "9 Dec 2026" for public pages; keep ISO locally.
+/// A plan date from the config: "Dec 2026" on public pages, which never state
+/// the day, and "2026-12-09 14:14" locally.
 fn fmt_plan_when(p: &ValuePage, raw: &str) -> String {
     if !p.audience.is_public() {
         return raw.replace('T', " ");
     }
     let date = value::date_of(raw);
-    let mut parts = date.split('-');
-    if let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next())
-        && let (Ok(m_num), Ok(d_num)) = (m.parse::<usize>(), d.parse::<u32>())
+    fmt_month_year(date.get(..7).unwrap_or(date))
+}
+
+/// `fmt_plan_when` for the moment a plan ended. An end at midnight belongs to
+/// the day before, so a plan that ran through 30 Nov ends in Nov, not Dec.
+fn fmt_plan_end(p: &ValuePage, raw: &str) -> String {
+    if p.audience.is_public()
+        && let Some(day) = raw.strip_suffix("T00:00")
+        && let Some(last) = chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d")
+            .ok()
+            .and_then(|d| d.pred_opt())
     {
-        const MONTHS: [&str; 12] = [
-            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-        ];
-        if let Some(mon) = MONTHS.get(m_num.wrapping_sub(1)) {
-            return format!("{d_num} {mon} {y}");
-        }
+        return fmt_plan_when(p, &last.to_string());
     }
-    date.to_owned()
+    fmt_plan_when(p, raw)
+}
+
+/// When a plan ran: "Nov 2026 to May 2027", "in Nov 2026" when both ends read
+/// the same, "from Nov 2026" or "until Nov 2026". `None` without dates.
+fn plan_span(p: &ValuePage, from: Option<&str>, until: Option<&str>) -> Option<String> {
+    let from = from.map(|a| fmt_plan_when(p, a));
+    let until = until.map(|b| fmt_plan_end(p, b));
+    match (from, until) {
+        (Some(a), Some(b)) if a == b => Some(format!("in {a}")),
+        (Some(a), Some(b)) => Some(format!("{a} to {b}")),
+        (Some(a), None) => Some(format!("from {a}")),
+        (None, Some(b)) => Some(format!("until {b}")),
+        (None, None) => None,
+    }
 }
 
 /// "Oct 2026" from "2026-10"; unchanged if it does not parse.
@@ -275,19 +338,12 @@ fn plans_note(p: &ValuePage, t: &ToolValue) -> String {
                 } else {
                     "on this machine"
                 };
-                let cut = fmt_plan_when(p, a_until);
-                if let Some(a_from) = &l.from {
-                    let _ = write!(
-                        details,
-                        " &middot; {first_where} {} to {cut}",
-                        fmt_plan_when(p, a_from)
-                    );
-                } else {
-                    let _ = write!(details, " &middot; {first_where} until {cut}");
+                if let Some(span) = plan_span(p, l.from.as_deref(), Some(a_until)) {
+                    let _ = write!(details, " &middot; {first_where} {span}");
                 }
                 let _ = write!(details, ", then {second_where}");
                 if let Some(b_until) = &next.until {
-                    let _ = write!(details, " until {}", fmt_plan_when(p, b_until));
+                    let _ = write!(details, " until {}", fmt_plan_end(p, b_until));
                 }
                 details.push_str(" (price counted here; remote use not in this store)");
                 let _ = write!(
@@ -299,17 +355,8 @@ fn plans_note(p: &ValuePage, t: &ToolValue) -> String {
                 i += 2;
                 continue;
             }
-            match (&l.from, &l.until) {
-                (Some(a), Some(b)) => {
-                    let _ = write!(details, " &middot; {} to {}", fmt_plan_when(p, a), fmt_plan_when(p, b));
-                }
-                (Some(a), None) => {
-                    let _ = write!(details, " &middot; from {}", fmt_plan_when(p, a));
-                }
-                (None, Some(b)) => {
-                    let _ = write!(details, " &middot; until {}", fmt_plan_when(p, b));
-                }
-                (None, None) => {}
+            if let Some(span) = plan_span(p, l.from.as_deref(), l.until.as_deref()) {
+                let _ = write!(details, " &middot; {span}");
             }
             if l.remote {
                 details.push_str(" &middot; used on another machine (price counted here; use not in this store)");
@@ -332,17 +379,8 @@ fn plans_note(p: &ValuePage, t: &ToolValue) -> String {
             if l.paid_monthly_usd != l.monthly_usd {
                 let _ = write!(s, " list, {paid_label} {}", p.usd(l.paid_monthly_usd));
             }
-            match (&l.from, &l.until) {
-                (Some(a), Some(b)) => {
-                    let _ = write!(s, ", {} to {}", fmt_plan_when(p, a), fmt_plan_when(p, b));
-                }
-                (Some(a), None) => {
-                    let _ = write!(s, ", from {}", fmt_plan_when(p, a));
-                }
-                (None, Some(b)) => {
-                    let _ = write!(s, ", until {}", fmt_plan_when(p, b));
-                }
-                (None, None) => {}
+            if let Some(span) = plan_span(p, l.from.as_deref(), l.until.as_deref()) {
+                let _ = write!(s, ", {span}");
             }
             if l.remote {
                 s.push_str(
@@ -387,26 +425,47 @@ fn seats_note(t: &ToolValue) -> String {
 }
 
 /// When a tool's price over the pace's days differs from its price now:
-/// that price, and the dates its plans changed within those days.
-fn repriced(r: &ValueReport, t: &ToolValue) -> Option<(f64, Vec<String>)> {
+/// that price, and when its plans changed within those days, as the page
+/// prints plan dates (so an end at midnight reads as the day before).
+fn repriced(p: &ValuePage, t: &ToolValue) -> Option<(f64, Vec<String>)> {
+    let r = &p.report;
     let pace = t.pace.as_ref()?;
     let then = pace.price_usd?;
     if (then - t.subscription.monthly_usd.unwrap_or(0.0)).abs() < 0.005 {
         return None;
     }
+    if p.audience.is_public() {
+        // The report has already placed each change on a month boundary;
+        // only the month it names is printed.
+        let shown = pace.changes.iter().map(|m| fmt_month_year(m)).collect();
+        return Some((then, shown));
+    }
     let since = value::days_before(&r.generated_at, pace.days);
-    let mut dates: Vec<String> = t
+    let within =
+        |d: &str| since.as_deref().is_none_or(|s| d >= s) && d <= r.generated_at.as_str();
+    let mut dates: Vec<(&str, String)> = t
         .subscription
         .plans
         .iter()
-        .flat_map(|l| [&l.from, &l.until])
+        .flat_map(|l| {
+            let from = l.from.as_deref().map(|d| (d, fmt_plan_when(p, value::date_of(d))));
+            let until = l.until.as_deref().map(|d| {
+                let shown = if p.audience.is_public() {
+                    fmt_plan_end(p, d)
+                } else {
+                    fmt_plan_when(p, value::date_of(d))
+                };
+                (d, shown)
+            });
+            [from, until]
+        })
         .flatten()
-        .filter(|d| since.as_deref().is_none_or(|s| d.as_str() >= s) && **d <= r.generated_at)
-        .map(|d| value::date_of(d).to_owned())
+        .filter(|(d, _)| within(d))
         .collect();
     dates.sort();
-    dates.dedup();
-    Some((then, dates))
+    let mut shown: Vec<String> = dates.into_iter().map(|d| d.1).collect();
+    shown.dedup();
+    Some((then, shown))
 }
 
 /// "5 hr", "weekly", "Fable pool, weekly".
@@ -477,10 +536,16 @@ fn value_hero(p: &ValuePage) -> String {
         .filter(|m| c.pace_multiple.is_none_or(|lm| (m - lm).abs() >= 0.05))
         .map(|m| format!("{m:.1}&times; the amount paid"))
         .unwrap_or_else(|| "At list price".into());
+    // The public page counts each plan in whole months, not by its days.
+    let (weighted, lead) = if p.audience.is_public() {
+        ("plans counted in whole months", "Plans counted in whole months")
+    } else {
+        ("weighted by days active", "Weighted by days active")
+    };
     let price_sub = if (paid_price - list_price).abs() >= 0.005 {
-        format!("{} paid, weighted by days active", p.usd(Some(paid_price)))
+        format!("{} paid, {weighted}", p.usd(Some(paid_price)))
     } else if c.pace_price_usd.is_some_and(|w| (w - c.monthly_usd).abs() >= 0.005) {
-        format!("Weighted by days active ({} now)", p.usd(Some(c.monthly_usd)))
+        format!("{lead} ({} now)", p.usd(Some(c.monthly_usd)))
     } else {
         "Combined monthly price".into()
     };
@@ -529,12 +594,11 @@ fn summary(p: &ValuePage) -> String {
         .tools
         .iter()
         .filter_map(|t| {
-            let (_, dates) = repriced(r, t)?;
+            let (_, dates) = repriced(p, t)?;
             let now_list = p.usd(t.subscription.monthly_usd);
             let mut line = format!("{} currently {now_list}", display_tool(&t.tool));
             if !dates.is_empty() {
-                let pretty: Vec<String> = dates.iter().map(|d| fmt_plan_when(p, d)).collect();
-                let _ = write!(line, ", changed {}", pretty.join(", "));
+                let _ = write!(line, ", changed {}", dates.join(", "));
             }
             Some(line)
         })
@@ -544,7 +608,7 @@ fn summary(p: &ValuePage) -> String {
     let mut table = String::new();
     let _ = write!(
         table,
-        "<div class=\"summary-block\"><h3>Last {} days</h3><div class=\"table-wrap\"><table class=\"ledger summary-public\"><thead><tr>\
+        "<div class=\"summary-block\"><h3>Last {} days</h3><div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"Summary by tool\"><table class=\"ledger summary-public\"><thead><tr>\
         <th scope=\"col\" class=\"c-tool\">Tool</th>\
         <th scope=\"col\" class=\"l c-plan\">Plan</th>\
         <th scope=\"col\" class=\"c-price\">{}</th>\
@@ -570,8 +634,8 @@ fn summary(p: &ValuePage) -> String {
         };
         let pace = t.pace.as_ref();
         let multiple = pace.and_then(|p| p.multiple);
-        let mark = if repriced(r, t).is_some() {
-            "<sup class=\"fn-mark\">*</sup>"
+        let mark = if repriced(p, t).is_some() {
+            WEIGHTED_MARK
         } else {
             ""
         };
@@ -624,7 +688,7 @@ fn summary(p: &ValuePage) -> String {
         c.paid_monthly_usd
     };
     let total_mark = if !changed.is_empty() {
-        "<sup class=\"fn-mark\">*</sup>"
+        WEIGHTED_MARK
     } else {
         ""
     };
@@ -644,8 +708,15 @@ fn summary(p: &ValuePage) -> String {
     if !changed.is_empty() {
         let _ = write!(
             s,
-            "<p class=\"note\"><sup class=\"fn-mark\">*</sup> Weighted by active days over the last {} days: {}; all plans currently {} list, {} paid.</p>",
-            r.pace_days,
+            "<p class=\"note\">{WEIGHTED_MARK} {}: {}; all plans currently {} list, {} paid.</p>",
+            if public {
+                format!(
+                    "Averaged over the plans held in the last {} days, each counted in whole months",
+                    r.pace_days
+                )
+            } else {
+                format!("Weighted by the days each plan ran in the last {}", r.pace_days)
+            },
             esc(&changed.join("; ")),
             p.usd(Some(c.monthly_usd)),
             p.usd(Some(c.paid_monthly_usd)),
@@ -707,7 +778,7 @@ fn model_pools(p: &ValuePage) -> String {
         return String::new();
     }
     let mut table = String::from(
-        "<div class=\"table-wrap\"><table class=\"ledger\"><caption>Model pools</caption><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\" class=\"l\">Plan</th><th scope=\"col\" class=\"l\">Pool</th><th scope=\"col\">Full 5 hr</th><th scope=\"col\">Full week</th></tr></thead><tbody>",
+        "<div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"Model pools table\"><table class=\"ledger\"><caption>Model pools</caption><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\" class=\"l\">Plan</th><th scope=\"col\" class=\"l\">Pool</th><th scope=\"col\">Full 5 hr</th><th scope=\"col\">Full week</th></tr></thead><tbody>",
     );
     let cell = |cap: Option<&Capacity>| match cap {
         Some(c) => format!("<td>{}</td>", p.usd(c.estimated_cost_usd)),
@@ -748,7 +819,7 @@ fn session_shares(p: &ValuePage, tools: &[value::ToolValue]) -> String {
         return String::new();
     }
     let mut s = String::from(
-        "<div class=\"table-wrap\"><table class=\"ledger\"><caption>Weekly limit / session limit</caption><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\" class=\"l\">Limit</th><th scope=\"col\">Sessions a week</th><th scope=\"col\">One session uses</th><th scope=\"col\">Sessions measured</th></tr></thead><tbody>",
+        "<div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"Weekly and session limits table\"><table class=\"ledger\"><caption>Weekly limit / session limit</caption><thead><tr><th scope=\"col\">Tool</th><th scope=\"col\" class=\"l\">Limit</th><th scope=\"col\">Sessions a week</th><th scope=\"col\">One session uses</th><th scope=\"col\">Sessions measured</th></tr></thead><tbody>",
     );
     let mut pool_only = false;
     for (t, sh) in rows {
@@ -759,6 +830,8 @@ fn session_shares(p: &ValuePage, tools: &[value::ToolValue]) -> String {
                 pool_only = true;
                 format!("{w} weekly, {w} use only")
             }
+            // Two plans of one tool would both read "Plan".
+            (None, None) if multi_plan => sh.plan.clone(),
             (None, None) => "Plan".to_owned(),
         };
         let limit = if multi_plan && (sh.session_pool.is_some() || sh.weekly_pool.is_some()) {
@@ -821,7 +894,7 @@ fn runs_table(
         return String::new();
     }
     let mut s = format!(
-        "<div class=\"table-wrap\"><table class=\"ledger quiet\"><caption>{} window</caption><thead><tr><th scope=\"col\">Start</th><th scope=\"col\" class=\"l\">End</th><th scope=\"col\">From</th><th scope=\"col\">To</th><th scope=\"col\">Tokens</th><th scope=\"col\">Est. cost</th><th scope=\"col\">Per full window</th></tr></thead><tbody>",
+        "<div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"Window estimates table\"><table class=\"ledger quiet\"><caption>{} window</caption><thead><tr><th scope=\"col\">Start</th><th scope=\"col\" class=\"l\">End</th><th scope=\"col\">From</th><th scope=\"col\">To</th><th scope=\"col\">Tokens</th><th scope=\"col\">Est. cost</th><th scope=\"col\">Per full window</th></tr></thead><tbody>",
         esc(&capitalised(&tier_window_name(t, w)))
     );
     let pct_gap = if p.audience.is_public() { "" } else { " " };
@@ -896,13 +969,28 @@ fn credits_note(p: &ValuePage, t: &ToolValue) -> String {
     )
 }
 
+/// How many months the mean cost is taken over: the complete ones with an
+/// estimated cost, or every month with one when none is complete.
+fn averaged(t: &ToolValue, complete: bool) -> usize {
+    t.months
+        .iter()
+        .filter(|m| m.complete == complete || !complete)
+        .filter(|m| m.usage.estimated_cost_usd.is_some())
+        .count()
+}
+
 /// "Mean, 1 complete month", "Mean, 4 complete months", or partial fallback.
-fn mean_label(complete: i64, seen: usize) -> String {
+/// `listed` is how many complete months the table shows: when some of them
+/// have no estimated cost and are left out of the mean, the label says so.
+fn mean_label(complete: usize, seen: usize, listed: usize) -> String {
+    let left_out = complete < listed;
+    let complete = complete as i64;
     if complete > 0 {
         format!(
-            "Mean, {} complete month{}",
+            "Mean, {} complete month{}{}",
             fmt_int(complete),
-            if complete == 1 { "" } else { "s" }
+            if complete == 1 { "" } else { "s" },
+            if left_out { " with a cost" } else { "" }
         )
     } else {
         let n = seen as i64;
@@ -918,6 +1006,7 @@ fn months_table(p: &ValuePage, t: &ToolValue, shared_scale: f64) -> String {
     if t.months.is_empty() {
         return "<p class=\"empty\">No requests recorded for this tool.</p>".into();
     }
+    let public = p.audience.is_public();
     let credits = t
         .months
         .iter()
@@ -928,14 +1017,20 @@ fn months_table(p: &ValuePage, t: &ToolValue, shared_scale: f64) -> String {
         .any(|m| m.price_usd != t.subscription.monthly_usd || m.paid_usd != m.price_usd);
     let mut s = format!(
         "<div class=\"history-block\"><h3>Monthly history</h3>\
-        <div class=\"table-wrap\"><table class=\"ledger history-table\"><thead><tr>\
+        <div class=\"table-wrap\" tabindex=\"0\" role=\"group\" aria-label=\"Monthly history table\"><table class=\"ledger history-table\"><thead><tr>\
         <th scope=\"col\" class=\"c-mo\">Month</th>\
-        <th scope=\"col\" class=\"c-days\">Days</th>\
-        <th scope=\"col\" class=\"c-tok\">Tokens</th>\
+        {}<th scope=\"col\" class=\"c-tok\">Tokens</th>\
         <th scope=\"col\" class=\"c-cost\">API cost</th>{}{}\
         <th scope=\"col\" class=\"c-val\">Value</th>\
         <th scope=\"col\" class=\"l c-bar\">Multiple of list</th>\
         <th scope=\"col\" class=\"c-pace\">Month pace</th></tr></thead><tbody>",
+        // A partial month's day count dates the first request, so public pages
+        // only mark the month as partial.
+        if public {
+            ""
+        } else {
+            "<th scope=\"col\" class=\"c-days\">Days</th>"
+        },
         if credits {
             "<th scope=\"col\" class=\"c-cred\">Credits</th>"
         } else {
@@ -968,7 +1063,7 @@ fn months_table(p: &ValuePage, t: &ToolValue, shared_scale: f64) -> String {
             None => "<td class=\"c-cred\"></td>".into(),
         }
     };
-    for m in &t.months {
+    for (i, m) in t.months.iter().enumerate() {
         let u = &m.usage;
         let bar_html = match m.multiple {
             Some(v) if v > 0.0 && shared_scale > 0.0 => {
@@ -988,24 +1083,28 @@ fn months_table(p: &ValuePage, t: &ToolValue, shared_scale: f64) -> String {
         } else {
             String::new()
         };
-        let month_label = if p.audience.is_public() {
+        let days_cell = if public {
+            String::new()
+        } else {
+            format!("<td class=\"c-days\">{:.0}</td>", m.days_covered)
+        };
+        let month_label = if public {
             fmt_month_year(&m.month)
         } else {
             m.month.clone()
         };
         let _ = write!(
             s,
-            "<tr><th scope=\"row\" class=\"c-mo\">{}{}{mobile_pace}</th><td class=\"c-days\">{:.0}</td><td class=\"c-tok\">{}</td><td class=\"c-cost\">{}{}</td>{}{}<td class=\"c-val\">{}</td><td class=\"bar c-bar\">{bar_html}</td><td class=\"c-pace\">{}</td></tr>",
+            "<tr><th scope=\"row\" class=\"c-mo\">{}{}{mobile_pace}</th>{days_cell}<td class=\"c-tok\">{}</td><td class=\"c-cost\">{}{}</td>{}{}<td class=\"c-val\">{}</td><td class=\"bar c-bar\">{bar_html}</td><td class=\"c-pace\">{}</td></tr>",
             esc(&month_label),
             if m.complete { "" } else { " (partial)" },
-            m.days_covered,
             fmt_tokens(token_total(u)),
             p.usd(u.estimated_cost_usd),
             if u.unpriced_requests > 0 { "<sup class=\"fn-mark\">&dagger;</sup>" } else { "" },
             credit_cell(Some(m)),
             price_cells(Some(m)),
             fmt_x(m.multiple),
-            if m.complete {
+            if m.complete || (public && i == 0) {
                 "&mdash;".into()
             } else {
                 p.usd(m.projected_cost_usd)
@@ -1018,8 +1117,13 @@ fn months_table(p: &ValuePage, t: &ToolValue, shared_scale: f64) -> String {
     {
         let _ = write!(
             s,
-            "<tfoot><tr class=\"total\"><th scope=\"row\" class=\"c-mo\">{}</th><td class=\"c-days\"></td><td class=\"c-tok\"></td><td class=\"c-cost\">{}</td>{}{}<td class=\"c-val\">{}</td><td class=\"c-bar\"></td><td class=\"c-pace\"></td></tr></tfoot>",
-            mean_label(t.complete_months, t.months.len()),
+            "<tfoot><tr class=\"total\"><th scope=\"row\" class=\"c-mo\">{}</th>{}<td class=\"c-tok\"></td><td class=\"c-cost\">{}</td>{}{}<td class=\"c-val\">{}</td><td class=\"c-bar\"></td><td class=\"c-pace\"></td></tr></tfoot>",
+            mean_label(
+                averaged(t, true),
+                averaged(t, false),
+                t.months.iter().filter(|m| m.complete).count()
+            ),
+            if public { "" } else { "<td class=\"c-days\"></td>" },
             p.usd(Some(c)),
             credit_cell(None),
             price_cells(None),
@@ -1027,10 +1131,12 @@ fn months_table(p: &ValuePage, t: &ToolValue, shared_scale: f64) -> String {
         );
     }
     s.push_str("</table></div>");
-    let mut foot = format!(
-        "Bars share a {:.0}&times; scale. Partial months show the projected cost at the observed pace.",
-        shared_scale
-    );
+    let mut foot = format!("Bars share a {shared_scale:.0}&times; scale. ");
+    foot.push_str(if public {
+        "A month is the whole calendar weeks that fall mostly inside it: four or five weeks. A partial month has only some of them: the first month starts part-way through, and the current month holds its full weeks so far. The current month's pace projects its cost to the end of the month; the first month has no projection."
+    } else {
+        "Partial months show the projected cost at the observed pace."
+    });
     if t.months.iter().any(|m| m.usage.unpriced_requests > 0) {
         foot.push_str(" <sup class=\"fn-mark\">&dagger;</sup> leaves out models with no price.");
     }
@@ -1117,6 +1223,11 @@ fn tool_section(p: &ValuePage, i: usize, t: &ToolValue, shared_scale: f64) -> St
     let stage = chart_stage(t);
     if stage.is_empty() && !t.months.is_empty() {
         s.push_str("<p class=\"note\">No full plan window reached its limit yet, so window capacity drift is not charted.</p>");
+        // A chapter with only a table still opens with a chart.
+        let bars = super::value_svg::multiple_bars(t);
+        if !bars.is_empty() {
+            let _ = write!(s, "<div class=\"stage\">{bars}</div>");
+        }
     } else {
         s.push_str(&stage);
     }
@@ -1170,16 +1281,12 @@ fn coverage(p: &ValuePage) -> String {
 }
 
 pub fn render(p: &ValuePage) -> String {
-    let mut s = String::with_capacity(96 * 1024);
-    s.push_str("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
-    s.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
-    s.push_str("<meta name=\"color-scheme\" content=\"light dark\">\n");
-    s.push_str("<meta name=\"referrer\" content=\"no-referrer\">\n");
-    s.push_str("<meta name=\"description\" content=\"Subscription value compared against estimated API list cost, window capacity drift, and monthly history.\">\n");
-    s.push_str("<title>Subscription value</title>\n<style>\n");
-    s.push_str(CSS);
-    s.push_str("</style>\n</head>\n<body>\n");
-    s.push_str(&masthead(index_href(p), self_href(p), true));
+    let mut s = super::html::head(
+        "Subscription value",
+        "Subscription value compared against estimated API list cost, window capacity drift, and monthly history.",
+        &p.audience,
+    );
+    s.push_str(&masthead(index_href(p), self_href(p), true, &p.audience));
 
     s.push_str("<main>\n<div class=\"flex title-block\"><div><h1>Subscription value</h1>");
     let provenance = if p.facts.requests == 0 {
@@ -1194,10 +1301,14 @@ pub fn render(p: &ValuePage) -> String {
     let _ = writeln!(s, "<p class=\"provenance\">{provenance}</p></div>");
     let _ = writeln!(
         s,
-        "<div class=\"meta-right\">{} days ending {}, {}</div></div>",
+        "<div class=\"meta-right\">{} days ending {}{}</div></div>",
         p.report.pace_days,
         esc(&p.now_label),
-        esc(&p.tz_label)
+        if p.tz_label.is_empty() {
+            String::new()
+        } else {
+            format!(", {}", esc(&p.tz_label))
+        }
     );
 
     if p.facts.requests == 0 {
@@ -1237,7 +1348,7 @@ pub fn render(p: &ValuePage) -> String {
     if p.audience.is_public() {
         let _ = write!(
             s,
-            "De-identified export. Generated {}. History: all time; pace: last {} days. Costs are estimates at API list prices, rounded to the nearest dollar{}.",
+            "De-identified export with nothing finer than monthly and per-window averages, in whole weeks to {}. History: all time; pace: last {} days. Costs are estimates at API list prices, rounded to the nearest dollar{}. Each figure is rounded on its own, so a total can sit a dollar off its parts.",
             esc(&p.now_label),
             p.report.pace_days,
             match &p.rates_fetched_at {
@@ -1256,7 +1367,10 @@ pub fn render(p: &ValuePage) -> String {
             p.load_ms
         );
     }
-    s.push_str("</p>\n</footer>\n</body>\n</html>\n");
+    // Theme choice only; every chart and tab on this page works without it.
+    s.push_str("</p>\n</footer>\n<script>\n");
+    s.push_str(super::html::JS);
+    s.push_str("</script>\n</body>\n</html>\n");
     s
 }
 
@@ -1447,6 +1561,37 @@ mod tests {
         );
     }
 
+    /// A month's per-window figure from one or two full windows is close to
+    /// the cost of a single stretch of hours, so the public page leaves the
+    /// month out; the local page keeps it.
+    #[test]
+    fn public_drift_needs_three_full_windows_in_a_month() {
+        let point = |month: &str, runs: i64| crate::value::DriftPoint {
+            month: month.into(),
+            runs,
+            per_window: Default::default(),
+            main_model: None,
+            main_model_share: None,
+        };
+        let t = ToolValue {
+            tool: "codex".into(),
+            windows: vec![WindowEstimate {
+                drift: vec![point("2026-10", 1), point("2026-11", 2), point("2026-12", 3)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut p = page(vec![t], Audience::Public { windows: vec![] });
+        assert_eq!(p.report.tools[0].windows[0].drift.len(), 3);
+        p.drop_habit_detail("20 Dec 2026".into());
+        let left: Vec<&str> = p.report.tools[0].windows[0]
+            .drift
+            .iter()
+            .map(|d| d.month.as_str())
+            .collect();
+        assert_eq!(left, ["2026-12"]);
+    }
+
     #[test]
     fn a_tiny_weighted_price_draws_a_bounded_stack() {
         let t = ToolValue {
@@ -1458,6 +1603,7 @@ mod tests {
                 price_usd: Some(0.1),
                 paid_usd: Some(0.1),
                 plans: 1,
+                changes: vec![],
             }),
             ..Default::default()
         };
@@ -1511,7 +1657,17 @@ mod tests {
             span(Some("2026-11-10T00:00"), None, true),
         ]);
         assert_eq!(contiguous.matches("<li>").count(), 1, "{contiguous}");
-        assert!(contiguous.contains("on this machine until 10 Nov 2026, then on another machine"));
+        assert!(contiguous.contains("on this machine until Nov 2026, then on another machine"));
+        let bounded = render_note(vec![
+            span(Some("2026-11-02T00:00"), Some("2026-11-10T00:00"), false),
+            span(Some("2026-11-10T00:00"), Some("2027-05-12T00:00"), true),
+        ]);
+        assert!(
+            bounded.contains(
+                "on this machine in Nov 2026, then on another machine until May 2027 (price"
+            ),
+            "{bounded}"
+        );
 
         let gapped = render_note(vec![
             span(None, Some("2026-11-10T09:00"), false),
@@ -1519,5 +1675,134 @@ mod tests {
         ]);
         assert_eq!(gapped.matches("<li>").count(), 2, "{gapped}");
         assert!(!gapped.contains("then on another machine"), "{gapped}");
+        assert!(gapped.contains("&middot; until Nov 2026"), "{gapped}");
+        assert!(gapped.contains("&middot; from Nov 2026"), "{gapped}");
+    }
+
+    #[test]
+    fn plan_dates_are_months_in_public_and_exact_locally() {
+        let public = page(vec![], Audience::Public { windows: vec![] });
+        let private = page(vec![], Audience::Private);
+        let span = |p: &ValuePage, a: &str, b: &str| {
+            let given = |s: &str| (!s.is_empty()).then(|| s.to_owned());
+            plan_span(p, given(a).as_deref(), given(b).as_deref())
+        };
+        for (from, until, words) in [
+            ("2026-11-10T00:00", "2027-05-12T00:00", "Nov 2026 to May 2027"),
+            ("2026-11-10T00:00", "2026-11-20T09:30", "in Nov 2026"),
+            // A plan through 30 Nov is stored as ending at midnight on 1 Dec.
+            ("2026-11-01T00:00", "2026-12-01T00:00", "in Nov 2026"),
+            ("2026-11-16T00:00", "", "from Nov 2026"),
+            ("", "2026-11-10T09:00", "until Nov 2026"),
+            ("", "2027-01-01T00:00", "until Dec 2026"),
+        ] {
+            assert_eq!(span(&public, from, until).as_deref(), Some(words));
+        }
+        assert_eq!(span(&public, "", ""), None);
+        assert_eq!(
+            span(&private, "2026-11-10T00:00", "2026-12-01T00:00").as_deref(),
+            Some("2026-11-10 00:00 to 2026-12-01 00:00")
+        );
+    }
+
+    #[test]
+    fn plan_changes_name_each_month_once_in_public() {
+        let plan = |from: Option<&str>, until: Option<&str>| value::PlanValue {
+            name: "P1".into(),
+            monthly_usd: Some(100.0),
+            paid_monthly_usd: Some(100.0),
+            seat: None,
+            account: None,
+            label: None,
+            from: from.map(str::to_owned),
+            until: until.map(str::to_owned),
+            remote: false,
+            active: until.is_none(),
+        };
+        let t = ToolValue {
+            tool: "codex".into(),
+            subscription: Subscription {
+                name: "P1".into(),
+                monthly_usd: Some(200.0),
+                paid_monthly_usd: Some(200.0),
+                plans: vec![
+                    plan(None, Some("2026-11-05T00:00")),
+                    plan(Some("2026-11-09T00:00"), None),
+                ],
+            },
+            pace: Some(crate::value::Pace {
+                days: 28.0,
+                monthly_cost_usd: Some(500.0),
+                multiple: Some(3.0),
+                price_usd: Some(150.0),
+                paid_usd: Some(150.0),
+                plans: 1,
+                changes: vec!["2026-11".into()],
+            }),
+            ..Default::default()
+        };
+        let public = summary(&page(vec![t.clone()], Audience::Public { windows: vec![] }));
+        assert!(public.contains(", changed Nov 2026; all plans"), "{public}");
+        let private = summary(&page(vec![t], Audience::Private));
+        assert!(
+            private.contains(", changed 2026-11-05, 2026-11-09; all plans"),
+            "{private}"
+        );
+    }
+
+    #[test]
+    fn public_history_marks_partial_months_without_a_day_count() {
+        let month = |month: &str, complete: bool, days: f64, pace: Option<f64>| MonthValue {
+            month: month.into(),
+            complete,
+            usage: crate::query::Tokens {
+                estimated_cost_usd: Some(1900.0),
+                ..Default::default()
+            },
+            multiple: Some(19.0),
+            price_usd: Some(100.0),
+            paid_usd: Some(100.0),
+            days_covered: days,
+            projected_cost_usd: pace,
+            credit_funded_cost_usd: None,
+        };
+        let t = ToolValue {
+            tool: "codex".into(),
+            months: vec![
+                month("2026-10", false, 19.0, Some(3100.0)),
+                month("2026-11", true, 30.0, None),
+                month("2026-12", false, 23.0, Some(2561.0)),
+            ],
+            mean_monthly_cost_usd: Some(1900.0),
+            mean_multiple: Some(19.0),
+            complete_months: 1,
+            ..Default::default()
+        };
+        let columns = |html: &str| -> Vec<usize> {
+            html.split("<tr")
+                .skip(1)
+                .map(|row| row.matches("<th ").count() + row.matches("<td").count())
+                .collect()
+        };
+
+        let mut p = page(vec![t.clone()], Audience::Public { windows: vec![] });
+        p.drop_habit_detail("23 Dec 2026".into());
+        let public = months_table(&p, &p.report.tools[0], 40.0);
+        for gone in ["Days", "c-days", ">19<", ">30<", ">23<", "$3,100"] {
+            assert!(!public.contains(gone), "{gone}: {public}");
+        }
+        assert!(public.contains("Oct 2026 (partial)</th>"), "{public}");
+        assert!(public.contains("Nov 2026</th>"), "{public}");
+        assert!(public.contains("Dec 2026 (partial)<span class=\"m-pace\">pace $2,561"));
+        assert!(public.contains("A partial month has only some of them"));
+        assert!(public.contains("the first month has no projection"));
+
+        let private = months_table(&page(vec![t.clone()], Audience::Private), &t, 40.0);
+        assert!(private.contains("<td class=\"c-days\">19</td>"), "{private}");
+        assert!(private.contains("$3,100.00"), "{private}");
+
+        // Header, body and mean rows keep the same number of cells.
+        assert_eq!(columns(&public), [8; 5], "{public}");
+        assert_eq!(columns(&private), [9; 5], "{private}");
     }
 }

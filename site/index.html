@@ -5,57 +5,70 @@
 <link rel="icon" href="https://tvh0021.github.io/favicon.ico">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Projects · Trung Ha, PhD</title>
-<meta name="description" content="Small, standalone projects by Trung Ha, PhD: a geodesic flight visualizer and an AI coding usage dashboard. All source code is public.">
+<meta name="description" content="Small, standalone projects by Trung Ha, PhD: a geodesic flight visualizer, an AI coding usage dashboard, and scenic-drive maps of New York State. All source code is public.">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Trung Ha, PhD">
 <meta property="og:title" content="Projects · Trung Ha, PhD">
-<meta property="og:description" content="Small, standalone projects by Trung Ha, PhD: a geodesic flight visualizer and an AI coding usage dashboard. All source code is public.">
+<meta property="og:description" content="Small, standalone projects by Trung Ha, PhD: a geodesic flight visualizer, an AI coding usage dashboard, and scenic-drive maps of New York State. All source code is public.">
 <meta property="og:url" content="https://tvh0021.github.io/design/">
 <meta property="og:image" content="https://tvh0021.github.io/assets/star-trails-preview.jpg">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta property="og:image:alt" content="Star trails above a dark landscape">
 <meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#0d1922">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Spectral:ital,wght@0,200;0,300;0,400;0,600;1,200;1,300;1,400&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="https://tvh0021.github.io/style.css?v=9">
-<style>
-  .profiles li p { margin: .35rem 0 0; }
-  h1 + .kind { margin-top: 1.25rem; font-size: 1.375rem; }
-</style>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Serif&amp;family=Plus+Jakarta+Sans:wght@400;500;600&amp;display=swap">
+<link rel="stylesheet" href="assets/projects.css">
 </head>
 <body>
-<header class="site-nav"><nav class="wrap" aria-label="Primary">
+<a class="skip" href="#main">Skip to content</a>
+<header class="nav"><nav class="wrap" aria-label="Primary">
   <a class="mark" href="https://tvh0021.github.io/">Trung Ha</a>
   <ul><li><a href="https://tvh0021.github.io/">Home</a></li><li><a href="https://tvh0021.github.io/research.html">Research</a></li><li><a href="https://tvh0021.github.io/cv.html">CV</a></li><li><a href="./" aria-current="page">Projects</a></li><li><a href="https://tvh0021.github.io/contact.html">Contact</a></li></ul>
 </nav></header>
-<main class="contact wrap">
-  <div class="reach">
+<main id="main" tabindex="-1">
+<div class="top-sky" aria-hidden="true"><img src="assets/star-trails.webp" width="1432" height="1432" alt="" fetchpriority="high"></div>
+<div class="wrap projects">
+  <header class="projects-head">
     <h1>Projects</h1>
-    <p class="kind">Non-astronomy tools I have developed in my free time.</p>
-    <ul class="profiles">
-      <li>
-        <a href="map/">Geodesic flight visualizer</a>
-        <p class="kind">Pick two cities and see the shortest path between them drawn on a globe, with the distance and an estimated flight time.</p>
-      </li>
-      <li>
-        <a href="usage/">AI coding usage dashboard</a>
-        <p class="kind">How I use Claude Code, Codex, and Antigravity: what it would cost at API prices, which models do the work, and how often a session spawns subagents.</p>
-      </li>
-      <li>
-        <a href="wanderers/">Maps for Wanderers</a>
-        <p class="kind">Scenic drives across New York State: five point-to-point trips plus 1-, 2-, and 3-hour Finger Lakes loops from Auburn, steered by direction or nearby lakes and ready to open in Google Maps.</p>
-      </li>
-    </ul>
-    <address class="office">
-      <p>Source on <a href="https://github.com/tvh0021/design">GitHub</a>.</p>
-    </address>
-  </div>
-  <figure class="night">
-    <img src="https://tvh0021.github.io/assets/photos/dome-slit.webp" width="1600" height="2400" alt="Looking up through the open slit of an observatory dome at a starry sky, with the telescope at left">
-  </figure>
+    <p class="lead">Non-astronomy tools I have developed in my free time.</p>
+    <div class="links"><a href="https://github.com/tvh0021/design">Source on GitHub</a></div>
+  </header>
+  <a class="work" href="map/">
+    <div class="view globe">
+      <img src="assets/flight-globe.webp" width="1000" height="1000" fetchpriority="high" alt="A relief globe seen from above the Arctic, with the shortest path from Los Angeles to London drawn across Canada and Greenland">
+      <img class="arc" src="assets/flight-arc.webp" width="1000" height="1000" alt="">
+    </div>
+    <div class="words">
+      <h2>Geodesic flight visualizer</h2>
+      <p>Why don’t planes fly in a straight line on a map? They do! That straight line is wrapped around a sphere (called a geodesic). Use this tool to visualize the shortest path between two cities, their geodesic distance, and a rough flight time estimate.</p>
+    </div>
+  </a>
+  <a class="work flip" href="wanderers/">
+    <div class="view map">
+      <img src="assets/wanderers-loop.webp" width="1320" height="880" loading="lazy" alt="Topographic map of the Finger Lakes with a three-hour scenic loop from Auburn marked on it">
+      <img class="alt" src="assets/wanderers-trip.webp" width="1320" height="880" loading="lazy" alt="">
+      <span class="credit">Map: USGS. Routes © OpenStreetMap contributors</span>
+    </div>
+    <div class="words">
+      <h2>Maps for Wanderers</h2>
+      <p>Highways are fine until you actually want to enjoy the drive. This map takes you on the best leisure route, with a time constraint of your choosing, and opens it in Google Maps. Currently limited to New York State roads only.</p>
+    </div>
+  </a>
+  <a class="work" href="usage/">
+    <div class="view charts">
+      <img src="assets/usage-cost.webp" width="1400" height="1043" loading="lazy" alt="Columns of estimated weekly cost, split between Claude Code, Codex, and Antigravity">
+    </div>
+    <div class="words">
+      <h2>AI coding usage dashboard</h2>
+      <p>Want to see how I use AI tools? This dashboard shows how I distribute my work between models and what it would have cost at API prices.</p>
+    </div>
+  </a>
+</div>
 </main>
-<footer class="site-foot"><div class="wrap"><span>Trung Ha, PhD</span><a href="mailto:vinhtrungha99@gmail.com">vinhtrungha99@gmail.com</a></div></footer>
+<footer class="foot"><div class="wrap"><span class="name">Trung Ha, PhD</span><ul><li><a href="https://scholar.google.com/citations?hl=en&amp;user=XwPs9zsAAAAJ&amp;view_op=list_works" aria-label="Google Scholar"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.242 13.769L0 9.5 12 0l12 9.5-5.242 4.269C17.548 11.249 14.978 9.5 12 9.5c-2.977 0-5.548 1.748-6.758 4.269zM12 10a7 7 0 1 0 0 14 7 7 0 0 0 0-14z"/></svg></a></li><li><a href="https://github.com/tvh0021" aria-label="GitHub"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 .297c-6.63 0-12 5.373-12 12 0 5.303 3.438 9.8 8.205 11.385.6.113.82-.258.82-.577 0-.285-.01-1.04-.015-2.04-3.338.724-4.042-1.61-4.042-1.61C4.422 18.07 3.633 17.7 3.633 17.7c-1.087-.744.084-.729.084-.729 1.205.084 1.838 1.236 1.838 1.236 1.07 1.835 2.809 1.305 3.495.998.108-.776.417-1.305.76-1.605-2.665-.3-5.466-1.332-5.466-5.93 0-1.31.465-2.38 1.235-3.22-.135-.303-.54-1.523.105-3.176 0 0 1.005-.322 3.3 1.23.96-.267 1.98-.399 3-.405 1.02.006 2.04.138 3 .405 2.28-1.552 3.285-1.23 3.285-1.23.645 1.653.24 2.873.12 3.176.765.84 1.23 1.91 1.23 3.22 0 4.61-2.805 5.625-5.475 5.92.42.36.81 1.096.81 2.22 0 1.606-.015 2.896-.015 3.286 0 .315.21.69.825.57C20.565 22.092 24 17.592 24 12.297c0-6.627-5.373-12-12-12"/></svg></a></li><li><a href="https://www.linkedin.com/in/trung-ha-24a16v/" aria-label="LinkedIn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.447 20.452h-3.554v-5.569c0-1.328-.027-3.037-1.852-3.037-1.853 0-2.136 1.445-2.136 2.939v5.667H9.351V9h3.414v1.561h.046c.477-.9 1.637-1.85 3.37-1.85 3.601 0 4.267 2.37 4.267 5.455v6.286zM5.337 7.433c-1.144 0-2.063-.926-2.063-2.065 0-1.138.92-2.063 2.063-2.063 1.14 0 2.064.925 2.064 2.063 0 1.139-.925 2.065-2.064 2.065zm1.782 13.019H3.555V9h3.564v11.452zM22.225 0H1.771C.792 0 0 .774 0 1.729v20.542C0 23.227.792 24 1.771 24h20.451C23.2 24 24 23.227 24 22.271V1.729C24 .774 23.2 0 22.222 0h.003z"/></svg></a></li></ul><a class="mail" href="mailto:vinhtrungha99@gmail.com">vinhtrungha99@gmail.com</a></div></footer>
+<script type="module" src="assets/projects.js"></script>
 </body>
 </html>

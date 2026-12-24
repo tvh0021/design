@@ -5,14 +5,16 @@ origin) in config/demo_routes.toml, places Google Maps waypoints for every
 route it picks, and writes a self-contained static site:
 
     site/index.html              the page from static/, in read-only demo mode
-    site/static/...              app.js, app.css and the self-hosted Leaflet
+    site/static/...              app.js, app.css, the icon, the self-hosted Leaflet and fonts
     site/data/presets.json       the preset list and Drive-around loop index
     site/data/<id>.json          one A-to-B preset: /api/route + /api/waypoints
     site/data/loop-*.json        one Drive-around search: /api/loop + /api/waypoints
 
 The page then makes no API calls: it reads data/*.json by relative path, so
 the site works from any folder (for example /design/wanderers/ on GitHub
-Pages). The only outside requests are the visitors' map tiles.
+Pages). The only outside requests are the visitors' map tiles. With
+`--live-url` the page can also plan new drives on a live router
+(docs/PI.md) and keeps working without it.
 """
 
 from __future__ import annotations
@@ -38,7 +40,7 @@ DEMO_MAX_POINTS = 1500  # per route; ~20 m tolerance on a 200 km drive, fine up 
 MARKER = ".maps-for-wanderers-demo"  # marks a folder this builder owns and may clear
 ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 LOOP_DIRS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
-COPY = ["app.js", "app.css", "vendor"]  # from static/; index.html is rewritten
+COPY = ["app.js", "app.css", "favicon.svg", "vendor"]  # from static/; index.html is rewritten
 
 
 class DemoError(Exception):
@@ -264,12 +266,35 @@ def build_loop_demos(
     return loop_index, files
 
 
-def demo_html(index_html: str) -> str:
+def live_origin(url: str) -> str:
+    """The origin of the live router (`scenic serve --public`, docs/PI.md) as it
+    goes into the page: https only, except for a server on this machine."""
+    m = re.fullmatch(r"(https?)://([a-z0-9](?:[a-z0-9.-]*[a-z0-9])?)(?::(\d{1,5}))?/?", url.strip(), re.IGNORECASE)
+    if not m or m[3] and not 0 < int(m[3]) < 65536:
+        raise DemoError(f"--live-url must be an address like https://MACHINE.TAILNET.ts.net with no path, got {url!r}")
+    scheme, host, port = m[1].lower(), m[2].lower(), m[3]
+    if scheme == "http" and host not in ("127.0.0.1", "localhost"):
+        raise DemoError("--live-url must start with https:// (browsers block plain http from an https page)")
+    if port and int(port) == {"https": 443, "http": 80}[scheme]:
+        port = None  # browsers leave the default port out of an origin
+    return f"{scheme}://{host}" + (f":{int(port)}" if port else "")
+
+
+def demo_html(index_html: str, live: str | None = None) -> str:
     """static/index.html in demo mode: `data-mode="demo"` on <html> and the
-    CSP as a <meta> tag (a static host sends no CSP header)."""
+    CSP as a <meta> tag (a static host sends no CSP header). `live` is the
+    origin of the live router: named in a <meta> tag for app.js and allowed
+    in the CSP's connect-src."""
     if '<html lang="en">' not in index_html or '<meta charset="utf-8">' not in index_html:
         raise DemoError("static/index.html no longer has the markers the demo builder edits")
-    csp = f'<meta http-equiv="Content-Security-Policy" content="{CSP_BASE}">'
+    policy = CSP_BASE
+    if live is not None:
+        if "connect-src 'self'" not in policy:
+            raise DemoError("the page's CSP no longer has the connect-src the demo builder edits")
+        policy = policy.replace("connect-src 'self'", f"connect-src 'self' {live}", 1)
+    csp = f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
+    if live is not None:
+        csp += f'\n<meta name="wanderers-live" content="{live}">'
     return (index_html.replace('<html lang="en">', '<html lang="en" data-mode="demo">', 1)
             .replace('<meta charset="utf-8">', f'<meta charset="utf-8">\n{csp}', 1))
 
@@ -292,7 +317,9 @@ def _dump(obj, path: Path) -> int:
 
 def build_site(out: Path | None = None, presets_path: Path | None = None, ctx=None,
                graph_dir: Path | None = None, score_dir: Path | None = None,
-               max_points: int = DEMO_MAX_POINTS, log: Callable[[str], None] = print) -> Path:
+               max_points: int = DEMO_MAX_POINTS, log: Callable[[str], None] = print,
+               live_url: str | None = None) -> Path:
+    live = live_origin(live_url) if live_url is not None else None  # before the long part
     presets = load_presets(presets_path)
     loop_spec = load_loop_preset(presets_path)
     out = Path(out or DEFAULT_OUT)
@@ -338,7 +365,7 @@ def build_site(out: Path | None = None, presets_path: Path | None = None, ctx=No
         else:
             (out / "static").mkdir(exist_ok=True)
             shutil.copy2(src, out / "static" / name)
-    (out / "index.html").write_text(demo_html((STATIC_DIR / "index.html").read_text()))
+    (out / "index.html").write_text(demo_html((STATIC_DIR / "index.html").read_text(), live))
     extra = f" + {len(loop_files)} loop searches" if loop_files else ""
     log(f"wrote {out} ({len(built)} presets{extra}, {total / 1024:.0f} KB of JSON)")
     return out

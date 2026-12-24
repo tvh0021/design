@@ -752,14 +752,20 @@ Vertex AI Anthropic, OpenRouter, …) are left out. Each entry keeps
 `litellm_provider`, `mode`, `input_cost_per_token`, `output_cost_per_token`,
 `cache_read_input_token_cost`, `cache_creation_input_token_cost`,
 `cache_creation_input_token_cost_above_1hr`, and the tiered
-`<field>_above_<N>k_tokens` variants. The file is
+`<field>_above_<N>k_tokens` variants. An entry that is only a pointer
+(`{"alias_of": "gemini/gemini-helium"}`) is kept under its own key with the
+fields of the entry it names. The file is
 `{"fetched_at", "source", "models": {<litellm key>: {...}}}`.
 
 **Refresh.** A command that needs prices (`scan`, `query summary`,
 `query models`, `rates apply`) first checks `rates.json`. When the file is
 missing, unreadable, or its `fetched_at` is more than 7 days old, it prints
 `refreshing model rates from LiteLLM…` on stderr and fetches (10 s timeout).
-`--offline` skips the fetch. When the fetch fails, the command notes it on
+A command that prices requests (`scan`, the catch-up before a query or a
+publish, `rates apply`, the MCP server) also fetches when the file is more
+than a day old and a request names a model it has no price for, so a model
+released since the last fetch is priced the next day, not the next week; every
+request is then priced again. `--offline` skips the fetch. When the fetch fails, the command notes it on
 stderr and uses the old `rates.json`, or, without one, the snapshot compiled
 into the binary (`src/rates_snapshot.json`, a `rates update` output
 committed to the repository). Refresh never happens in the background.
@@ -935,61 +941,83 @@ browser opens unless `--no-open` is given. The store is opened read-only on
 every request, so a scan in another terminal shows up on reload and the
 dashboard never prices or migrates anything after the optional startup publish step.
 
-The page shows an activity map of local-time hour by weekday, shaded by
-uncached input plus output tokens, with a window of 1 week, 4 weeks (default),
-12 weeks, or all time (`?window=1w|4w|12w|all`) and an optional tool filter
-(`?tool=claude-code|codex|antigravity`). Hovering or focusing a cell shows
-its exact figures. The window totals under the map are the same figures as
-`query summary --since 4w` (or `1w`, `12w`, or no `--since`) for the same window.
-Below the map and totals, every panel follows the same window and tool
-filter, states its window, and names any tool with no requests in it:
+The page has a window of 1 week, 4 weeks (default), 12 weeks, or all time
+(`?window=1w|4w|12w|all`) and an optional tool filter
+(`?tool=claude-code|codex|antigravity`). The window and tool switches stay at
+the top of the viewport on wide screens, and switching keeps the section you
+were reading in place. The headline strip gives the estimated cost of the
+window at API prices with a sparkline of the last 12 weeks (months for all
+time), the request count, and, on the 4-week window, the subscription
+multiple from the value page. The all-time figure beside it is labelled as
+such.
 
-- **Model by task kind**: one radar chart per canonical model in a
-  three-column grid. Each axis shows the percentage of that model's requests
-  assigned to a task kind. Models are grouped by provider. Claude models use
-  Fable, Opus, Sonnet, Haiku order within the newest major generation, followed
-  by older generations. OpenAI uses Astra, Sol, Terra, Luna order, and Google
-  uses Argon, Pro, Flash order, with newer major generations first and newer
-  minor versions first within each tier. Each chart scales its largest topic to the
-  outer ring; the ring ticks and axis labels keep their actual request
-  percentages. Small screens show two columns or one. Every model gets
-  a chart, including the table's folded long tail. Expand the request-count
-  table for the exact figures and stepped shading. `unlabelled` appears only
-  when some request in the window has no label. Column totals equal the
-  per-label totals of `query summary --group-by label` for the window.
-- **How much of my work I hand to subagents**: rows of 20 squares, each
-  5 % of tokens, filled by the subagent share. "By tool" has one row per
+The local dashboard then shows an activity map of local-time hour by weekday.
+Colour is uncached input plus output tokens per week of the window, on one
+continuous square-root scale that is shared by all four windows and printed
+with numbers in the legend. Hovering or focusing a cell shows its exact
+figures. The window totals under the map are the same figures as
+`query summary --since 4w` (or `1w`, `12w`, or no `--since`) for the same
+window. The map, its hour and weekday totals and the busiest-hour sentence
+are local only: the public snapshot never contains them (see
+[Public snapshot](#public-snapshot)).
+
+Every panel follows the same window and tool filter, states its window, and
+names any tool with no requests in it:
+
+- **Estimated API cost**: estimated cost per tool in weekly columns (monthly
+  for all time), weeks counted back from now. The 1-week window shows the
+  last 12 weeks with the current week at full strength, so no column is finer
+  than a week. On the other windows each column adds up to the window total.
+  The public page leaves out the estimated API cost table, the sessions
+  section and the cache-read table, and states the cache-read share in one
+  sentence under the chart.
+- **Task mix by model**: one table, a row per canonical model sorted by
+  requests, with a provider-coloured marker and a request-volume bar. The
+  eight task kinds are columns, ordered by their overall share. Each cell is
+  the share of that model's requests on that task kind, printed and drawn as
+  a bar on the same 0 to 100 % scale, so cells compare across rows and
+  columns. With scripts on, pressing, focusing or resting the pointer on a
+  column header sorts the models by that column. The first 12 models show;
+  the rest are behind "Show all". Expand the request-count table for the
+  exact figures. `unlabelled` appears only when some request in the window
+  has no label. Column totals equal the per-label totals of
+  `query summary --group-by label` for the window.
+- **Work handed to subagents**: the share of tokens spent by subagents, with
+  its definition, as one figure for the window. "By tool" has one row per
   tool plus all tools, with sessions that spawned subagents out of all
   top-level sessions, from `query agents --since <window>` (with a tool
-  filter, that tool's `by_tool` row). "By month" covers all history from
-  `requests.is_subagent`, the last twelve local calendar months. The private
-  dashboard adds the ten heaviest fan-outs and each tool's coverage note.
-- **Time and cost by project**: the ten costliest projects with sessions,
-  tokens and cost from `query projects`, active time (the sum of each
-  top-level session's `active_seconds` as `query session` reports it), and
-  the tool mix by requests. The full path is in the name's tooltip.
+  filter, that tool's `by_tool` row). "By month, all time" does not follow
+  the window and says so: it covers the last twelve local calendar months
+  from `requests.is_subagent`. The private dashboard adds the ten heaviest
+  fan-outs and each tool's coverage note.
+- **Cost by project**: the ten costliest projects with sessions, tokens and
+  cost from `query projects`, and active time (the sum of each top-level
+  session's `active_seconds` as `query session` reports it). Bar length is
+  the project's estimated cost and each segment is one tool's cost in it;
+  the tooltip adds the tool mix by requests. An asterisk marks a project
+  with requests that have no price. The full path is in the name's tooltip.
 - **Longest and costliest sessions**: top eight top-level sessions by
   active time and by estimated cost, titled by `sessions.title` (the stored
   first line of the opening prompt); figures match `query session <id>
   --since <window>`.
 - **Cache-read ratio**: per tool, cache reads over all input (uncached, cache
   read, cache write), from the window totals.
-- **Spend by week** (by month for all time): estimated cost per tool, weeks
-  counted back from now so they tile the window; each column adds up to the
-  window total. The public page titles it "What my use would cost at API
-  prices" and leaves out the estimated API cost table, the sessions section
-  and the cache-read table: the totals sit in this table's total row, the
-  session counts in the subagent rows and the project footnote, and the
-  cache-read share in one sentence under this table.
+- **How often a window ran out**: for each tool, how full its 5-hour and
+  weekly limit windows got, both on one 0 to 100 % axis of closed windows. A
+  window is counted once it has usage: an idle reading reports 0 % with a
+  reset time that moves with the clock, and is not a window.
 
 A second page, `/value`, linked from the controls, shows what each
 subscription buys. It opens with the pool and live-limit findings, the
 block figure, and one ledger of each plan at its recent pace with what a
 full 5-hour and weekly window holds, with a combined row. Each tool's
-section then shows the drift tables with the main model and the
-reference-rate cost, how much of each window was used, Codex credits,
-estimated API cost by month against the plan price, and the runs that were
-averaged (with their range and the last live reading). A closing section
+section then shows the drift chart, its two lines labelled at their right
+ends (cost at each month's prices, and at one model's prices throughout),
+the drift tables with the main model and the reference-rate cost, how much
+of each window was used, Codex credits, estimated API cost by month against
+the plan price, and the runs that were averaged (with their range and the
+last live reading). A tool with no drift history shows its monthly multiple
+as a bar series instead. A closing section
 says what the figures rest on: each tool's history and its live readings.
 
 A panel with nothing to show says what to run (`scan`, `rebuild` for
@@ -1010,17 +1038,28 @@ or network access. The default writes `index.html` for 4 weeks,
 `index-1w.html`, `index-12w.html`, and `index-all.html`, plus three
 tool-filtered versions of each, and `value.html`, the subscription value
 page. Window, tool and page links use relative filenames and work from
-`file://`. Each document embeds the same CSS, JavaScript, templates, and
-queries as `serve`. With `--window 1w|4w|12w|all`, only that window and its tool
+`file://`. Each document embeds the same CSS, templates, and queries as
+`serve`, and the same short script (theme button, keeping your place between
+pages, sorting the task-mix table); every figure and link works without it.
+The pages open in the dark theme and link back to the site's Projects page
+with a relative `../`. With `--window 1w|4w|12w|all`, only that window and its tool
 variants are written, with the all-tools page at `index.html`.
 
-Project names become `project A`, `project B`, and so on, ordered by
-all-time estimated cost, then path for ties. One mapping covers every window
+Project names become `project A` to `project Z`, then `project 27`,
+`project 28`, and so on, ordered by all-time estimated cost, then path for
+ties. Numbers follow the letters because letter pairs can spell words and read
+as real names. One mapping covers every window
 and tool in a run. Paths, session titles, session and T3 thread ids, cwd,
-T3 titles, and per-request rows are absent. Session tables retain the tool,
-project pseudonym, elapsed time, request count, and estimated cost. The
+T3 titles, and per-request rows are absent. The session tables are left out. The
 heaviest fan-outs list becomes an omission note; its panel's aggregate
 figures remain.
+
+The export covers whole calendar weeks. It is made as of the end of the last
+full week, so use in the current week is left out and every run in the same
+week writes the same pages. A weekly column is one calendar week, and a month
+is the weeks that fall mostly inside it (four or five), so a month's total is
+the sum of its weeks. Plans are counted in whole months. The reasons are in
+[`docs/design.md`](docs/design.md).
 
 To keep public GitHub repository names and links, add exact stored project paths
 to `[public_projects]` in the application `config.toml`:
@@ -1038,11 +1077,28 @@ GitHub repository URLs are accepted. The local dashboard is unchanged.
 Use `USAGE_HABIT_REPORT_CONFIG=/path/to/temporary.toml` with `--db` to review
 an export using a separate config and store.
 
-Dollar figures round independently to the nearest dollar, including totals
-and activity-map readouts. Rounded rows may not add up. Real dates, local
-hours, tool and model names, task labels, token counts, and other aggregate
-figures stay. A note states the generation date and window; the footer keeps
-the data-load time. Pseudonyms are stable within one run and may change in
+Nothing in the export resolves usage finer than one week. The activity map,
+its hour-of-day and weekday totals, the busiest-hour sentence and the peak
+slot are dropped from the page model before rendering, not hidden. The value
+page leaves out the per-run tables, which carry start and end times. Cost
+charts stop at weekly columns. The generation stamp is a date with no
+weekday, clock time or time zone.
+
+Apart from the last day of the export's final week and the start dates of
+weekly columns, dates are given to the month. The header says
+`since May 2026`. Plan dates read `until Nov 2026`, `Nov 2026 to Dec 2026`,
+`from Nov 2026`, or `in Nov 2026` when a plan started and ended in the same
+month; a plan that starts after the export's final week is left out, and an
+end dated after it is not printed. The value page's monthly table marks
+partial months but has no "Days" column, and a tool's first month shows no
+projected pace, because cost over pace gives the number of days covered. A
+tool with a short history is not marked. The local dashboard keeps the exact
+dates, day counts and projections.
+
+Dollar figures round independently to the nearest dollar, including totals.
+Rounded rows may not add up. Week and month dates, tool and model names,
+task labels, token counts, and other aggregate figures stay. A note states
+the generation date and window. Pseudonyms are stable within one run and may change in
 later exports as project costs change.
 
 ### Automatic publishing
@@ -1055,9 +1111,10 @@ usage-habit-report publish [--no-push] [--out DIR] [--no-scan]
 and pricing. `--no-scan` exports the existing store. It writes all 17 pages
 into a temporary sibling directory and checks every file for private store
 values, both raw and HTML-escaped. The guard checks paths, session and T3
-thread ids, titles of at least 12 characters, and the home directory. A guard
-failure leaves the previous export untouched, creates no commit, and pushes
-nothing.
+thread ids, titles of at least 12 characters, and the home directory. It also
+fails on habit data: the activity map, a weekday name, a clock time, or two
+dates less than a week apart in one table or chart. A guard failure leaves
+the previous export untouched, creates no commit, and pushes nothing.
 
 Set the destination in `~/.config/usage-habit-report/config.toml`:
 
@@ -1123,7 +1180,7 @@ The summary reports the file count, the commit result, and where it went:
 
 GitHub Pages copies `usage-habit-report/site/` to `/usage/`; the flight visualizer is at `/map/`.
 The deploy workflow uses committed HTML and does not build Rust. The checked-in
-placeholder says that no snapshot has been generated yet.
+pages are the latest published snapshot.
 
 ## Codex ingest
 
@@ -1407,7 +1464,7 @@ once, so the next scan can backfill non-request event timestamps. Sessions whose
 logs are no longer present keep a null active time and contribute zero to time
 totals. Run `rebuild` to discard usage whose source logs have been deleted.
 
-## Store schema (v11)
+## Store schema (v13)
 
 The schema version is kept in `PRAGMA user_version`; migrations live in
 `src/store.rs`.
@@ -1446,6 +1503,9 @@ The schema version is kept in `PRAGMA user_version`; migrations live in
   row per `(tool, pool, window, ts_ms)` with `used_percent` and
   `resets_at_ms`, written by `limits record`. `pool` is empty for the plan's
   own windows. `rebuild` keeps this table.
+- v12: `session_titles`, one row per `(tool, session_id)` with `title` and
+  `set_at` (epoch ms). Hand-set session names, kept apart from `sessions` so a
+  rebuild cannot lose them.
 - v13: `account` (the `ai-usage` fingerprint) on `sessions` and
   `limit_samples`, and in the `live_limits` primary key (`''` for readings
   taken before). The migration itself re-reads nothing: it only queues, in

@@ -46,7 +46,7 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from .graph import EARTH_RADIUS_M
-from .route import MIN_COST
+from .route import MIN_COST, road_name
 
 LEG_FOLLOW = 0.98        # a leg follows if this share of it (by length) is on the target
 LEG_SLACK_M = 100.0      # ... or it misses at most this much (keeps short legs from failing on one turn)
@@ -363,7 +363,7 @@ class _Index:
         return c[int(e)].as_py() or ""
 
     def road(self, e: int) -> str:
-        return self.attr("ref", e) or self.attr("name", e) or self.attr("highway", e) or f"edge {e}"
+        return road_name(self.attr("ref", e) or self.attr("name", e)) or self.attr("highway", e) or f"edge {e}"
 
     def is_link(self, e: int) -> bool:
         return self.attr("highway", e).endswith("_link")
@@ -698,6 +698,11 @@ class _Reducer:
     the target's own edges made slower (see `time_margin`)."""
 
     MAX_ROWS = 256
+    # Optional cap on the bytes one reducer's cached rows may hold (None: only
+    # MAX_ROWS applies). A dense row costs 12 bytes per corridor node, so on a
+    # statewide route 256 rows reach about 1 GB; `scenic serve --runtime` sets
+    # this. Evicted rows are recomputed on demand, so results do not change.
+    MAX_ROW_BYTES: int | None = None
 
     def __init__(self, g, target: _Target, leg_follow: float, leg_slack_m: float, cost=None,
                  matrix=None, max_gap_m: float = math.inf, potential=None):
@@ -738,6 +743,7 @@ class _Reducer:
         tc = self.cost[target.edges].astype(np.float64)
         self.cum_cost = np.concatenate([[0.0], np.cumsum(tc)])
         self.rows: dict[int, tuple[np.ndarray | None, np.ndarray, np.ndarray, float]] = {}
+        self._row_bytes = 0
         self.dijkstras = 0
         t = target
         self.origin = _Loc((0, 0.0), [(int(t.nodes[0]), 0.0, [], False)], [(int(t.nodes[0]), 0.0, [], False)])
@@ -816,15 +822,25 @@ class _Reducer:
                     d += pn
                     entry = (None, d, p, reach)
             if ci in self.rows:
-                self.rows.pop(ci)
+                self._row_bytes -= self._entry_bytes(self.rows.pop(ci))
             elif len(self.rows) >= self.MAX_ROWS:
-                self.rows.pop(next(iter(self.rows)))
+                self._row_bytes -= self._entry_bytes(self.rows.pop(next(iter(self.rows))))
+            size = self._entry_bytes(entry)
+            if self.MAX_ROW_BYTES is not None:
+                while self.rows and self._row_bytes + size > self.MAX_ROW_BYTES:
+                    self._row_bytes -= self._entry_bytes(self.rows.pop(next(iter(self.rows))))
             r = self.rows[ci] = entry
+            self._row_bytes += size
             self.dijkstras += 1
         else:
             self.rows.pop(ci)
             self.rows[ci] = r
         return r
+
+    @staticmethod
+    def _entry_bytes(entry) -> int:
+        hit, d, p, _ = entry
+        return int(d.nbytes + p.nbytes + (hit.nbytes if hit is not None else 0))
 
     @staticmethod
     def _dist_at(r, yi: int) -> float:

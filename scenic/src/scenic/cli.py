@@ -317,6 +317,35 @@ def cmd_serve(args) -> int:
             print(format_missing_data_message(gdir, sdir, missing, cmd_name="scenic serve"), file=sys.stderr)
             return 1
 
+    if args.public:
+        from dataclasses import replace
+
+        from .web.public import PublicConfig, serve_public
+
+        cfg = PublicConfig()
+        over = {"allow_origins": tuple(args.allow_origin) if args.allow_origin else None,
+                "hosts": tuple(args.public_host) or None, "client_header": args.client_header,
+                "search_timeout_s": args.search_timeout, "queue_len": args.queue,
+                "max_loop_minutes": args.max_loop_minutes, "worker_max_rss_mb": args.worker_max_rss,
+                "idle_rss_mb": args.idle_rss,
+                "geocoder": args.geocoder}
+        cfg = replace(cfg, **{k: v for k, v in over.items() if v is not None})
+        if args.search_budget is not None:
+            cfg = replace(cfg, search_budget_s=args.search_budget if args.search_budget > 0 else None)
+        if args.max_route_km is not None:
+            cfg = replace(cfg, max_route_km=args.max_route_km if args.max_route_km > 0 else None)
+        if args.open:
+            print("scenic serve: --open has no page to open in public mode", file=sys.stderr)
+            return 2
+        return serve_public(port=args.port, graph_dir=args.graph, score_dir=args.score,
+                            runtime_dir=args.runtime, cfg=cfg, places=args.places)
+    if any(v not in (None, []) for v in (args.allow_origin, args.public_host, args.client_header,
+                                         args.search_timeout, args.search_budget, args.queue, args.max_route_km,
+                                         args.max_loop_minutes, args.worker_max_rss, args.idle_rss, args.geocoder,
+                                         args.places)):
+        print("scenic serve: these options need --public", file=sys.stderr)
+        return 2
+
     from .web.server import serve
 
     return serve(
@@ -325,7 +354,40 @@ def cmd_serve(args) -> int:
         score_dir=args.score,
         verbose=args.verbose,
         open_browser=args.open,
+        runtime_dir=args.runtime,
     )
+
+
+def cmd_places(args) -> int:
+    from .places import build_from_pbf
+
+    try:
+        r = build_from_pbf(args.pbf, args.out)
+    except ImportError:
+        print("scenic places build needs the osmium package (the data-building dependencies)", file=sys.stderr)
+        return 1
+    print(f"wrote {r['places']:,} places ({r['bytes'] / 1e3:.0f} kB) to {r['path']}")
+    return 0
+
+
+def cmd_runtime(args) -> int:
+    from . import runtime
+    from .setup_data import format_missing_data_message, missing_serve_files
+
+    gdir, sdir, missing = missing_serve_files(args.graph, args.score)
+    if missing:
+        print(format_missing_data_message(gdir, sdir, missing, cmd_name="scenic runtime"), file=sys.stderr)
+        return 1
+    if args.runtime_cmd == "check":
+        try:
+            m = runtime.check(args.graph, args.score, args.out, hashes=True)
+        except runtime.StaleRuntime as exc:
+            print(f"stale: {exc}. Run `scenic runtime build`.")
+            return 1
+        print(f"runtime files are current ({m['bytes'] / 1e6:.0f} MB)")
+        return 0
+    runtime.build(args.graph, args.score, args.out, log=print)
+    return 0
 
 
 def cmd_demo_build(args) -> int:
@@ -333,7 +395,7 @@ def cmd_demo_build(args) -> int:
 
     try:
         build_site(out=args.out, presets_path=args.presets, graph_dir=args.graph, score_dir=args.score,
-                   max_points=args.max_points)
+                   max_points=args.max_points, live_url=args.live_url)
     except DemoError as exc:
         print(f"scenic demo build: {exc}", file=sys.stderr)
         return 1
@@ -391,7 +453,51 @@ def main(argv: list[str] | None = None) -> int:
     sv.add_argument("--graph", type=Path, help="graph directory (default data/graph)")
     sv.add_argument("--score", type=Path, help="score directory (default data/score)")
     sv.add_argument("--verbose", action="store_true", help="log every request")
+    sv.add_argument("--runtime", nargs="?", const=True, default=None, metavar="DIR", type=Path,
+                    help="serve from memory-mapped runtime files (default data/runtime; built if missing "
+                         "or stale): about a third of the memory, see docs/PI.md")
+    pub = sv.add_argument_group(
+        "public mode (docs/PI.md)",
+        "API only, for the static page on another origin, behind an HTTPS tunnel. Still listens on 127.0.0.1.")
+    pub.add_argument("--public", action="store_true", help="turn public mode on (off by default)")
+    pub.add_argument("--allow-origin", action="append", metavar="ORIGIN",
+                     help="page origin allowed to call the API (default https://tvh0021.github.io; repeatable)")
+    pub.add_argument("--public-host", action="append", metavar="NAME", default=[],
+                     help="Host name the tunnel forwards, e.g. NAME.ts.net; others are refused (repeatable)")
+    pub.add_argument("--client-header", metavar="HEADER",
+                     help="request header in which the tunnel passes the visitor's address, for per-client limits")
+    pub.add_argument("--search-timeout", type=float, metavar="S", help="end a search after S seconds (default 60)")
+    pub.add_argument("--search-budget", type=float, metavar="S",
+                     help="answer an A-to-B search with the routes built after S seconds (default 30; 0 = build all)")
+    pub.add_argument("--queue", type=int, metavar="N", help="searches that may wait for the one running (default 2)")
+    pub.add_argument("--max-route-km", type=float, metavar="KM",
+                     help="longest straight line from A to B (default 400; 0 = no cap)")
+    pub.add_argument("--max-loop-minutes", type=int, metavar="MIN", help="longest loop (default 240)")
+    pub.add_argument("--worker-max-rss", type=int, metavar="MB",
+                     help="replace the search process when it holds more than this (default 900)")
+    pub.add_argument("--idle-rss", type=int, metavar="MB",
+                     help="replace an idle search process holding more than this after 5 minutes (default 450)")
+    pub.add_argument("--geocoder", choices=("off", "local", "nominatim"),
+                     help="place search: off (default), a local places file, or Nominatim behind cache and limits")
+    pub.add_argument("--places", type=Path, help="places file for --geocoder local (default data/places/places.json)")
     sv.set_defaults(func=cmd_serve)
+
+    pl = sub.add_parser("places", help="local place index for `scenic serve --public --geocoder local`")
+    plsub = pl.add_subparsers(dest="places_cmd", required=True)
+    pb = plsub.add_parser("build", help="write places.json from the OSM extract (needs the build dependencies)")
+    pb.add_argument("--pbf", type=Path, help="input .osm.pbf (default data/raw/new-york-latest.osm.pbf)")
+    pb.add_argument("--out", type=Path, help="output file (default data/places/places.json)")
+    pl.set_defaults(func=cmd_places)
+
+    rn = sub.add_parser("runtime", help="memory-mapped runtime files for `scenic serve --runtime` (docs/PI.md)")
+    rsub = rn.add_subparsers(dest="runtime_cmd", required=True)
+    for name, text in (("build", "write the runtime files (replaces existing ones)"),
+                       ("check", "say whether the runtime files match the data and this code")):
+        rc = rsub.add_parser(name, help=text)
+        rc.add_argument("--graph", type=Path, help="graph directory (default data/graph)")
+        rc.add_argument("--score", type=Path, help="score directory (default data/score)")
+        rc.add_argument("--out", type=Path, help="runtime directory (default data/runtime)")
+    rn.set_defaults(func=cmd_runtime)
 
     f = sub.add_parser("fetch", help="download the New York OSM extract")
     f.add_argument("--url", help="override the Geofabrik URL")
@@ -497,6 +603,9 @@ def main(argv: list[str] | None = None) -> int:
     db.add_argument("--graph", type=Path, help="graph directory (default data/graph)")
     db.add_argument("--score", type=Path, help="score directory (default data/score)")
     db.add_argument("--max-points", type=int, default=1500, help="points per route line (default 1500)")
+    db.add_argument("--live-url", metavar="URL",
+                    help="address of a live router (scenic serve --public, docs/PI.md) the page may plan new drives on, "
+                         "e.g. https://MACHINE.TAILNET.ts.net; without it the page is ready-made drives only")
     db.set_defaults(func=cmd_demo_build)
 
     c = sub.add_parser("calibrate", help="write edge_delays.parquet (signal, stop and junction delays)")

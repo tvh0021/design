@@ -4,7 +4,7 @@ Date: 2026-10-21
 
 ## Status
 
-Accepted. Amends ADR 0003 (touch-only labels).
+Accepted. Amends ADR 0003 (touch-only labels). The dot budget and label style are amended by ADR 0007 (8 on a desktop, 6 on a phone, outlined text).
 
 ## Context
 

@@ -18,7 +18,11 @@ import { readFileSync, existsSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { createEclipseOverlay, parseEclipseData, normalizeWinding, formatTotality } from '../src/eclipse.js';
+import {
+  createEclipseOverlay, parseEclipseData, normalizeWinding, formatTotality,
+  ECLIPSE_EVENT_TRIAL, ECLIPSE_VIEW, eclipseEventEnabled, parseUt, formatClock, shadowAt
+} from '../src/eclipse.js';
+import { describeEclipseInstant } from '../src/app.js';
 import { createGlobeRenderer } from '../src/globe.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -306,6 +310,108 @@ test('globe renderer calls the overlay once per frame with its geoPath', () => {
   globe.setEclipseOverlay(null);
   globe.render();
   assert.equal(draws, before + 1, 'removed overlay is no longer drawn');
+});
+
+// ---- Eclipse as an event (trial, ADR 0008) ----
+
+test('the trial has one switch: a constant, overridable by ?eclipse-event=0|1', () => {
+  assert.equal(typeof ECLIPSE_EVENT_TRIAL, 'boolean');
+  assert.equal(eclipseEventEnabled(''), ECLIPSE_EVENT_TRIAL);
+  assert.equal(eclipseEventEnabled('?eclipse-event=0'), false);
+  assert.equal(eclipseEventEnabled('?debug=1&eclipse-event=1'), true);
+  assert.equal(eclipseEventEnabled('?eclipse-event=maybe'), ECLIPSE_EVENT_TRIAL);
+  assert.deepEqual(ECLIPSE_VIEW, { lng: 25, lat: 28 });
+});
+
+test('clock helpers parse UT and format local time', () => {
+  assert.equal(parseUt('10:06:38 UT'), 10 * 3600 + 6 * 60 + 38);
+  assert.equal(parseUt('08:25'), 8 * 3600 + 25 * 60);
+  assert.ok(Number.isNaN(parseUt('soon')));
+  assert.equal(formatClock(13 * 3600 + 7 * 60), '13:07');
+  assert.equal(formatClock(25 * 3600), '01:00');
+  assert.equal(formatClock(-3600), '23:00');
+});
+
+test('dataset carries umbra outlines every two minutes, each around its centre on the track', () => {
+  const shadow = feature('shadow');
+  assert.ok(shadow, 'shadow feature (build_eclipse.py)');
+  assert.equal(shadow.geometry, null, 'outlines are data for the scrubber, not a geometry to draw as one');
+  const frames = shadow.properties.frames;
+  assert.ok(frames.length >= 90 && frames.length <= 110);
+  const totality = feature('total').geometry.coordinates[0];
+  for (let i = 0; i < frames.length; i++) {
+    const f = frames[i];
+    if (i) assert.equal(f.ut - frames[i - 1].ut, 120);
+    assert.ok(f.ring.length >= 12 && f.durationSeconds > 0 && Number.isFinite(f.utcOffset));
+    // Every outline lies within about 200 km of its centre (the umbra is at most ~260 km wide, longer when low in the sky).
+    for (const p of f.ring) {
+      const dLat = (p[1] - f.centre[1]) * 111.2;
+      const dLng = (((p[0] - f.centre[0] + 540) % 360) - 180) * 111.2 * Math.cos(f.centre[1] * Math.PI / 180);
+      assert.ok(Math.hypot(dLat, dLng) < 700, `outline near its centre at ${f.ut}`);
+    }
+  }
+  const mid = frames.reduce((best, f) => (f.durationSeconds > best.durationSeconds ? f : best));
+  assert.ok(pointInRing(mid.centre[0], mid.centre[1], totality), 'the shadow travels inside the path of totality');
+  assert.ok(Math.abs(mid.durationSeconds - 383) < 3, 'longest near greatest eclipse (6m23s)');
+});
+
+test('shadowAt interpolates between outlines and clamps outside them', () => {
+  const frames = feature('shadow').properties.frames;
+  const a = frames[40], b = frames[41];
+  const half = shadowAt(frames, a.ut + 60);
+  assert.equal(half.clamped, false);
+  assert.ok(Math.abs(half.centre[0] - (a.centre[0] + b.centre[0]) / 2) < 1e-9);
+  assert.ok(Math.abs(half.durationSeconds - (a.durationSeconds + b.durationSeconds) / 2) < 1e-9);
+  assert.equal(half.ring.length, a.ring.length);
+  const exact = shadowAt(frames, a.ut);
+  assert.deepEqual(exact.centre, a.centre);
+  const early = shadowAt(frames, frames[0].ut - 500);
+  assert.equal(early.clamped, true);
+  assert.deepEqual(early.centre, frames[0].centre);
+  assert.equal(shadowAt([], 100), null);
+  assert.equal(shadowAt(frames, NaN), null);
+  // Greatest eclipse, Luxor: 10:07 UT is 13:07 in Egypt.
+  const greatest = shadowAt(frames, parseUt('10:07'));
+  assert.equal(greatest.utc, '10:07');
+  assert.equal(greatest.localTime, '13:07');
+  assert.equal(describeEclipseInstant(greatest), '10:07 UT, 13:07 local time, totality lasts 6m 23s');
+  assert.equal(describeEclipseInstant(null), '');
+});
+
+test('overlay scrubber: time range, setTime and the event-mode shadow; draw reports its label rects', () => {
+  const d3 = { geoArea: () => 0.1, geoDistance: () => 0 };
+  let changes = 0;
+  const overlay = createEclipseOverlay({ data, d3, visible: true, onChange: () => { changes++; } });
+  assert.equal(overlay.hasShadow(), true);
+  const range = overlay.getTimeRange();
+  assert.ok(range.start >= parseUt('08:20') && range.start <= parseUt('08:30'));
+  assert.ok(range.end >= parseUt('11:45') && range.end <= parseUt('11:50'));
+  assert.ok(Math.abs(overlay.getTime() - parseUt('10:07')) < 60, 'opens at greatest eclipse');
+  const before = changes;
+  overlay.setTime(parseUt('09:00'));
+  assert.equal(changes, before + 1, 'moving the scrubber asks for a redraw');
+  assert.equal(overlay.getInstant().utc, '09:00');
+  overlay.setTime(NaN);
+  assert.equal(overlay.getTime(), parseUt('09:00'), 'bad times are ignored');
+
+  const kinds = [];
+  const path = (geo) => kinds.push(geo.properties ? geo.properties.kind : geo.type);
+  const proj = Object.assign((c) => [100 + c[0], 100 - c[1]], { rotate: () => [0, 0, 0], clipAngle: () => 90, scale: () => 2000 });
+  const { ctx } = recordingContext();
+  assert.equal(overlay.isEventMode(), false);
+  const staticRects = overlay.draw(ctx, path, proj, { labels: true });
+  assert.ok(Array.isArray(staticRects), 'draw returns the rects of its labels');
+  for (const r of staticRects) assert.ok(r.w > 0 && r.h > 0 && Number.isFinite(r.x) && Number.isFinite(r.y));
+  const staticCount = kinds.length;
+  overlay.setEventMode(true);
+  assert.equal(overlay.isEventMode(), true);
+  kinds.length = 0;
+  overlay.draw(ctx, path, proj, { labels: true });
+  assert.ok(kinds.length > staticCount || kinds.includes('Polygon'), 'event mode adds the umbra outline');
+  overlay.setEventMode(false);
+  kinds.length = 0;
+  overlay.draw(ctx, path, proj, { labels: true });
+  assert.equal(kinds.length, staticCount, 'switching the trial off restores the static drawing');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

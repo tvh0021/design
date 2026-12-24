@@ -172,22 +172,31 @@ runTest('Antimeridian crossing (Tokyo -> San Francisco)', () => {
   assert(hasPositiveLng && hasNegativeLng, 'Route must cross from positive to negative longitudes');
 });
 
-// 4. Test Antipodal pair (Madrid and Wellington)
-runTest('Antipodal pair (Madrid and Wellington)', () => {
+// 4. Near-antipodal pair (Madrid and Wellington): one shortest path still exists
+runTest('Near-antipodal pair (Madrid and Wellington) keeps its true great circle', () => {
   const madrid = { lat: 40.4168, lng: -3.7038 };
   const wellington = { lat: -41.2865, lng: 174.7762 };
 
   const result = computeGeodesic(madrid, wellington);
 
-  // Antipodal status
-  assert.strictEqual(result.isAntipodal, true, 'isAntipodal must be true for Madrid-Wellington');
+  // 178.6 degrees apart: not antipodal, so the unique shortest path is used.
+  assert.strictEqual(result.isAntipodal, false, 'Madrid-Wellington is short of antipodal');
+  assert.strictEqual(result.isNearAntipodal, true, 'but it is flagged as nearly antipodal');
+  assert(result.angularDistanceDeg > 178.5 && result.angularDistanceDeg < 178.7, `got ${result.angularDistanceDeg}`);
+  assert(Math.abs(result.sphericalMidpoint.lat) < 80, 'Midpoint is the real one, not the polar fallback');
 
-  // Midpoint fallback to North Pole
-  assert.deepStrictEqual(
-    result.sphericalMidpoint,
-    { lat: 90, lng: 0 },
-    'Antipodal midpoint must default to North Pole { lat: 90, lng: 0 }'
-  );
+  // Every sample lies on the great circle through the two cities.
+  const vec = ([lng, lat]) => {
+    const p = lat * Math.PI / 180, l = lng * Math.PI / 180;
+    return [Math.cos(p) * Math.cos(l), Math.cos(p) * Math.sin(l), Math.sin(p)];
+  };
+  const a = vec([madrid.lng, madrid.lat]), b = vec([wellington.lng, wellington.lat]);
+  let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+  const len = Math.hypot(...n); n = n.map((v) => v / len);
+  for (const c of result.pathCoordinates) {
+    const v = vec(c);
+    assert(Math.abs(v[0] * n[0] + v[1] * n[1] + v[2] * n[2]) < 1e-9, 'sample must lie on the great circle');
+  }
 
   // Coordinates check
   assert.strictEqual(result.pathCoordinates.length, 100, 'Should have 100 coordinates');
@@ -203,13 +212,22 @@ runTest('Antipodal pair (Madrid and Wellington)', () => {
     assert(lat >= -90 && lat <= 90, `Latitude ${lat} out of range`);
   }
 
-  // Trajectory routes up across the North Pole (lat = 90)
-  const hitsNorthPole = result.pathCoordinates.some(([, lat]) => lat === 90);
-  assert(hitsNorthPole, 'Antipodal route must explicitly pass through North Pole (lat = 90)');
+  assert(!result.pathCoordinates.some(([, lat]) => lat === 90), 'The true path does not detour over the pole');
+  assert.strictEqual(result.alongTrackWindKmh.length, 99, 'One wind value per path segment');
+});
 
-  // Initial and final bearings for polar path
+// 4b. Exactly antipodal: no unique shortest path, polar convention
+runTest('Exactly antipodal pair uses the polar convention', () => {
+  const a = { lat: 10, lng: 20 };
+  const b = { lat: -10, lng: -160 };
+  const result = computeGeodesic(a, b);
+  assert.strictEqual(result.isAntipodal, true);
+  assert.strictEqual(result.isNearAntipodal, false);
+  assert.deepStrictEqual(result.sphericalMidpoint, { lat: 90, lng: 0 });
+  assert(result.pathCoordinates.some(([, lat]) => lat === 90), 'Polar route passes through the North Pole');
   assert.strictEqual(result.initialBearingDeg, 0, 'Initial bearing should be 0 (due North)');
   assert.strictEqual(result.finalBearingDeg, 180, 'Final bearing should be 180 (due South)');
+  for (const [lng, lat] of result.pathCoordinates) assert(!isNaN(lng) && !isNaN(lat));
 });
 
 // 5. Test Identical point: distance = 0
