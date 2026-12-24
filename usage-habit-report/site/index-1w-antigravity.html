@@ -1,55 +1,77 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark light">
 <meta name="referrer" content="no-referrer">
-<meta name="description" content="AI coding tool usage habits: hourly activity, API-rate spend, model task mix, and subagent share.">
+<meta name="description" content="AI coding tool usage: API-rate cost by week and month, task mix by model, subagent share, and cost by project.">
 <title>Usage habits</title>
+<script>try{var t=localStorage.getItem('usage-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
 <style>
 /* Tokens live in docs/design.md; change the note first, then this file.
    Offline stylesheet: zero external requests or resource links. */
 
 :root {
-  color-scheme: light;
-  --paper: #fbfcff;
-  --ink: #13213a;
-  --muted: #52617a;
-  --line: #d7dfeb;
-  --wash: #edf1f8;
-  --claude-code: #b63c23;
-  --codex: #2857d4;
-  --antigravity: #007766;
-  --accent: #3545af;
-  --h1: #dbe5fb;
-  --h2: #aabff4;
-  --h3: #708fe9;
-  --h4: #435ec9;
-  --h5: #212c82;
+  /* Theme: the system setting by default; `data-theme` on <html> pins one
+     (public pages ship with "dark", and the theme button stores a choice). */
+  color-scheme: light dark;
+  --paper: light-dark(#f7f9fb, #0d1922);
+  --ink: light-dark(#14222e, #eef3f6);
+  --muted: light-dark(#4f6172, #90a8ba);
+  --line: light-dark(#d5dde5, #294052);
+  --wash: light-dark(#e9eef3, #152532);
+  /* Tool hues step in lightness as well as hue, so they hold apart in
+     greyscale and under colour-vision deficiency. */
+  --claude-code: light-dark(#9a3114, #dd5c3a);
+  --codex: light-dark(#3169dc, #7aa2f7);
+  --antigravity: light-dark(#18a087, #74dcc2);
+  /* All tools together: a neutral, never one of the three hues. */
+  --all: light-dark(#2c3945, #e9eef3);
+  --accent: var(--all);
+  /* Sequential steps of the neutral, for how full a limit window got. */
+  --h1: color-mix(in oklab, var(--all) 14%, var(--paper));
+  --h2: color-mix(in oklab, var(--all) 34%, var(--paper));
+  --h3: color-mix(in oklab, var(--all) 58%, var(--paper));
+  --h4: color-mix(in oklab, var(--all) 80%, var(--paper));
+  --h5: var(--all);
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --paper: #101725;
-    --ink: #f0f4ff;
-    --muted: #b0bed6;
-    --line: #344359;
-    --wash: #1d293d;
-    --claude-code: #ff957a;
-    --codex: #8fb3ff;
-    --antigravity: #59d8be;
-    --accent: #abbaff;
-    --h1: #2f4469;
-    --h2: #4163a3;
-    --h3: #5c86e8;
-    --h4: #90abff;
-    --h5: #d6dfff;
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+/* Switching window or tool loads another document; keep each chart in place
+   while it does. Scroll position is restored by dashboard.js. */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+
+  ::view-transition-group(*) {
+    animation-duration: 0.18s;
   }
 }
+
+.mast { view-transition-name: mast; }
+.title-block { view-transition-name: title; }
+.controls { view-transition-name: controls; }
+.metrics { view-transition-name: metrics; }
+#activity { view-transition-name: activity; }
+#totals { view-transition-name: totals; }
+#spend { view-transition-name: spend; }
+#models { view-transition-name: models; }
+#agents { view-transition-name: agents; }
+#projects { view-transition-name: projects; }
+#sessions { view-transition-name: sessions; }
+#cache { view-transition-name: cache; }
+#limits { view-transition-name: limits; }
 
 *,
 *::before,
@@ -145,7 +167,8 @@ a {
 
 a:hover,
 summary:hover {
-  color: var(--accent);
+  color: var(--ink);
+  text-decoration-thickness: 2px;
 }
 
 :focus-visible,
@@ -184,12 +207,24 @@ summary:hover {
 }
 
 .tool[data-tool] {
-  color: var(--tone);
+  color: var(--ink);
   font-weight: 560;
+  white-space: nowrap;
 }
 
-.accent {
-  color: var(--tone, var(--accent));
+.tool[data-tool]::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 6px;
+  background: var(--tone);
+}
+
+h2.accent {
+  border-left: 6px solid var(--tone, var(--all));
+  padding-left: 12px;
 }
 
 /* Masthead, title, and segmented navigation */
@@ -230,6 +265,38 @@ summary:hover {
   width: 36px;
   height: 24px;
   flex: none;
+  fill: var(--all);
+}
+
+.back {
+  margin-left: 14px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+  font-weight: 500;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.mast nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.theme-btn {
+  font: 550 14px var(--sans);
+  color: var(--muted);
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+
+.theme-btn:hover {
+  color: var(--ink);
+  border-color: var(--muted);
 }
 
 .title-block {
@@ -254,6 +321,24 @@ summary:hover {
 .controls {
   gap: 12px 24px;
   margin-top: 20px;
+}
+
+/* The window and tool switches stay in reach while reading, so a section can
+   be compared across windows without scrolling back to the top. Phones keep
+   them in the page flow: two rows of 44px targets would cover too much. */
+@media (min-width: 741px) and (min-height: 560px) {
+  html { scroll-padding-top: 76px; }
+  .controls {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    /* A little wider than the measure, so nothing scrolling underneath
+       shows at its edges. */
+    padding: 10px 12px;
+    margin: 10px -12px 0;
+    background: var(--paper);
+    box-shadow: 0 1px 0 var(--line);
+  }
 }
 
 .group {
@@ -306,6 +391,10 @@ summary:hover {
   color: var(--paper);
 }
 
+.provenance {
+  max-width: 62ch;
+}
+
 /* Sections and layout rhythm */
 section,
 footer {
@@ -343,8 +432,81 @@ section > .note {
 }
 
 .metrics {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
   margin: 28px 0 20px;
+  align-items: start;
+}
+
+.metrics small + b + small {
+  margin-top: 4px;
+  max-width: 30ch;
+}
+
+.metrics b a {
+  text-decoration-thickness: 2px;
+  text-underline-offset: 6px;
+}
+
+.m-cost {
+  display: flex;
+  gap: 12px 28px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.spark {
+  flex: 0 1 208px;
+  min-width: 150px;
+}
+
+.spark svg {
+  color: var(--tone, var(--all));
+  overflow: visible;
+}
+
+.spark figcaption {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
+.sp-rest,
+.sp-own {
+  fill: none;
+  stroke: currentColor;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.sp-rest {
+  stroke-width: 1.5;
+  stroke-opacity: 0.45;
+}
+
+.sp-own {
+  stroke-width: 2.5;
+}
+
+.sp-area {
+  fill: currentColor;
+  fill-opacity: 0.12;
+}
+
+.sp-dot {
+  fill: currentColor;
+}
+
+.lead-figure {
+  margin-top: 16px;
+  font-size: 16px;
+  color: var(--ink);
+}
+
+.lead-figure b {
+  font: 650 28px/1 var(--sans);
+  letter-spacing: -0.03em;
+  margin-right: 4px;
 }
 
 .hero {
@@ -382,7 +544,7 @@ section > .note {
   font-size: clamp(54px, 6vw, 84px);
   line-height: 1.02;
   letter-spacing: -0.035em;
-  color: var(--accent);
+  color: var(--ink);
 }
 
 .hero-foot {
@@ -451,221 +613,6 @@ section > .note {
   color: var(--ink);
 }
 
-/* Activity heatmap table with integrated hourly + weekday cadence bars */
-.activity {
-  margin-top: 20px;
-  --bar: var(--accent);
-}
-
-.activity[data-tool] {
-  --bar: var(--ramp);
-  --h1: color-mix(in srgb, var(--ramp) 18%, var(--paper));
-  --h2: color-mix(in srgb, var(--ramp) 36%, var(--paper));
-  --h3: color-mix(in srgb, var(--ramp) 56%, var(--paper));
-  --h4: color-mix(in srgb, var(--ramp) 76%, var(--paper));
-  --h5: color-mix(in srgb, var(--ramp) 94%, var(--paper));
-}
-
-.map-wrap {
-  width: 100%;
-  overflow-x: auto;
-}
-
-table.map {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 4px;
-  table-layout: fixed;
-  font: 13px var(--mono);
-  color: var(--muted);
-}
-
-table.map th,
-table.map td {
-  border: 0;
-  padding: 0;
-  background: transparent;
-}
-
-table.map col.col-day {
-  width: 42px;
-}
-
-table.map col.col-total {
-  width: 12%;
-}
-
-table.map tr.hour-bars th.hour-bar {
-  height: 68px;
-  vertical-align: bottom;
-}
-
-table.map .hbar {
-  display: flex;
-  align-items: flex-end;
-  height: 68px;
-  padding: 0 12%;
-}
-
-table.map .hbar i {
-  display: block;
-  width: 100%;
-  background: var(--bar);
-  border-radius: 3px;
-  min-height: 2px;
-}
-
-table.map .hbar i.zero {
-  min-height: 0;
-  height: 0;
-}
-
-table.map tr.hour-ticks th {
-  font: 12px var(--mono);
-  color: var(--muted);
-  text-align: center;
-  padding: 2px 0 4px;
-  font-weight: 400;
-}
-
-table.map tr.hour-ticks th.h-total {
-  padding-left: 10px;
-  text-align: left;
-}
-
-table.map tbody th {
-  font: 13px var(--mono);
-  color: var(--muted);
-  text-align: left;
-  font-weight: 400;
-  padding-right: 4px;
-}
-
-table.map tbody tr:hover {
-  background: transparent;
-}
-
-table.map td.c {
-  height: clamp(24px, 2.3vw, 34px);
-  border-radius: 5px;
-  background: var(--wash);
-  cursor: crosshair;
-}
-
-table.map td.c[data-level="1"] {
-  background: var(--h1);
-}
-
-table.map td.c[data-level="2"] {
-  background: var(--h2);
-}
-
-table.map td.c[data-level="3"] {
-  background: var(--h3);
-}
-
-table.map td.c[data-level="4"] {
-  background: var(--h4);
-}
-
-table.map td.c[data-level="5"] {
-  background: var(--h5);
-}
-
-table.map td.c:hover,
-table.map td.c:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: 1px;
-}
-
-table.map td.day-bar {
-  padding-left: 10px;
-  vertical-align: middle;
-}
-
-table.map .dbar {
-  display: flex;
-  align-items: center;
-  width: 100%;
-}
-
-table.map .dbar i {
-  display: block;
-  height: 14px;
-  background: var(--bar);
-  border-radius: 3px;
-  min-width: 2px;
-}
-
-table.map .dbar i.zero {
-  min-width: 0;
-  width: 0;
-}
-
-.map-foot {
-  margin-top: 14px;
-  padding: 12px 16px;
-  background: var(--wash);
-  border-radius: 8px;
-}
-
-.readout {
-  margin: 0;
-  font: 13px var(--mono);
-  color: var(--ink);
-}
-
-.legend {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin: 0;
-  font-size: 13px;
-  color: var(--muted);
-}
-
-.legend-name {
-  margin-right: 4px;
-}
-
-.legend i.c {
-  display: inline-block;
-  width: 18px;
-  height: 14px;
-  border-radius: 3px;
-  vertical-align: -2px;
-  background: var(--wash);
-}
-
-.legend i.c[data-level="1"] {
-  background: var(--h1);
-}
-
-.legend i.c[data-level="2"] {
-  background: var(--h2);
-}
-
-.legend i.c[data-level="3"] {
-  background: var(--h3);
-}
-
-.legend i.c[data-level="4"] {
-  background: var(--h4);
-}
-
-.legend i.c[data-level="5"] {
-  background: var(--h5);
-}
-
-.legend .step {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: 8px;
-  font-family: var(--mono);
-  font-size: 12px;
-}
-
 /* SVG charts */
 svg {
   display: block;
@@ -702,92 +649,192 @@ svg .halo {
   stroke-linejoin: round;
 }
 
+/* A projected figure, not a cost yet. */
+svg .num.proj {
+  fill: var(--muted);
+  font-style: italic;
+}
+
 .plot {
   margin: 20px 0 12px;
 }
 
-.narrow {
+/* The cost chart is drawn once per band of viewport widths, so its text stays
+   near the size of the page's other small text: narrow up to 500px, small up
+   to 740px, medium up to 1000px, wide above. */
+.plot.medium,
+.plot.small,
+.plot.narrow {
   display: none;
 }
 
-.spend-narrow text {
+svg.spend-narrow text {
   font-size: 12px;
 }
 
-.spend-narrow .num {
-  font-size: 11.5px;
+/* Task mix by model: one aligned share matrix */
+.mix-wrap {
+  margin-top: 20px;
 }
 
-/* Model task-mix radar gallery */
-.gallery {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 24px;
-  margin-top: 24px;
+table.mix {
+  width: 100%;
+  /* Model and request columns, then 86px for each task kind. */
+  min-width: calc(312px + var(--kinds, 7) * 86px);
+  border-collapse: collapse;
+  table-layout: fixed;
+  font: 13px/1.3 var(--mono);
 }
 
-.model-radar {
-  background: linear-gradient(
-    color-mix(in srgb, var(--tone, var(--muted)) 6%, var(--paper)),
-    var(--paper)
-  );
-  border-top: 3px solid var(--tone, var(--muted));
-  padding: 18px 14px 10px;
+table.mix th,
+table.mix td {
+  padding: 9px 8px 10px;
+  text-align: left;
+  vertical-align: bottom;
+  border-bottom: 1px solid var(--wash);
 }
 
-.model-radar h3 {
-  font: 600 16px/1.25 var(--mono);
+table.mix thead th {
+  font: 550 13px/1.25 var(--sans);
   color: var(--ink);
-  letter-spacing: -0.02em;
-  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+  vertical-align: bottom;
 }
 
-.model-radar figcaption p {
-  margin-top: 4px;
-  font-size: 13px;
+table.mix thead small {
+  display: block;
+  font: 400 12px var(--mono);
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+table.mix .mix-model {
+  width: 196px;
+}
+
+table.mix th.mix-req,
+table.mix td.mix-req {
+  width: 116px;
+  padding-right: 20px;
+}
+
+table.mix tbody th {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--paper);
+  font: 550 13px/1.3 var(--mono);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  padding-left: 12px;
+}
+
+table.mix thead .mix-model {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--paper);
+  padding-left: 12px;
+}
+
+/* Provider hue as a thin marker at the start of the row. */
+table.mix .mark {
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 4px;
+  border-radius: 2px;
+  background: var(--tone, var(--muted));
+}
+
+table.mix .n {
+  display: block;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+table.mix .zero {
   color: var(--muted);
 }
 
-.model-radar figcaption strong {
-  color: var(--tone, var(--ink));
+table.mix .bar {
+  display: block;
+  height: 8px;
+  background: var(--wash);
+  border-radius: 2px;
+  overflow: hidden;
 }
 
-.model-radar svg {
-  margin-top: 8px;
+table.mix .bar i {
+  display: block;
+  height: 100%;
+  background: var(--all);
+  min-width: 1px;
 }
 
-.model-radar svg text {
-  font: 13px var(--sans);
-  fill: var(--muted);
+/* None draws nothing: a sliver would read as a little. */
+table.mix .bar i[style="width:0.00%"] {
+  min-width: 0;
 }
 
-.model-radar svg text.num {
-  fill: var(--ink);
-  font-weight: 650;
+table.mix td.mix-req .bar i {
+  background: var(--muted);
 }
 
-.model-radar svg text.radar-share {
-  font: 12px var(--mono);
-  fill: var(--muted);
+table.mix [aria-sort] {
+  box-shadow: inset 0 -2px 0 var(--ink);
 }
 
-.model-radar .radar-ring,
-.model-radar .radar-axis {
-  stroke: var(--line);
-  stroke-width: 1;
-  fill: none;
+table.mix button.sort {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline dotted var(--muted);
+  text-underline-offset: 4px;
 }
 
-.model-radar .radar-area {
-  fill: currentColor;
-  fill-opacity: 0.22;
-  stroke: currentColor;
-  stroke-width: 2.5;
-  stroke-linejoin: round;
+table.mix [aria-sort] button.sort {
+  text-decoration: none;
 }
 
-.model-radar .radar-point {
-  fill: currentColor;
+table.mix td.sorted .bar i {
+  background: var(--ink);
+}
+
+.mix-all:not(:checked) ~ .mix-wrap tbody tr:nth-child(n + 13) {
+  display: none;
+}
+
+.mix-all-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  cursor: pointer;
+  font-weight: 560;
+  font-size: 14px;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.mix-all-btn .less-label,
+.mix-all:checked ~ .mix-all-btn .more-label {
+  display: none;
+}
+
+.mix-all:checked ~ .mix-all-btn .less-label {
+  display: inline;
+}
+
+.mix-all:focus-visible ~ .mix-all-btn {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
 }
 
 /* Disclosures */
@@ -805,16 +852,6 @@ summary {
   padding: 14px 0;
   list-style-position: outside;
   margin-left: 16px;
-}
-
-details > .gallery {
-  margin-top: 8px;
-  padding-bottom: 12px;
-}
-
-.mobile-radars-toggle,
-.mobile-radars-btn {
-  display: none;
 }
 
 /* Proportional horizontal bars (subagents, projects, limits) */
@@ -857,6 +894,59 @@ details > .gallery {
 
 .limits .bars {
   grid-template-columns: 128px 1fr 112px 58px;
+}
+
+.bar-group {
+  font: 550 13px var(--sans);
+  letter-spacing: 0;
+  color: var(--muted);
+  padding: 18px 0 2px;
+}
+
+.bar-group + .bars {
+  border-top: 0;
+}
+
+.bars.bars-axis {
+  padding: 2px 0 0;
+  border-top: 0;
+}
+
+.bars .axis {
+  position: relative;
+  display: block;
+  height: 22px;
+  font: 12px var(--mono);
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+}
+
+.axis i {
+  position: absolute;
+  top: 4px;
+  font-style: normal;
+  transform: translateX(-50%);
+}
+
+.axis i:nth-child(1) { left: 0; transform: none; }
+.axis i:nth-child(2) { left: 25%; }
+.axis i:nth-child(3) { left: 50%; }
+.axis i:nth-child(4) { left: 75%; }
+.axis i:nth-child(5) { left: 100%; transform: translateX(-100%); }
+
+.axis-name {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Context columns recede; their dates and values stay readable. */
+svg .ctx rect,
+svg .ctx path {
+  opacity: 0.38;
+}
+
+svg .ctx text {
+  fill: var(--muted);
 }
 
 .bars.bars-head {
@@ -994,11 +1084,19 @@ details > .gallery {
 }
 
 /* Tables and ledgers */
+/* Wide tables scroll sideways inside their frame. The edge shadows show only
+   where more columns are hidden, and fade out at either end of the scroll. */
 .table-wrap {
   max-width: 100%;
   overflow-x: auto;
   position: relative;
   margin-top: 12px;
+  --cue: color-mix(in oklab, var(--ink) 26%, transparent);
+  background:
+    linear-gradient(to right, var(--paper) 40%, transparent) left / 44px 100% no-repeat local,
+    linear-gradient(to left, var(--paper) 40%, transparent) right / 44px 100% no-repeat local,
+    linear-gradient(to right, var(--cue), transparent) left / 14px 100% no-repeat scroll,
+    linear-gradient(to left, var(--cue), transparent) right / 14px 100% no-repeat scroll;
 }
 
 table.ledger {
@@ -1054,7 +1152,7 @@ table.ledger tbody th {
 }
 
 table.ledger tbody tr:hover {
-  background: var(--wash);
+  background: color-mix(in oklab, var(--wash) 60%, transparent);
 }
 
 table.ledger tr.total th,
@@ -1068,7 +1166,7 @@ table.ledger tfoot td {
 }
 
 table.ledger .zero {
-  color: var(--line);
+  color: var(--muted);
 }
 
 table.ledger td.title {
@@ -1085,36 +1183,6 @@ table.ledger td.bar {
 
 table.ledger.quiet {
   font-size: 13px;
-}
-
-table.ledger.matrix td i.c {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  border-radius: 2px;
-  margin-right: 6px;
-  vertical-align: -1px;
-  background: var(--wash);
-}
-
-table.ledger.matrix td i.c[data-level="1"] {
-  background: var(--h1);
-}
-
-table.ledger.matrix td i.c[data-level="2"] {
-  background: var(--h2);
-}
-
-table.ledger.matrix td i.c[data-level="3"] {
-  background: var(--h3);
-}
-
-table.ledger.matrix td i.c[data-level="4"] {
-  background: var(--h4);
-}
-
-table.ledger.matrix td i.c[data-level="5"] {
-  background: var(--h5);
 }
 
 /* Legacy stepped units (used in private cache table and unit helpers) */
@@ -1149,7 +1217,7 @@ table.ledger.matrix td i.c[data-level="5"] {
 /* Subscription value page components */
 .facts {
   padding: 14px 18px;
-  border-left: 3px solid var(--accent);
+  border-left: 3px solid var(--muted);
   background: var(--wash);
   border-radius: 0 8px 8px 0;
   margin: 16px 0 24px;
@@ -1262,6 +1330,7 @@ table.ledger.matrix td i.c[data-level="5"] {
 
 .stage > :only-child {
   grid-column: 1 / -1;
+  max-width: 680px;
 }
 
 .stage .chart-fig {
@@ -1366,6 +1435,39 @@ table.ledger.matrix td i.c[data-level="5"] {
   fill: var(--paper);
 }
 
+svg text.dr-label {
+  font: 550 12px var(--sans);
+  fill: var(--tone, var(--ink));
+}
+
+svg text.dr-label.ref {
+  fill: var(--muted);
+}
+
+.dr-lead {
+  stroke: var(--muted);
+  stroke-width: 1;
+  fill: none;
+}
+
+.mult-fig {
+  max-width: 640px;
+}
+
+.mult-bars rect {
+  fill: currentColor;
+}
+
+.mult-bars rect.partial {
+  fill-opacity: 0.45;
+}
+
+.mult-bars .par {
+  stroke: var(--ink);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
 .mw-range {
   stroke: currentColor;
   stroke-width: 6;
@@ -1431,10 +1533,6 @@ footer p {
 
 /* Responsive breakpoints */
 @media (max-width: 1000px) {
-  .gallery {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .metrics > div + div,
   .hero > div + div {
     padding-left: 16px;
@@ -1443,10 +1541,6 @@ footer p {
   .stage {
     grid-template-columns: 100%;
     gap: 28px;
-  }
-
-  table.map {
-    border-spacing: 2px;
   }
 
   .buy {
@@ -1461,18 +1555,17 @@ footer p {
     font-size: 20px;
   }
 
-  .wide {
+  /* One chart to a row: keep its text the size it has side by side. */
+  .stage > * {
+    max-width: 680px;
+  }
+
+  .plot.wide {
     display: none;
   }
 
-  .narrow {
+  .plot.medium {
     display: block;
-  }
-}
-
-@media (max-width: 1000px) and (min-width: 741px) {
-  table.map tr.hour-ticks th:not([data-major]):not(.h-total):not(.corner) {
-    font-size: 0;
   }
 }
 
@@ -1504,10 +1597,77 @@ footer p {
     display: none;
   }
 
+  /* Touch targets: every control is at least 44px tall. */
   .seg a,
   .toggle label {
     font-size: 13px;
-    padding: 6px 9px;
+    padding: 6px 10px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .theme-btn,
+  summary {
+    min-height: 44px;
+  }
+
+  summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: 0;
+  }
+
+  summary::before {
+    content: "";
+    border: 5px solid transparent;
+    border-left: 7px solid currentColor;
+    border-right: 0;
+  }
+
+  details[open] > summary::before {
+    transform: rotate(90deg);
+  }
+
+  .bars .row-label a,
+  .back,
+  .metrics b a,
+  table.mix button.sort,
+  footer a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  table.mix button.sort {
+    min-width: 44px;
+  }
+
+  .back {
+    margin-left: 10px;
+    padding-left: 10px;
+  }
+
+  .metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .metrics .m-cost {
+    grid-column: 1 / -1;
+  }
+
+  table.mix .mix-model {
+    width: 132px;
+  }
+
+  table.mix {
+    min-width: calc(248px + var(--kinds, 7) * 86px);
+  }
+
+  .bars-axis .axis-name {
+    grid-row: 3;
+    grid-column: 1 / -1;
   }
 
   .metrics,
@@ -1541,132 +1701,9 @@ footer p {
     padding-top: 22px;
   }
 
-  .gallery,
   .notes {
     grid-template-columns: 100%;
     gap: 16px;
-  }
-
-  .gallery-featured .model-radar:nth-child(n + 4) {
-    display: none;
-  }
-
-  .mobile-radars-toggle:checked ~ .gallery-featured .model-radar:nth-child(n + 4) {
-    display: block;
-  }
-
-  .mobile-radars-toggle {
-    display: block;
-  }
-
-  .mobile-radars-btn {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
-    font-weight: 560;
-    font-size: 14px;
-    color: var(--ink);
-    padding: 14px 0;
-    margin-top: 16px;
-    border-top: 1px solid var(--line);
-  }
-
-  .mobile-radars-btn::before {
-    content: "";
-    width: 0;
-    height: 0;
-    border-top: 4.5px solid transparent;
-    border-bottom: 4.5px solid transparent;
-    border-left: 7px solid currentColor;
-    margin-left: 2px;
-    flex-shrink: 0;
-  }
-
-  .mobile-radars-toggle:checked ~ .mobile-radars-btn::before {
-    border-left: 4.5px solid transparent;
-    border-right: 4.5px solid transparent;
-    border-top: 7px solid currentColor;
-    border-bottom: 0;
-    margin-left: 0;
-  }
-
-  .mobile-radars-btn + details {
-    margin-top: 0;
-  }
-
-  .mobile-radars-btn .less-label {
-    display: none;
-  }
-
-  .mobile-radars-toggle:checked ~ .mobile-radars-btn .more-label {
-    display: none;
-  }
-
-  .mobile-radars-toggle:checked ~ .mobile-radars-btn .less-label {
-    display: inline;
-  }
-
-  .mobile-radars-toggle:focus-visible ~ .mobile-radars-btn {
-    outline: 3px solid var(--accent);
-    outline-offset: 3px;
-  }
-
-  table.map {
-    border-spacing: 2px;
-  }
-
-  table.map col.col-day {
-    width: 28px;
-  }
-
-  table.map col.col-total {
-    width: 9%;
-  }
-
-  table.map tr.hour-bars th.hour-bar,
-  table.map .hbar {
-    height: 44px;
-  }
-
-  table.map tr.hour-ticks th {
-    font-size: 0;
-    overflow: visible;
-  }
-
-  table.map tr.hour-ticks th[data-mobile-tick] {
-    font-size: 10px;
-  }
-
-  table.map tr.hour-ticks th.h-total {
-    font-size: 0;
-    padding-left: 2px;
-  }
-
-  table.map tbody th {
-    font-size: 10px;
-  }
-
-  table.map td.c {
-    border-radius: 2px;
-    height: 15px;
-  }
-
-  table.map td.day-bar {
-    padding-left: 3px;
-  }
-
-  table.map .dbar i {
-    height: 9px;
-  }
-
-  .map-foot {
-    padding: 10px 12px;
-  }
-
-  .readout {
-    font-size: 12px;
-    min-height: 36px;
   }
 
   .bars.bars-head {
@@ -1714,16 +1751,12 @@ footer p {
     line-height: 1.35;
   }
 
-  .value-wide {
+  .plot.medium {
     display: none;
   }
 
-  .value-narrow {
+  .plot.small {
     display: block;
-  }
-
-  .stage svg.value-narrow text {
-    font-size: 12px;
   }
 
   .tools {
@@ -1847,13 +1880,43 @@ footer p {
   }
 }
 
+/* Phones: the compact drawings of the cost, drift and model charts. */
+@media (max-width: 500px) {
+  .plot.small,
+  .value-wide {
+    display: none;
+  }
+
+  .plot.narrow {
+    display: block;
+  }
+
+  .value-narrow {
+    display: block;
+  }
+
+  .stage svg.value-narrow text {
+    font-size: 12px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
   }
 }
 
 @media print {
+  /* Paper is light whatever the page was showing: the dark theme's pale
+     text would print on white and all but vanish. */
+  :root,
+  :root[data-theme] {
+    color-scheme: light !important;
+  }
+
+  .controls { position: static; box-shadow: none; }
   body {
     width: 100%;
     print-color-adjust: exact;
@@ -1865,30 +1928,40 @@ footer p {
     display: none;
   }
 
-  .stage,
-  .gallery {
+  .stage {
     break-inside: auto;
   }
 
   figure,
   .buy,
-  table.map,
   .plot,
   tr {
     break-inside: avoid;
   }
 
-  .table-wrap,
-  .map-wrap {
+  .table-wrap {
     overflow: visible;
+    background: none;
   }
 
-  .narrow,
+  .mix-all ~ .mix-wrap tbody tr:nth-child(n + 13) {
+    display: table-row;
+  }
+
+  .theme-btn,
+  .back,
+  .mix-all-btn {
+    display: none;
+  }
+
+  .plot.medium,
+  .plot.small,
+  .plot.narrow,
   .value-narrow {
     display: none;
   }
 
-  .wide,
+  .plot.wide,
   .value-wide {
     display: block;
   }
@@ -1896,88 +1969,151 @@ footer p {
 </style>
 </head>
 <body>
-<header class="flex mast"><div class="brand"><svg viewBox="0 0 40 28" role="img" aria-label="AI usage report"><rect x="0" y="19" width="5" height="8" rx="1.5" fill="var(--h1)"/><rect x="7" y="11" width="5" height="16" rx="1.5" fill="var(--h2)"/><rect x="14" y="3" width="5" height="24" rx="1.5" fill="var(--h3)"/><rect x="21" y="13" width="5" height="14" rx="1.5" fill="var(--h4)"/><rect x="28" y="6" width="5" height="21" rx="1.5" fill="var(--h5)"/><rect x="35" y="17" width="5" height="10" rx="1.5" fill="var(--h1)"/></svg><span>AI usage report</span></div><nav aria-label="Page"><div class="seg"><a href="index-1w-antigravity.html" aria-current="page">Usage habits</a><a href="value.html">Subscription value</a></div></nav></header>
+<header class="flex mast"><div class="brand"><svg viewBox="0 0 40 28" aria-hidden="true"><rect x="0" y="19" width="5" height="8" rx="1.5" opacity=".35"/><rect x="7" y="11" width="5" height="16" rx="1.5" opacity=".55"/><rect x="14" y="3" width="5" height="24" rx="1.5"/><rect x="21" y="13" width="5" height="14" rx="1.5" opacity=".7"/><rect x="28" y="6" width="5" height="21" rx="1.5" opacity=".85"/><rect x="35" y="17" width="5" height="10" rx="1.5" opacity=".35"/></svg><span>AI usage report</span><a class="back" href="../">Back to Projects</a></div><nav aria-label="Page"><div class="seg"><a href="index-1w-antigravity.html" aria-current="page">Usage habits</a><a href="value.html">Subscription value</a></div><button type="button" class="theme-btn" data-theme-toggle hidden>Light theme</button></nav></header>
 <main>
-<div class="flex title-block"><div><h1>Usage habits</h1><p class="provenance">11,987 sessions and 369,462 requests since 27 May 2026.</p></div>
-<div class="meta-right">1 week to Wed 16 Dec 2026, 09:20, local time UTC-05:00.</div></div>
-<nav class="controls" aria-label="Window and tool"><div class="group"><span class="group-name">Window</span><div class="seg"><a href="index-1w-antigravity.html" aria-current="page">1 week</a><a href="index-antigravity.html">4 weeks</a><a href="index-12w-antigravity.html">12 weeks</a><a href="index-all-antigravity.html">All time</a></div></div><div class="group"><span class="group-name">Tool</span><div class="seg"><a href="index-1w.html">All</a><a class="tool" data-tool="claude-code" href="index-1w-claude-code.html">Claude Code</a><a class="tool" data-tool="codex" href="index-1w-codex.html">Codex</a><a class="tool" data-tool="antigravity" href="index-1w-antigravity.html" aria-current="page">Antigravity</a></div></div></nav><div class="metrics"><div><small>Est. API cost</small><b>$841</b></div><div><small>Requests</small><b>17,382</b></div><div><small>Subagent token share</small><b>9%</b></div><div><small>Cache hit rate</small><b>94%</b></div></div><section id="spend" aria-labelledby="spend-title"><h2 id="spend-title">Estimated API cost</h2><p class="note">Usage at API list prices. Subscription charges are separate. Figures round independently to the nearest dollar.</p><div class="plot wide"><svg viewBox="0 0 1184 346" role="img" aria-labelledby="spend-w-title spend-w-desc"><title id="spend-w-title">Estimated API cost by week</title><desc id="spend-w-desc">from 9 Dec: est. $841</desc><path d="M68 308.0L1180 308.0" class="grid"/><text x="60" y="312.5" text-anchor="end">$0</text><path d="M68 239.0L1180 239.0" class="grid"/><text x="60" y="243.5" text-anchor="end">$250</text><path d="M68 170.0L1180 170.0" class="grid"/><text x="60" y="174.5" text-anchor="end">$500</text><path d="M68 101.0L1180 101.0" class="grid"/><text x="60" y="105.5" text-anchor="end">$750</text><path d="M68 32.0L1180 32.0" class="grid"/><text x="60" y="36.5" text-anchor="end">$1,000</text><g><title>from 9 Dec: est. $841 (Antigravity $841)</title><rect x="546.0" y="75.9" width="148.0" height="232.1" fill="var(--antigravity)"/><text x="620.0" y="66.9" text-anchor="middle" class="num halo">$841</text><text x="620.0" y="330.0" text-anchor="middle">9 Dec</text></g></svg></div><div class="plot narrow"><svg class="spend-narrow" viewBox="0 0 400 278" role="img" aria-labelledby="spend-n-title spend-n-desc"><title id="spend-n-title">Estimated API cost by week</title><desc id="spend-n-desc">from 9 Dec: est. $841</desc><path d="M68 240.0L396 240.0" class="grid"/><text x="60" y="244.5" text-anchor="end">$0</text><path d="M68 188.0L396 188.0" class="grid"/><text x="60" y="192.5" text-anchor="end">$250</text><path d="M68 136.0L396 136.0" class="grid"/><text x="60" y="140.5" text-anchor="end">$500</text><path d="M68 84.0L396 84.0" class="grid"/><text x="60" y="88.5" text-anchor="end">$750</text><path d="M68 32.0L396 32.0" class="grid"/><text x="60" y="36.5" text-anchor="end">$1,000</text><g><title>from 9 Dec: est. $841 (Antigravity $841)</title><rect x="200.0" y="65.1" width="56.0" height="174.9" fill="var(--antigravity)"/><text x="228.0" y="56.1" text-anchor="middle" class="num halo">$841</text><text x="228.0" y="262.0" text-anchor="middle">9 Dec</text></g></svg></div><p class="note">Each column covers seven days from the date shown.</p><details class="spend-counts"><summary>Exact weekly figures</summary><div class="table-wrap"><table class="ledger quiet"><thead><tr><th scope="col">Week</th><th scope="col"><span class="tool" data-tool="antigravity">Antigravity</span></th></tr></thead><tbody><tr><th scope="row">from 9 Dec</th><td>$841</td></tr><tr class="total"><th scope="row">Total</th><td>$841</td></tr></tbody></table></div></details><p class="note">94% of input tokens were cache reads, priced at the cheaper cache rate.</p></section>
-<section id="models" aria-labelledby="models-title"><h2 id="models-title">Task mix by model</h2><p class="note">Up to six most requested models appear first. Each outer ring marks that model's largest task share; subagents inherit their parent's task.</p><div class="gallery gallery-featured"><figure class="model-radar" data-provider="google"><figcaption><h3>gemini-4-hydrogen</h3><p>9,722 requests &middot; <strong>coding 100.0%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-0-title radar-0-desc"><title id="radar-0-title">gemini-4-hydrogen task mix</title><desc id="radar-0-desc">Share of this model's requests. The outer ring is the largest topic, 100.0%. research: 0 requests, 0.0%; coding: 9,722 requests, 100.0%; debugging: 0 requests, 0.0%; writing: 0 requests, 0.0%; review: 0 requests, 0.0%; data-analysis: 0 requests, 0.0%; ops-config: 0 requests, 0.0%; other: 0 requests, 0.0%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,142.00 242.23,79.77 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00"/><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>research: 0 requests (0.0%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="242.23" cy="79.77" r="3"><title>coding: 9,722 requests (100.0%)</title></circle><text class="num" x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">100.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>debugging: 0 requests (0.0%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>writing: 0 requests (0.0%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>review: 0 requests (0.0%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>data-analysis: 0 requests (0.0%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>ops-config: 0 requests (0.0%)</title></circle><text x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>other: 0 requests (0.0%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">0.0%</text></svg></figure><figure class="model-radar" data-provider="google"><figcaption><h3>gemini-4-neon</h3><p>7,660 requests &middot; <strong>coding 100.0%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-1-title radar-1-desc"><title id="radar-1-title">gemini-4-neon task mix</title><desc id="radar-1-desc">Share of this model's requests. The outer ring is the largest topic, 100.0%. research: 0 requests, 0.0%; coding: 7,660 requests, 100.0%; debugging: 0 requests, 0.0%; writing: 0 requests, 0.0%; review: 0 requests, 0.0%; data-analysis: 0 requests, 0.0%; ops-config: 0 requests, 0.0%; other: 0 requests, 0.0%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,142.00 242.23,79.77 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00"/><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>research: 0 requests (0.0%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="242.23" cy="79.77" r="3"><title>coding: 7,660 requests (100.0%)</title></circle><text class="num" x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">100.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>debugging: 0 requests (0.0%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>writing: 0 requests (0.0%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>review: 0 requests (0.0%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>data-analysis: 0 requests (0.0%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>ops-config: 0 requests (0.0%)</title></circle><text x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>other: 0 requests (0.0%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">0.0%</text></svg></figure></div><details class="model-counts"><summary>Exact request counts by task kind</summary><div class="table-wrap"><table class="ledger matrix"><thead><tr><th scope="col">Model</th><th scope="col">research</th><th scope="col">coding</th><th scope="col">debugging</th><th scope="col">writing</th><th scope="col">review</th><th scope="col">data-analysis</th><th scope="col">ops-config</th><th scope="col">other</th><th scope="col">Total</th></tr></thead><tbody><tr><th scope="row">gemini-4-hydrogen</th><td title="0 requests, research"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="9,722 requests, coding"><i class="c" data-level="5" aria-hidden="true"></i>9,722</td><td title="0 requests, debugging"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, writing"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, review"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, data-analysis"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, ops-config"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, other"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td>9,722</td></tr><tr><th scope="row">gemini-4-neon</th><td title="0 requests, research"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="7,660 requests, coding"><i class="c" data-level="3" aria-hidden="true"></i>7,660</td><td title="0 requests, debugging"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, writing"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, review"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, data-analysis"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, ops-config"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, other"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td>7,660</td></tr><tr class="total"><th scope="row">Total</th><td>0</td><td>17,382</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>17,382</td></tr></tbody></table></div><p class="legend" aria-label="Shade scale"><span class="legend-name">Requests from</span><span class="step"><i class="c" data-level="1"></i>7,660</span><span class="step"><i class="c" data-level="2"></i>7,660</span><span class="step"><i class="c" data-level="3"></i>7,660</span><span class="step"><i class="c" data-level="4"></i>9,722</span><span class="step"><i class="c" data-level="5"></i>9,722</span></p></details></section>
-<section id="agents" aria-labelledby="agents-title"><h2 id="agents-title">Subagent activity</h2><p class="note">Token shares count uncached input and output.</p><figure class="chart-fig toggled handoff"><input type="radio" class="sr" name="handoff" id="handoff-tool" checked><input type="radio" class="sr" name="handoff" id="handoff-month"><figcaption><div class="toggle"><label for="handoff-tool">By tool</label><label for="handoff-month">By month</label></div></figcaption><div class="panel"><p>Share of tokens in subagent threads and sessions with subagents.</p><div class="bar-list"><div class="bars bars-head" aria-hidden="true"><span>Tool</span><span></span><span>Share</span><span>Sessions</span></div><div class="bars"><span class="row-label"><span class="tool" data-tool="antigravity">Antigravity</span></span><div class="bar-slot"><div class="rail" role="img" aria-label="9%" title="9%"><i data-tool="antigravity" style="width:9.4%"></i></div></div><b>9%</b><small>10 of 514</small></div></div></div><div class="panel"><p>Share of tokens in subagent threads across all recorded months.</p><div class="bar-list"><div class="bars bars-3 bars-head" aria-hidden="true"><span>Month</span><span></span><span>Share</span></div><div class="bars bars-3"><span class="row-label">Sep</span><div class="bar-slot"><div class="rail" role="img" aria-label="1%" title="1%"><i style="width:0.7%"></i></div></div><b>1%</b></div><div class="bars bars-3"><span class="row-label">Oct</span><div class="bar-slot"><div class="rail" role="img" aria-label="66%" title="66%"><i style="width:66.0%"></i></div></div><b>66%</b></div><div class="bars bars-3"><span class="row-label">Nov</span><div class="bar-slot"><div class="rail" role="img" aria-label="75%" title="75%"><i style="width:74.6%"></i></div></div><b>75%</b></div><div class="bars bars-3"><span class="row-label">Dec, so far</span><div class="bar-slot"><div class="rail" role="img" aria-label="46%" title="46%"><i style="width:46.4%"></i></div></div><b>46%</b></div></div></div></figure></section>
-<section id="projects" aria-labelledby="projects-title"><h2 id="projects-title">Cost by project</h2><p class="note">Bar length shows estimated API cost; each color shows a tool's share of requests.</p><div class="bar-list projects-list"><div class="bars bars-head" aria-hidden="true"><span>Project</span><span></span><span>Est. cost</span><span>Tokens</span></div><div class="bars"><span class="row-label"><a href="https://github.com/EinsteinToolkit/AsterX" rel="noopener">AsterX</a></span><div class="bar-slot"><div class="rail" style="width:100.0%" role="img" aria-label="Antigravity 100%" title="Requests: Antigravity 100%"><i data-tool="antigravity" style="flex:14481"></i></div></div><b>$621</b><b class="muted-num" title="1,978,799,945 tokens · 544 sessions">2.0B</b></div><div class="bars"><span class="row-label">project N</span><div class="bar-slot"><div class="rail" style="width:19.0%" role="img" aria-label="Antigravity 100%" title="Requests: Antigravity 100%"><i data-tool="antigravity" style="flex:1313"></i></div></div><b>$118</b><b class="muted-num" title="239,526,779 tokens · 17 sessions">240M</b></div><div class="bars"><span class="row-label">project L</span><div class="bar-slot"><div class="rail" style="width:4.2%" role="img" aria-label="Antigravity 100%" title="Requests: Antigravity 100%"><i data-tool="antigravity" style="flex:462"></i></div></div><b>$26</b><b class="muted-num" title="85,986,817 tokens · 1 session">86M</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/design" rel="noopener">design</a></span><div class="bar-slot"><div class="rail" style="width:3.5%" role="img" aria-label="Antigravity 100%" title="Requests: Antigravity 100%"><i data-tool="antigravity" style="flex:317"></i></div></div><b>$22</b><b class="muted-num" title="48,031,106 tokens · 11 sessions">48M</b></div><div class="bars"><span class="row-label">project P</span><div class="bar-slot"><div class="rail" style="width:2.7%" role="img" aria-label="Antigravity 100%" title="Requests: Antigravity 100%"><i data-tool="antigravity" style="flex:224"></i></div></div><b>$17</b><b class="muted-num" title="38,244,899 tokens · 5 sessions">38M</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/t3code" rel="noopener">t3code</a></span><div class="bar-slot"><div class="rail" style="width:2.6%" role="img" aria-label="Antigravity 100%" title="Requests: Antigravity 100%"><i data-tool="antigravity" style="flex:295"></i></div></div><b>$16</b><b class="muted-num" title="41,848,862 tokens · 6 sessions">42M</b></div><div class="bars"><span class="row-label">project D</span><div class="bar-slot"><div class="rail" style="width:2.5%" role="img" aria-label="Antigravity 100%" title="Requests: Antigravity 100%"><i data-tool="antigravity" style="flex:205"></i></div></div><b>$15</b><b class="muted-num" title="32,282,773 tokens · 5 sessions">32M</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/aweSOM" rel="noopener">aweSOM</a></span><div class="bar-slot"><div class="rail" style="width:2.5%" role="img" aria-label="Antigravity 100%" title="Requests: Antigravity 100%"><i data-tool="antigravity" style="flex:85"></i></div></div><b>$6</b><b class="muted-num" title="12,000,728 tokens · 2 sessions">12M</b></div></div><p class="note">Token counts include cached tokens. Linked projects are public on GitHub. Other project names are pseudonyms shared across this export. Tool shares are percentages of requests.</p></section>
-<section id="limits" aria-labelledby="limits-title"><h2 id="limits-title">How often a window ran out</h2><p class="note">Closed plan windows only. Each bar includes at least five windows and excludes model pools.</p><figure class="chart-fig limits"><p class="empty">No tool has 5 closed limit windows in this window yet, so none ran out.</p><div class="tools"><span><i class="dot" style="--tone:var(--h1)"></i>Under 25%</span><span><i class="dot" style="--tone:var(--h2)"></i>25–75%</span><span><i class="dot" style="--tone:var(--h3)"></i>75–99%</span><span><i class="dot" style="--tone:var(--h5)"></i>Ran out</span></div></figure></section>
+<div class="flex title-block"><div><h1>Usage habits</h1><p class="provenance">All time: 12,904 sessions and 396,541 requests since May 2026. The figures below cover the window selected.</p></div>
+<div class="meta-right">1 week to 20 Dec 2026.</div></div>
+<nav class="controls" aria-label="Window and tool"><div class="group"><span class="group-name">Window</span><div class="seg"><a href="index-1w-antigravity.html" aria-current="page">1 week</a><a href="index-antigravity.html">4 weeks</a><a href="index-12w-antigravity.html">12 weeks</a><a href="index-all-antigravity.html">All time</a></div></div><div class="group"><span class="group-name">Tool</span><div class="seg"><a href="index-1w.html">All</a><a class="tool" data-tool="claude-code" href="index-1w-claude-code.html">Claude Code</a><a class="tool" data-tool="codex" href="index-1w-codex.html">Codex</a><a class="tool" data-tool="antigravity" href="index-1w-antigravity.html" aria-current="page">Antigravity</a></div></div></nav><div class="metrics"><div class="m-cost"><div><small>Estimated API cost, last week</small><b>$856*</b><small>What this usage would cost at API prices.</small></div><figure class="spark" data-tool="antigravity"><svg viewBox="0 0 208 52" role="img" aria-labelledby="spark-title spark-desc"><title id="spark-title">Estimated API cost by week</title><desc id="spark-desc">from 28 Sep $31; from 5 Oct $11; from 12 Oct $66; from 19 Oct $114; from 26 Oct $19; from 2 Nov $43; from 9 Nov $784; from 16 Nov $1,127; from 23 Nov $2,171; from 30 Nov $1,041; from 7 Dec $1,156; from 14 Dec $856</desc><polyline class="sp-rest" points="5.0,46.4 23.0,46.8 41.0,45.7 59.0,44.8 77.0,46.6 95.0,46.2 113.0,31.8 131.0,25.2 149.0,5.0 167.0,26.9 185.0,24.6 203.0,30.5"/><circle class="sp-dot" cx="203.0" cy="30.5" r="3.5"/></svg><figcaption>By week, last 12 weeks; the dot is this week</figcaption></figure></div><div><small>Requests, last week</small><b>14,128</b><small>Model calls, subagents included.</small></div></div><p class="note hero-foot">* Excludes 65 requests whose model has no price.</p><section id="spend" aria-labelledby="spend-title"><h2 id="spend-title">Estimated API cost</h2><p class="note">Usage at API list prices. Subscription charges are separate. Figures round independently to the nearest dollar.</p><div class="plot wide"><svg viewBox="0 0 1184 346" role="img" aria-labelledby="spend-w-title spend-w-desc"><title id="spend-w-title">Estimated API cost by week</title><desc id="spend-w-desc">from 28 Sep: est. $31; from 5 Oct: est. $11; from 12 Oct: est. $66; from 19 Oct: est. $114; from 26 Oct: est. $19; from 2 Nov: est. $43; from 9 Nov: est. $784; from 16 Nov: est. $1,127; from 23 Nov: est. $2,171; from 30 Nov: est. $1,041; from 7 Dec: est. $1,156; from 14 Dec: est. $856</desc><path d="M68 308.0L1180 308.0" class="grid"/><text x="60.0" y="312.5" text-anchor="end">$0</text><path d="M68 239.0L1180 239.0" class="grid"/><text x="60.0" y="243.5" text-anchor="end">$600</text><path d="M68 170.0L1180 170.0" class="grid"/><text x="60.0" y="174.5" text-anchor="end">$1,200</text><path d="M68 101.0L1180 101.0" class="grid"/><text x="60.0" y="105.5" text-anchor="end">$1,800</text><path d="M68 32.0L1180 32.0" class="grid"/><text x="60.0" y="36.5" text-anchor="end">$2,400</text><g class="ctx"><title>from 28 Sep: est. $31 (Antigravity $31)</title><rect x="85.5" y="304.5" width="57.0" height="3.5" fill="var(--antigravity)"/><text x="114.0" y="295.5" text-anchor="middle" class="num halo">$31</text><text x="114.0" y="330.0" text-anchor="middle">28 Sep</text></g><g class="ctx"><title>from 5 Oct: est. $11 (Antigravity $11)</title><rect x="177.5" y="306.7" width="57.0" height="1.3" fill="var(--antigravity)"/><text x="206.0" y="297.7" text-anchor="middle" class="num halo">$11</text><text x="206.0" y="330.0" text-anchor="middle">5 Oct</text></g><g class="ctx"><title>from 12 Oct: est. $66 (Antigravity $66)</title><rect x="269.5" y="300.5" width="57.0" height="7.5" fill="var(--antigravity)"/><text x="298.0" y="291.5" text-anchor="middle" class="num halo">$66</text><text x="298.0" y="330.0" text-anchor="middle">12 Oct</text></g><g class="ctx"><title>from 19 Oct: est. $114 (Antigravity $114)</title><rect x="361.5" y="294.9" width="57.0" height="13.1" fill="var(--antigravity)"/><text x="390.0" y="285.9" text-anchor="middle" class="num halo">$114</text><text x="390.0" y="330.0" text-anchor="middle">19 Oct</text></g><g class="ctx"><title>from 26 Oct: est. $19 (Antigravity $19)</title><rect x="453.5" y="305.8" width="57.0" height="2.2" fill="var(--antigravity)"/><text x="482.0" y="296.8" text-anchor="middle" class="num halo">$19</text><text x="482.0" y="330.0" text-anchor="middle">26 Oct</text></g><g class="ctx"><title>from 2 Nov: est. $43 (Antigravity $43)</title><rect x="545.5" y="303.0" width="57.0" height="5.0" fill="var(--antigravity)"/><text x="574.0" y="294.0" text-anchor="middle" class="num halo">$43</text><text x="574.0" y="330.0" text-anchor="middle">2 Nov</text></g><g class="ctx"><title>from 9 Nov: est. $784 (Antigravity $784)</title><rect x="637.5" y="217.8" width="57.0" height="90.2" fill="var(--antigravity)"/><text x="666.0" y="208.8" text-anchor="middle" class="num halo">$784</text><text x="666.0" y="330.0" text-anchor="middle">9 Nov</text></g><g class="ctx"><title>from 16 Nov: est. $1,127 (Antigravity $1,127)</title><rect x="729.5" y="178.4" width="57.0" height="129.6" fill="var(--antigravity)"/><text x="758.0" y="169.4" text-anchor="middle" class="num halo">$1,127</text><text x="758.0" y="330.0" text-anchor="middle">16 Nov</text></g><g class="ctx"><title>from 23 Nov: est. $2,171 (Antigravity $2,171)</title><rect x="821.5" y="58.3" width="57.0" height="249.7" fill="var(--antigravity)"/><text x="850.0" y="49.3" text-anchor="middle" class="num halo">$2,171</text><text x="850.0" y="330.0" text-anchor="middle">23 Nov</text></g><g class="ctx"><title>from 30 Nov: est. $1,041 (Antigravity $1,041)</title><rect x="913.5" y="188.3" width="57.0" height="119.7" fill="var(--antigravity)"/><text x="942.0" y="179.3" text-anchor="middle" class="num halo">$1,041</text><text x="942.0" y="330.0" text-anchor="middle">30 Nov</text></g><g class="ctx"><title>from 7 Dec: est. $1,156 (Antigravity $1,156)</title><rect x="1005.5" y="175.0" width="57.0" height="133.0" fill="var(--antigravity)"/><text x="1034.0" y="166.0" text-anchor="middle" class="num halo">$1,156</text><text x="1034.0" y="330.0" text-anchor="middle">7 Dec</text></g><g><title>from 14 Dec: est. $856 (Antigravity $856)</title><rect x="1097.5" y="209.6" width="57.0" height="98.4" fill="var(--antigravity)"/><text x="1126.0" y="200.6" text-anchor="middle" class="num halo">$856</text><text x="1126.0" y="330.0" text-anchor="middle">14 Dec</text></g></svg></div><div class="plot medium"><svg viewBox="0 0 840 334" role="img" aria-labelledby="spend-m-title spend-m-desc"><title id="spend-m-title">Estimated API cost by week</title><desc id="spend-m-desc">from 28 Sep: est. $31; from 5 Oct: est. $11; from 12 Oct: est. $66; from 19 Oct: est. $114; from 26 Oct: est. $19; from 2 Nov: est. $43; from 9 Nov: est. $784; from 16 Nov: est. $1,127; from 23 Nov: est. $2,171; from 30 Nov: est. $1,041; from 7 Dec: est. $1,156; from 14 Dec: est. $856</desc><path d="M68 296.0L836 296.0" class="grid"/><text x="60.0" y="300.5" text-anchor="end">$0</text><path d="M68 233.5L836 233.5" class="grid"/><text x="60.0" y="238.0" text-anchor="end">$600</text><path d="M68 171.0L836 171.0" class="grid"/><text x="60.0" y="175.5" text-anchor="end">$1,200</text><path d="M68 108.5L836 108.5" class="grid"/><text x="60.0" y="113.0" text-anchor="end">$1,800</text><path d="M68 46.0L836 46.0" class="grid"/><text x="60.0" y="50.5" text-anchor="end">$2,400</text><g class="ctx"><title>from 28 Sep: est. $31 (Antigravity $31)</title><rect x="80.0" y="292.8" width="39.3" height="3.2" fill="var(--antigravity)"/><text x="99.7" y="283.8" text-anchor="middle" class="num halo">$31</text><text x="99.7" y="318.0" text-anchor="middle">28 Sep</text></g><g class="ctx"><title>from 5 Oct: est. $11 (Antigravity $11)</title><rect x="143.4" y="294.8" width="39.3" height="1.2" fill="var(--antigravity)"/><text x="163.0" y="285.8" text-anchor="middle" class="num halo">$11</text><text x="163.0" y="318.0" text-anchor="middle">5 Oct</text></g><g class="ctx"><title>from 12 Oct: est. $66 (Antigravity $66)</title><rect x="206.7" y="289.2" width="39.3" height="6.8" fill="var(--antigravity)"/><text x="226.3" y="280.2" text-anchor="middle" class="num halo">$66</text><text x="226.3" y="318.0" text-anchor="middle">12 Oct</text></g><g class="ctx"><title>from 19 Oct: est. $114 (Antigravity $114)</title><rect x="270.0" y="284.1" width="39.3" height="11.9" fill="var(--antigravity)"/><text x="289.7" y="275.1" text-anchor="middle" class="num halo">$114</text><text x="289.7" y="318.0" text-anchor="middle">19 Oct</text></g><g class="ctx"><title>from 26 Oct: est. $19 (Antigravity $19)</title><rect x="333.4" y="294.0" width="39.3" height="2.0" fill="var(--antigravity)"/><text x="353.0" y="285.0" text-anchor="middle" class="num halo">$19</text><text x="353.0" y="318.0" text-anchor="middle">26 Oct</text></g><g class="ctx"><title>from 2 Nov: est. $43 (Antigravity $43)</title><rect x="396.7" y="291.5" width="39.3" height="4.5" fill="var(--antigravity)"/><text x="416.3" y="282.5" text-anchor="middle" class="num halo">$43</text><text x="416.3" y="318.0" text-anchor="middle">2 Nov</text></g><g class="ctx"><title>from 9 Nov: est. $784 (Antigravity $784)</title><rect x="460.0" y="214.3" width="39.3" height="81.7" fill="var(--antigravity)"/><text x="479.7" y="205.3" text-anchor="middle" class="num halo">$784</text><text x="479.7" y="318.0" text-anchor="middle">9 Nov</text></g><g class="ctx"><title>from 16 Nov: est. $1,127 (Antigravity $1,127)</title><rect x="523.4" y="178.6" width="39.3" height="117.4" fill="var(--antigravity)"/><text x="543.0" y="169.6" text-anchor="middle" class="num halo">$1,127</text><text x="543.0" y="318.0" text-anchor="middle">16 Nov</text></g><g class="ctx"><title>from 23 Nov: est. $2,171 (Antigravity $2,171)</title><rect x="586.7" y="69.8" width="39.3" height="226.2" fill="var(--antigravity)"/><text x="606.3" y="60.8" text-anchor="middle" class="num halo">$2,171</text><text x="606.3" y="318.0" text-anchor="middle">23 Nov</text></g><g class="ctx"><title>from 30 Nov: est. $1,041 (Antigravity $1,041)</title><rect x="650.0" y="187.6" width="39.3" height="108.4" fill="var(--antigravity)"/><text x="669.7" y="178.6" text-anchor="middle" class="num halo">$1,041</text><text x="669.7" y="318.0" text-anchor="middle">30 Nov</text></g><g class="ctx"><title>from 7 Dec: est. $1,156 (Antigravity $1,156)</title><rect x="713.4" y="175.5" width="39.3" height="120.5" fill="var(--antigravity)"/><text x="733.0" y="166.5" text-anchor="middle" class="num halo">$1,156</text><text x="733.0" y="318.0" text-anchor="middle">7 Dec</text></g><g><title>from 14 Dec: est. $856 (Antigravity $856)</title><rect x="776.7" y="206.9" width="39.3" height="89.1" fill="var(--antigravity)"/><text x="796.3" y="197.9" text-anchor="middle" class="num halo">$856</text><text x="796.3" y="318.0" text-anchor="middle">14 Dec</text></g></svg></div><div class="plot small"><svg viewBox="0 0 600 314" role="img" aria-labelledby="spend-s-title spend-s-desc"><title id="spend-s-title">Estimated API cost by week</title><desc id="spend-s-desc">from 28 Sep: est. $31; from 5 Oct: est. $11; from 12 Oct: est. $66; from 19 Oct: est. $114; from 26 Oct: est. $19; from 2 Nov: est. $43; from 9 Nov: est. $784; from 16 Nov: est. $1,127; from 23 Nov: est. $2,171; from 30 Nov: est. $1,041; from 7 Dec: est. $1,156; from 14 Dec: est. $856</desc><path d="M68 276.0L596 276.0" class="grid"/><text x="60.0" y="280.5" text-anchor="end">$0</text><path d="M68 218.5L596 218.5" class="grid"/><text x="60.0" y="223.0" text-anchor="end">$600</text><path d="M68 161.0L596 161.0" class="grid"/><text x="60.0" y="165.5" text-anchor="end">$1,200</text><path d="M68 103.5L596 103.5" class="grid"/><text x="60.0" y="108.0" text-anchor="end">$1,800</text><path d="M68 46.0L596 46.0" class="grid"/><text x="60.0" y="50.5" text-anchor="end">$2,400</text><g class="ctx"><title>from 28 Sep: est. $31 (Antigravity $31)</title><rect x="76.2" y="273.0" width="26.9" height="3.0" fill="var(--antigravity)"/><text x="89.7" y="264.0" text-anchor="middle" class="num halo">$31</text></g><g class="ctx"><title>from 5 Oct: est. $11 (Antigravity $11)</title><rect x="119.6" y="274.9" width="26.9" height="1.1" fill="var(--antigravity)"/><text x="133.0" y="265.9" text-anchor="middle" class="num halo">$11</text><text x="133.0" y="298.0" text-anchor="middle">5 Oct</text></g><g class="ctx"><title>from 12 Oct: est. $66 (Antigravity $66)</title><rect x="162.9" y="269.7" width="26.9" height="6.3" fill="var(--antigravity)"/><text x="176.3" y="260.7" text-anchor="middle" class="num halo">$66</text></g><g class="ctx"><title>from 19 Oct: est. $114 (Antigravity $114)</title><rect x="206.2" y="265.1" width="26.9" height="10.9" fill="var(--antigravity)"/><text x="219.7" y="256.1" text-anchor="middle" class="num halo">$114</text><text x="219.7" y="298.0" text-anchor="middle">19 Oct</text></g><g class="ctx"><title>from 26 Oct: est. $19 (Antigravity $19)</title><rect x="249.6" y="274.2" width="26.9" height="1.8" fill="var(--antigravity)"/><text x="263.0" y="265.2" text-anchor="middle" class="num halo">$19</text></g><g class="ctx"><title>from 2 Nov: est. $43 (Antigravity $43)</title><rect x="292.9" y="271.9" width="26.9" height="4.1" fill="var(--antigravity)"/><text x="306.3" y="262.9" text-anchor="middle" class="num halo">$43</text><text x="306.3" y="298.0" text-anchor="middle">2 Nov</text></g><g class="ctx"><title>from 9 Nov: est. $784 (Antigravity $784)</title><rect x="336.2" y="200.9" width="26.9" height="75.1" fill="var(--antigravity)"/><text x="349.7" y="191.9" text-anchor="middle" class="num halo">$784</text></g><g class="ctx"><title>from 16 Nov: est. $1,127 (Antigravity $1,127)</title><rect x="379.6" y="168.0" width="26.9" height="108.0" fill="var(--antigravity)"/><text x="393.0" y="159.0" text-anchor="middle" class="num halo">$1,127</text><text x="393.0" y="298.0" text-anchor="middle">16 Nov</text></g><g class="ctx"><title>from 23 Nov: est. $2,171 (Antigravity $2,171)</title><rect x="422.9" y="67.9" width="26.9" height="208.1" fill="var(--antigravity)"/><text x="436.3" y="58.9" text-anchor="middle" class="num halo">$2,171</text></g><g class="ctx"><title>from 30 Nov: est. $1,041 (Antigravity $1,041)</title><rect x="466.2" y="176.2" width="26.9" height="99.8" fill="var(--antigravity)"/><text x="479.7" y="298.0" text-anchor="middle">30 Nov</text></g><g class="ctx"><title>from 7 Dec: est. $1,156 (Antigravity $1,156)</title><rect x="509.6" y="165.2" width="26.9" height="110.8" fill="var(--antigravity)"/><text x="523.0" y="156.2" text-anchor="middle" class="num halo">$1,156</text></g><g><title>from 14 Dec: est. $856 (Antigravity $856)</title><rect x="552.9" y="194.0" width="26.9" height="82.0" fill="var(--antigravity)"/><text x="566.3" y="185.0" text-anchor="middle" class="num halo">$856</text><text x="566.3" y="298.0" text-anchor="middle">14 Dec</text></g></svg></div><div class="plot narrow"><svg class="spend-narrow" viewBox="0 0 360 288" role="img" aria-labelledby="spend-n-title spend-n-desc"><title id="spend-n-title">Estimated API cost by week</title><desc id="spend-n-desc">from 28 Sep: est. $31; from 5 Oct: est. $11; from 12 Oct: est. $66; from 19 Oct: est. $114; from 26 Oct: est. $19; from 2 Nov: est. $43; from 9 Nov: est. $784; from 16 Nov: est. $1,127; from 23 Nov: est. $2,171; from 30 Nov: est. $1,041; from 7 Dec: est. $1,156; from 14 Dec: est. $856</desc><path d="M57 250.0L356 250.0" class="grid"/><text x="49.0" y="254.5" text-anchor="end">$0</text><path d="M57 198.0L356 198.0" class="grid"/><text x="49.0" y="202.5" text-anchor="end">$600</text><path d="M57 146.0L356 146.0" class="grid"/><text x="49.0" y="150.5" text-anchor="end">$1,200</text><path d="M57 94.0L356 94.0" class="grid"/><text x="49.0" y="98.5" text-anchor="end">$1,800</text><path d="M57 42.0L356 42.0" class="grid"/><text x="49.0" y="46.5" text-anchor="end">$2,400</text><g class="ctx"><title>from 28 Sep: est. $31 (Antigravity $31)</title><rect x="61.6" y="247.3" width="15.0" height="2.7" fill="var(--antigravity)"/><text x="69.1" y="238.3" text-anchor="middle" class="num halo">$31</text></g><g class="ctx"><title>from 5 Oct: est. $11 (Antigravity $11)</title><rect x="85.9" y="249.0" width="15.0" height="1.0" fill="var(--antigravity)"/></g><g class="ctx"><title>from 12 Oct: est. $66 (Antigravity $66)</title><rect x="110.1" y="244.3" width="15.0" height="5.7" fill="var(--antigravity)"/><text x="117.6" y="272.0" text-anchor="middle">12 Oct</text></g><g class="ctx"><title>from 19 Oct: est. $114 (Antigravity $114)</title><rect x="134.4" y="240.1" width="15.0" height="9.9" fill="var(--antigravity)"/><text x="141.9" y="231.1" text-anchor="middle" class="num halo">$114</text></g><g class="ctx"><title>from 26 Oct: est. $19 (Antigravity $19)</title><rect x="158.6" y="248.4" width="15.0" height="1.6" fill="var(--antigravity)"/></g><g class="ctx"><title>from 2 Nov: est. $43 (Antigravity $43)</title><rect x="182.9" y="246.3" width="15.0" height="3.7" fill="var(--antigravity)"/><text x="190.4" y="237.3" text-anchor="middle" class="num halo">$43</text><text x="190.4" y="272.0" text-anchor="middle">2 Nov</text></g><g class="ctx"><title>from 9 Nov: est. $784 (Antigravity $784)</title><rect x="207.1" y="182.1" width="15.0" height="67.9" fill="var(--antigravity)"/><text x="214.6" y="173.1" text-anchor="middle" class="num halo">$784</text></g><g class="ctx"><title>from 16 Nov: est. $1,127 (Antigravity $1,127)</title><rect x="231.4" y="152.3" width="15.0" height="97.7" fill="var(--antigravity)"/></g><g class="ctx"><title>from 23 Nov: est. $2,171 (Antigravity $2,171)</title><rect x="255.6" y="61.8" width="15.0" height="188.2" fill="var(--antigravity)"/><text x="263.1" y="52.8" text-anchor="middle" class="num halo">$2,171</text><text x="263.1" y="272.0" text-anchor="middle">23 Nov</text></g><g class="ctx"><title>from 30 Nov: est. $1,041 (Antigravity $1,041)</title><rect x="279.9" y="159.8" width="15.0" height="90.2" fill="var(--antigravity)"/></g><g class="ctx"><title>from 7 Dec: est. $1,156 (Antigravity $1,156)</title><rect x="304.1" y="149.8" width="15.0" height="100.2" fill="var(--antigravity)"/><text x="311.6" y="140.8" text-anchor="middle" class="num halo">$1,156</text></g><g><title>from 14 Dec: est. $856 (Antigravity $856)</title><rect x="328.4" y="175.9" width="15.0" height="74.1" fill="var(--antigravity)"/><text x="335.9" y="166.9" text-anchor="middle" class="num halo">$856</text><text x="335.9" y="272.0" text-anchor="middle">14 Dec</text></g></svg></div><p class="note">Each column covers one calendar week from the date shown. The last column is this window; the eleven weeks before it are drawn lighter for scale.</p><details class="spend-counts"><summary>Exact weekly figures, last 12 weeks</summary><div class="table-wrap" tabindex="0" role="region" aria-label="Exact weekly figures, last 12 weeks"><table class="ledger quiet"><thead><tr><th scope="col">Week</th><th scope="col"><span class="tool" data-tool="antigravity">Antigravity</span></th></tr></thead><tbody><tr><th scope="row">from 28 Sep</th><td>$31</td></tr><tr><th scope="row">from 5 Oct</th><td>$11</td></tr><tr><th scope="row">from 12 Oct</th><td>$66</td></tr><tr><th scope="row">from 19 Oct</th><td>$114</td></tr><tr><th scope="row">from 26 Oct</th><td>$19</td></tr><tr><th scope="row">from 2 Nov</th><td>$43</td></tr><tr><th scope="row">from 9 Nov</th><td>$784*</td></tr><tr><th scope="row">from 16 Nov</th><td>$1,127*</td></tr><tr><th scope="row">from 23 Nov</th><td>$2,171</td></tr><tr><th scope="row">from 30 Nov</th><td>$1,041</td></tr><tr><th scope="row">from 7 Dec</th><td>$1,156</td></tr><tr><th scope="row">from 14 Dec</th><td>$856*</td></tr></tbody></table></div><p class="note">* leaves out 65 requests whose model has no price.</p></details><p class="note">94% of input tokens were cache reads, priced at the cheaper cache rate.</p></section>
+<section id="models" aria-labelledby="models-title"><h2 id="models-title">Task mix by model</h2><p class="note">Each cell is the share of that model's requests spent on a task kind, and every bar is drawn on the same 0 to 100% scale. Models run from most to fewest requests, task kinds from most to least common. A subagent counts under its parent's task.</p><div class="table-wrap mix-wrap" style="--kinds:9" tabindex="0" role="region" aria-label="Task mix table"><table class="mix"><thead><tr><th scope="col" class="mix-model">Model</th><th scope="col" class="mix-req" data-sort="req" aria-sort="descending"><span class="sort">Requests</span></th><th scope="col" data-sort="0"><span class="sort">Coding</span><small>95% overall</small></th><th scope="col" data-sort="1"><span class="sort">Debugging</span><small>1% overall</small></th><th scope="col" data-sort="2"><span class="sort">Other</span><small>0% overall</small></th><th scope="col" data-sort="3"><span class="sort">Research</span><small>0% overall</small></th><th scope="col" data-sort="4"><span class="sort">Writing</span><small>0% overall</small></th><th scope="col" data-sort="5"><span class="sort">Review</span><small>0% overall</small></th><th scope="col" data-sort="6"><span class="sort">Data analysis</span><small>0% overall</small></th><th scope="col" data-sort="7"><span class="sort">Ops config</span><small>0% overall</small></th><th scope="col" data-sort="8"><span class="sort">Unlabelled</span><small>4% overall</small></th></tr></thead><tbody><tr data-provider="google"><th scope="row" title="Google"><i class="mark" aria-hidden="true"></i>gemini-4-neon</th><td class="mix-req" data-v="7987"><span class="n">7,987</span><span class="bar" aria-hidden="true"><i style="width:100.00%"></i></span></td><td data-v="92.0621" title="7,353 of 7,987 requests, coding"><span class="n">92.1%</span><span class="bar" aria-hidden="true"><i style="width:92.06%"></i></span></td><td data-v="0.2629" title="21 of 7,987 requests, debugging"><span class="n">0.3%</span><span class="bar" aria-hidden="true"><i style="width:0.26%"></i></span></td><td data-v="0.2880" title="23 of 7,987 requests, other"><span class="n">0.3%</span><span class="bar" aria-hidden="true"><i style="width:0.29%"></i></span></td><td data-v="0.0000" title="0 of 7,987 requests, research"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 7,987 requests, writing"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 7,987 requests, review"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 7,987 requests, data-analysis"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 7,987 requests, ops-config"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="7.3870" title="590 of 7,987 requests, unlabelled"><span class="n">7.4%</span><span class="bar" aria-hidden="true"><i style="width:7.39%"></i></span></td></tr><tr data-provider="google"><th scope="row" title="Google"><i class="mark" aria-hidden="true"></i>gemini-4-helium</th><td class="mix-req" data-v="5081"><span class="n">5,081</span><span class="bar" aria-hidden="true"><i style="width:63.62%"></i></span></td><td data-v="98.3665" title="4,998 of 5,081 requests, coding"><span class="n">98.4%</span><span class="bar" aria-hidden="true"><i style="width:98.37%"></i></span></td><td data-v="1.6335" title="83 of 5,081 requests, debugging"><span class="n">1.6%</span><span class="bar" aria-hidden="true"><i style="width:1.63%"></i></span></td><td data-v="0.0000" title="0 of 5,081 requests, other"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 5,081 requests, research"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 5,081 requests, writing"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 5,081 requests, review"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 5,081 requests, data-analysis"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 5,081 requests, ops-config"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 5,081 requests, unlabelled"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td></tr><tr data-provider="google"><th scope="row" title="Google"><i class="mark" aria-hidden="true"></i>gemini-4-hydrogen</th><td class="mix-req" data-v="995"><span class="n">995</span><span class="bar" aria-hidden="true"><i style="width:12.46%"></i></span></td><td data-v="100.0000" title="995 of 995 requests, coding"><span class="n">100.0%</span><span class="bar" aria-hidden="true"><i style="width:100.00%"></i></span></td><td data-v="0.0000" title="0 of 995 requests, debugging"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 995 requests, other"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 995 requests, research"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 995 requests, writing"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 995 requests, review"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 995 requests, data-analysis"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 995 requests, ops-config"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 995 requests, unlabelled"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td></tr><tr data-provider="google"><th scope="row" title="Google"><i class="mark" aria-hidden="true"></i>gemini-pro-orchestrator-neon</th><td class="mix-req" data-v="46"><span class="n">46</span><span class="bar" aria-hidden="true"><i style="width:0.58%"></i></span></td><td data-v="100.0000" title="46 of 46 requests, coding"><span class="n">100.0%</span><span class="bar" aria-hidden="true"><i style="width:100.00%"></i></span></td><td data-v="0.0000" title="0 of 46 requests, debugging"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 46 requests, other"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 46 requests, research"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 46 requests, writing"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 46 requests, review"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 46 requests, data-analysis"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 46 requests, ops-config"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 46 requests, unlabelled"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td></tr><tr data-provider="google"><th scope="row" title="Google"><i class="mark" aria-hidden="true"></i>gemini-flash-worker-agy</th><td class="mix-req" data-v="19"><span class="n">19</span><span class="bar" aria-hidden="true"><i style="width:0.24%"></i></span></td><td data-v="100.0000" title="19 of 19 requests, coding"><span class="n">100.0%</span><span class="bar" aria-hidden="true"><i style="width:100.00%"></i></span></td><td data-v="0.0000" title="0 of 19 requests, debugging"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 19 requests, other"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 19 requests, research"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 19 requests, writing"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 19 requests, review"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 19 requests, data-analysis"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 19 requests, ops-config"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 19 requests, unlabelled"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td></tr></tbody></table></div><details class="model-counts"><summary>Exact request counts by task kind</summary><div class="table-wrap" tabindex="0" role="region" aria-label="Exact request counts by task kind"><table class="ledger matrix"><thead><tr><th scope="col">Model</th><th scope="col">coding</th><th scope="col">debugging</th><th scope="col">other</th><th scope="col">research</th><th scope="col">writing</th><th scope="col">review</th><th scope="col">data-analysis</th><th scope="col">ops-config</th><th scope="col">unlabelled</th><th scope="col">Total</th></tr></thead><tbody><tr><th scope="row">gemini-4-neon</th><td title="7,353 requests, coding">7,353</td><td title="21 requests, debugging">21</td><td title="23 requests, other">23</td><td title="0 requests, research"><span class="zero">0</span></td><td title="0 requests, writing"><span class="zero">0</span></td><td title="0 requests, review"><span class="zero">0</span></td><td title="0 requests, data-analysis"><span class="zero">0</span></td><td title="0 requests, ops-config"><span class="zero">0</span></td><td title="590 requests, unlabelled">590</td><td>7,987</td></tr><tr><th scope="row">gemini-4-helium</th><td title="4,998 requests, coding">4,998</td><td title="83 requests, debugging">83</td><td title="0 requests, other"><span class="zero">0</span></td><td title="0 requests, research"><span class="zero">0</span></td><td title="0 requests, writing"><span class="zero">0</span></td><td title="0 requests, review"><span class="zero">0</span></td><td title="0 requests, data-analysis"><span class="zero">0</span></td><td title="0 requests, ops-config"><span class="zero">0</span></td><td title="0 requests, unlabelled"><span class="zero">0</span></td><td>5,081</td></tr><tr><th scope="row">gemini-4-hydrogen</th><td title="995 requests, coding">995</td><td title="0 requests, debugging"><span class="zero">0</span></td><td title="0 requests, other"><span class="zero">0</span></td><td title="0 requests, research"><span class="zero">0</span></td><td title="0 requests, writing"><span class="zero">0</span></td><td title="0 requests, review"><span class="zero">0</span></td><td title="0 requests, data-analysis"><span class="zero">0</span></td><td title="0 requests, ops-config"><span class="zero">0</span></td><td title="0 requests, unlabelled"><span class="zero">0</span></td><td>995</td></tr><tr><th scope="row">gemini-pro-orchestrator-neon</th><td title="46 requests, coding">46</td><td title="0 requests, debugging"><span class="zero">0</span></td><td title="0 requests, other"><span class="zero">0</span></td><td title="0 requests, research"><span class="zero">0</span></td><td title="0 requests, writing"><span class="zero">0</span></td><td title="0 requests, review"><span class="zero">0</span></td><td title="0 requests, data-analysis"><span class="zero">0</span></td><td title="0 requests, ops-config"><span class="zero">0</span></td><td title="0 requests, unlabelled"><span class="zero">0</span></td><td>46</td></tr><tr><th scope="row">gemini-flash-worker-agy</th><td title="19 requests, coding">19</td><td title="0 requests, debugging"><span class="zero">0</span></td><td title="0 requests, other"><span class="zero">0</span></td><td title="0 requests, research"><span class="zero">0</span></td><td title="0 requests, writing"><span class="zero">0</span></td><td title="0 requests, review"><span class="zero">0</span></td><td title="0 requests, data-analysis"><span class="zero">0</span></td><td title="0 requests, ops-config"><span class="zero">0</span></td><td title="0 requests, unlabelled"><span class="zero">0</span></td><td>19</td></tr><tr class="total"><th scope="row">Total</th><td>13,411</td><td>104</td><td>23</td><td>0</td><td>0</td><td>0</td><td>0</td><td>0</td><td>590</td><td>14,128</td></tr></tbody></table></div></details></section>
+<section id="agents" aria-labelledby="agents-title"><h2 id="agents-title">Work handed to subagents</h2><p class="note">A subagent is a helper session that the main agent starts for one part of a task and that reports back when done. The share is subagent tokens over all tokens, counting uncached input and output.</p><p class="lead-figure"><b>15%</b> of tokens, last week, went through subagent sessions in Antigravity.</p><figure class="chart-fig toggled handoff"><input type="radio" class="sr" name="handoff" id="handoff-tool" checked><input type="radio" class="sr" name="handoff" id="handoff-month"><figcaption><div class="toggle"><label for="handoff-tool">By tool, last week</label><label for="handoff-month">By month, all time</label></div></figcaption><div class="panel"><p>Subagent share of tokens, and sessions that started at least one subagent out of all top-level sessions.</p><div class="bar-list"><div class="bars bars-head" aria-hidden="true"><span>Tool</span><span></span><span>Share</span><span>Sessions</span></div><div class="bars"><span class="row-label"><span class="tool" data-tool="antigravity">Antigravity</span></span><div class="bar-slot"><div class="rail" role="img" aria-label="15%" title="15%"><i data-tool="antigravity" style="width:14.9%"></i></div></div><b>15%</b><small>14 of 309</small></div></div></div><div class="panel"><p>Subagent share of tokens in each of the last twelve months. This view covers all time and does not follow the window selected above.</p><div class="bar-list"><div class="bars bars-3 bars-head" aria-hidden="true"><span>Month</span><span></span><span>Share</span></div><div class="bars bars-3"><span class="row-label">Sep</span><div class="bar-slot"><div class="rail" role="img" aria-label="1%" title="1%"><i style="width:0.8%"></i></div></div><b>1%</b></div><div class="bars bars-3"><span class="row-label">Oct</span><div class="bar-slot"><div class="rail" role="img" aria-label="52%" title="52%"><i style="width:52.3%"></i></div></div><b>52%</b></div><div class="bars bars-3"><span class="row-label">Nov</span><div class="bar-slot"><div class="rail" role="img" aria-label="75%" title="75%"><i style="width:74.9%"></i></div></div><b>75%</b></div><div class="bars bars-3"><span class="row-label">Dec, so far</span><div class="bar-slot"><div class="rail" role="img" aria-label="40%" title="40%"><i style="width:39.8%"></i></div></div><b>40%</b></div></div></div></figure></section>
+<section id="projects" aria-labelledby="projects-title"><h2 id="projects-title">Cost by project</h2><p class="note">Bar length is estimated API cost, and each coloured segment is the part of that cost from one tool.</p><div class="bar-list projects-list"><div class="bars bars-head" aria-hidden="true"><span>Project</span><span></span><span>Est. cost</span><span>Tokens</span></div><div class="bars"><span class="row-label">project I</span><div class="bar-slot"><div class="rail" style="width:100.0%" role="img" aria-label="Estimated cost: Antigravity $292 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $292 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:292.0000"></i></div></div><b>$292</b><b class="muted-num" title="734,673,820 tokens · 35 sessions">735M</b></div><div class="bars"><span class="row-label">project B</span><div class="bar-slot"><div class="rail" style="width:80.5%" role="img" aria-label="Estimated cost: Antigravity $235 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $235 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:235.0000"></i></div></div><b>$235</b><b class="muted-num" title="681,085,939 tokens · 170 sessions">681M</b></div><div class="bars"><span class="row-label"><a href="https://github.com/EinsteinToolkit/AsterX" rel="noopener">AsterX</a></span><div class="bar-slot"><div class="rail" style="width:52.7%" role="img" aria-label="Estimated cost: Antigravity $154 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $154 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:154.0000"></i></div></div><b>$154</b><b class="muted-num" title="325,716,827 tokens · 116 sessions">326M</b></div><div class="bars"><span class="row-label">project J</span><div class="bar-slot"><div class="rail" style="width:21.2%" role="img" aria-label="Estimated cost: Antigravity $62 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $62 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:62.0000"></i></div></div><b>$62</b><b class="muted-num" title="198,246,471 tokens · 10 sessions">198M</b></div><div class="bars"><span class="row-label">project D</span><div class="bar-slot"><div class="rail" style="width:15.4%" role="img" aria-label="Estimated cost: Antigravity $45 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $45 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:45.0000"></i></div></div><b>$45*</b><b class="muted-num" title="113,969,564 tokens · 10 sessions">114M</b></div><div class="bars"><span class="row-label">project O</span><div class="bar-slot"><div class="rail" style="width:8.6%" role="img" aria-label="Estimated cost: Antigravity $25 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $25 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:25.0000"></i></div></div><b>$25</b><b class="muted-num" title="51,890,746 tokens · 28 sessions">52M</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/design" rel="noopener">design</a></span><div class="bar-slot"><div class="rail" style="width:7.9%" role="img" aria-label="Estimated cost: Antigravity $23 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $23 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:23.0000"></i></div></div><b>$23</b><b class="muted-num" title="53,790,347 tokens · 10 sessions">54M</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/t3code" rel="noopener">t3code</a></span><div class="bar-slot"><div class="rail" style="width:5.1%" role="img" aria-label="Estimated cost: Antigravity $15 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $15 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:15.0000"></i></div></div><b>$15</b><b class="muted-num" title="34,458,373 tokens · 6 sessions">34M</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/aweSOM" rel="noopener">aweSOM</a></span><div class="bar-slot"><div class="rail" style="width:2.5%" role="img" aria-label="Estimated cost: Antigravity $4 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $4 · Share of requests: Antigravity 100%"><i data-tool="antigravity" style="flex:4.0000"></i></div></div><b>$4</b><b class="muted-num" title="9,425,957 tokens · 1 session">9M</b></div><div class="bars"><span class="row-label">project 102</span><div class="bar-slot"><div class="rail" style="width:0.0%" role="img" aria-label="Estimated cost: Antigravity $0 · Share of requests: Antigravity 100%" title="Estimated cost: Antigravity $0 · Share of requests: Antigravity 100%"></div></div><b>$0</b><b class="muted-num" title="42,459 tokens · 1 session">42K</b></div></div><p class="note">Token counts include cached tokens. Linked projects are public on GitHub. Other project names are pseudonyms shared across this export. Hover a bar for each tool's cost and its share of requests. * leaves out requests whose model has no price.</p></section>
+<section id="limits" aria-labelledby="limits-title"><h2 id="limits-title">How often a window ran out</h2><p class="note">Closed plan windows only, by how full each got before it reset. A bar needs at least five windows; windows that were never opened and model pools are left out.</p><figure class="chart-fig limits"><p class="empty">No tool has 5 closed limit windows in this window yet, which is too few to chart.</p></figure></section>
 </main>
 <footer>
-<p>De-identified export. Generated Wed 16 Dec 2026, 09:20. Window: 1 week. Costs are estimates at API list prices, rounded to the nearest dollar.</p>
+<p>De-identified export with nothing finer than weekly totals, in whole weeks to 20 Dec 2026. Window: 1 week. Costs are estimates at API list prices, rounded to the nearest dollar.</p>
 </footer>
 <script>
-// Readout and keyboard movement for the activity map. The page is complete
-// without this script: every cell carries its figures in aria-label and title.
+// Enhancements only. Every figure, table and link on the page works without
+// this script: it keeps your place when you switch window or tool, sorts the
+// task-mix table by a column, and remembers a light or dark choice.
 (function () {
   "use strict";
-  var map = document.getElementById("map");
-  var out = document.getElementById("readout");
-  if (!map || !out) return;
-  var idle = out.getAttribute("data-idle") || "";
+  var root = document.documentElement;
 
-  function cellOf(el) {
-    while (el && el !== map) {
-      if (el.tagName === "TD" && el.hasAttribute("data-readout")) return el;
-      el = el.parentNode;
+  // Theme button. Without a stored choice, public pages open dark and the
+  // local dashboard follows the system setting.
+  var themeBtn = document.querySelector("[data-theme-toggle]");
+  function theme() {
+    var pinned = root.getAttribute("data-theme");
+    if (pinned) return pinned;
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  if (themeBtn) {
+    var labelTheme = function () {
+      themeBtn.textContent = theme() === "dark" ? "Light theme" : "Dark theme";
+    };
+    themeBtn.hidden = false;
+    labelTheme();
+    themeBtn.addEventListener("click", function () {
+      var next = theme() === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try {
+        localStorage.setItem("usage-theme", next);
+      } catch (e) {}
+      labelTheme();
+    });
+  }
+
+  // Window and tool links load another document. Remember which section was
+  // in view and how far down the viewport it sat, then put the same section
+  // of the next page in the same place. Pages differ in height, so the
+  // section is the anchor, not the pixel offset.
+  var KEY = "usage-scroll";
+  try {
+    var saved = JSON.parse(sessionStorage.getItem(KEY) || "null");
+    sessionStorage.removeItem(KEY);
+    if (saved && Date.now() - saved.at < 15000) {
+      var target = document.getElementById(saved.id);
+      if (target) {
+        if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+        var top = target.getBoundingClientRect().top + window.scrollY - saved.offset;
+        window.scrollTo({ left: 0, top: Math.max(0, top), behavior: "instant" });
+      }
     }
-    return null;
-  }
-  function isCell(el) {
-    return el && el.tagName === "TD" && el.hasAttribute("data-readout");
-  }
-  function show(e) {
-    var c = cellOf(e.target);
-    if (c) out.textContent = c.getAttribute("data-readout");
-  }
-  function clear() {
-    out.textContent = idle;
-  }
-  map.addEventListener("pointerover", show);
-  map.addEventListener("focusin", show);
-  map.addEventListener("click", show);
-  map.addEventListener("mouseleave", clear);
-  map.addEventListener("focusout", function (e) {
-    if (!e.relatedTarget || !map.contains(e.relatedTarget)) clear();
+  } catch (e) {}
+  document.addEventListener("click", function (e) {
+    var link = e.target.closest ? e.target.closest(".controls a") : null;
+    if (!link || window.scrollY < 8) return;
+    var sections = document.querySelectorAll("main > section[id]");
+    var anchor = null;
+    var line = window.innerHeight * 0.4;
+    for (var i = 0; i < sections.length; i++) {
+      if (sections[i].getBoundingClientRect().top <= line) anchor = sections[i];
+    }
+    if (!anchor) return;
+    try {
+      sessionStorage.setItem(
+        KEY,
+        JSON.stringify({
+          id: anchor.id,
+          offset: anchor.getBoundingClientRect().top,
+          at: Date.now(),
+        })
+      );
+    } catch (e2) {}
   });
 
-  // Arrow keys move between heatmap cells; Home and End jump within the row.
-  map.addEventListener("keydown", function (e) {
-    var c = cellOf(e.target);
-    if (!c) return;
-    var row = c.parentNode;
-    var col = c.cellIndex;
-    var next = null;
-    switch (e.key) {
-      case "ArrowLeft":
-        next = row.cells[col - 1];
-        break;
-      case "ArrowRight":
-        next = row.cells[col + 1];
-        break;
-      case "ArrowUp":
-        next = row.previousElementSibling && row.previousElementSibling.cells[col];
-        break;
-      case "ArrowDown":
-        next = row.nextElementSibling && row.nextElementSibling.cells[col];
-        break;
-      case "Home":
-        next = row.cells[1];
-        break;
-      case "End":
-        next = row.cells[row.cells.length - 2];
-        break;
-      default:
-        return;
-    }
-    if (isCell(next)) {
-      e.preventDefault();
-      next.focus();
-    }
-  });
+  // Task mix: sort the models by any column. Resting the pointer on a header,
+  // focusing it, or pressing it sorts by that column, largest first. The
+  // table is already sorted by requests, so it reads correctly untouched.
+  var table = document.querySelector("table.mix");
+  if (table && table.tBodies.length) {
+    var body = table.tBodies[0];
+    var heads = table.querySelectorAll("th[data-sort]");
+    var status = document.createElement("p");
+    status.className = "sr";
+    status.setAttribute("aria-live", "polite");
+    table.parentNode.parentNode.insertBefore(status, table.parentNode.nextSibling);
+    var value = function (row, col) {
+      return parseFloat(row.cells[col].getAttribute("data-v")) || 0;
+    };
+    var sortBy = function (th) {
+      if (th.getAttribute("aria-sort")) return;
+      var col = th.cellIndex;
+      var rows = Array.prototype.slice.call(body.rows);
+      rows.sort(function (a, b) {
+        return value(b, col) - value(a, col) || value(b, 1) - value(a, 1);
+      });
+      rows.forEach(function (row) {
+        body.appendChild(row);
+        for (var c = 1; c < row.cells.length; c++) {
+          row.cells[c].classList.toggle("sorted", c === col && col !== 1);
+        }
+      });
+      for (var h = 0; h < heads.length; h++) heads[h].removeAttribute("aria-sort");
+      th.setAttribute("aria-sort", "descending");
+      status.textContent = "Models sorted by " + th.getAttribute("data-name") + ".";
+    };
+    Array.prototype.forEach.call(heads, function (th) {
+      var label = th.querySelector(".sort");
+      var name = label.textContent;
+      th.setAttribute("data-name", name);
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "sort";
+      button.textContent = name;
+      button.title = "Sort models by " + name;
+      label.parentNode.replaceChild(button, label);
+      var dwell = null;
+      button.addEventListener("click", function () {
+        sortBy(th);
+      });
+      button.addEventListener("focus", function () {
+        sortBy(th);
+      });
+      // A short dwell, so crossing the header row on the way to a cell does
+      // not reshuffle the table.
+      th.addEventListener("pointerenter", function (e) {
+        if (e.pointerType !== "mouse") return;
+        dwell = setTimeout(function () {
+          sortBy(th);
+        }, 220);
+      });
+      th.addEventListener("pointerleave", function () {
+        clearTimeout(dwell);
+      });
+    });
+  }
 })();
 </script>
 </body>

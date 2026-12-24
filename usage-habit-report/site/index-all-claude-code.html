@@ -1,55 +1,77 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="dark light">
 <meta name="referrer" content="no-referrer">
-<meta name="description" content="AI coding tool usage habits: hourly activity, API-rate spend, model task mix, and subagent share.">
+<meta name="description" content="AI coding tool usage: API-rate cost by week and month, task mix by model, subagent share, and cost by project.">
 <title>Usage habits</title>
+<script>try{var t=localStorage.getItem('usage-theme');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)}catch(e){}</script>
 <style>
 /* Tokens live in docs/design.md; change the note first, then this file.
    Offline stylesheet: zero external requests or resource links. */
 
 :root {
-  color-scheme: light;
-  --paper: #fbfcff;
-  --ink: #13213a;
-  --muted: #52617a;
-  --line: #d7dfeb;
-  --wash: #edf1f8;
-  --claude-code: #b63c23;
-  --codex: #2857d4;
-  --antigravity: #007766;
-  --accent: #3545af;
-  --h1: #dbe5fb;
-  --h2: #aabff4;
-  --h3: #708fe9;
-  --h4: #435ec9;
-  --h5: #212c82;
+  /* Theme: the system setting by default; `data-theme` on <html> pins one
+     (public pages ship with "dark", and the theme button stores a choice). */
+  color-scheme: light dark;
+  --paper: light-dark(#f7f9fb, #0d1922);
+  --ink: light-dark(#14222e, #eef3f6);
+  --muted: light-dark(#4f6172, #90a8ba);
+  --line: light-dark(#d5dde5, #294052);
+  --wash: light-dark(#e9eef3, #152532);
+  /* Tool hues step in lightness as well as hue, so they hold apart in
+     greyscale and under colour-vision deficiency. */
+  --claude-code: light-dark(#9a3114, #dd5c3a);
+  --codex: light-dark(#3169dc, #7aa2f7);
+  --antigravity: light-dark(#18a087, #74dcc2);
+  /* All tools together: a neutral, never one of the three hues. */
+  --all: light-dark(#2c3945, #e9eef3);
+  --accent: var(--all);
+  /* Sequential steps of the neutral, for how full a limit window got. */
+  --h1: color-mix(in oklab, var(--all) 14%, var(--paper));
+  --h2: color-mix(in oklab, var(--all) 34%, var(--paper));
+  --h3: color-mix(in oklab, var(--all) 58%, var(--paper));
+  --h4: color-mix(in oklab, var(--all) 80%, var(--paper));
+  --h5: var(--all);
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
   --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    color-scheme: dark;
-    --paper: #101725;
-    --ink: #f0f4ff;
-    --muted: #b0bed6;
-    --line: #344359;
-    --wash: #1d293d;
-    --claude-code: #ff957a;
-    --codex: #8fb3ff;
-    --antigravity: #59d8be;
-    --accent: #abbaff;
-    --h1: #2f4469;
-    --h2: #4163a3;
-    --h3: #5c86e8;
-    --h4: #90abff;
-    --h5: #d6dfff;
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+/* Switching window or tool loads another document; keep each chart in place
+   while it does. Scroll position is restored by dashboard.js. */
+@media (prefers-reduced-motion: no-preference) {
+  @view-transition {
+    navigation: auto;
+  }
+
+  ::view-transition-group(*) {
+    animation-duration: 0.18s;
   }
 }
+
+.mast { view-transition-name: mast; }
+.title-block { view-transition-name: title; }
+.controls { view-transition-name: controls; }
+.metrics { view-transition-name: metrics; }
+#activity { view-transition-name: activity; }
+#totals { view-transition-name: totals; }
+#spend { view-transition-name: spend; }
+#models { view-transition-name: models; }
+#agents { view-transition-name: agents; }
+#projects { view-transition-name: projects; }
+#sessions { view-transition-name: sessions; }
+#cache { view-transition-name: cache; }
+#limits { view-transition-name: limits; }
 
 *,
 *::before,
@@ -145,7 +167,8 @@ a {
 
 a:hover,
 summary:hover {
-  color: var(--accent);
+  color: var(--ink);
+  text-decoration-thickness: 2px;
 }
 
 :focus-visible,
@@ -184,12 +207,24 @@ summary:hover {
 }
 
 .tool[data-tool] {
-  color: var(--tone);
+  color: var(--ink);
   font-weight: 560;
+  white-space: nowrap;
 }
 
-.accent {
-  color: var(--tone, var(--accent));
+.tool[data-tool]::before {
+  content: "";
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 6px;
+  background: var(--tone);
+}
+
+h2.accent {
+  border-left: 6px solid var(--tone, var(--all));
+  padding-left: 12px;
 }
 
 /* Masthead, title, and segmented navigation */
@@ -230,6 +265,38 @@ summary:hover {
   width: 36px;
   height: 24px;
   flex: none;
+  fill: var(--all);
+}
+
+.back {
+  margin-left: 14px;
+  padding-left: 14px;
+  border-left: 1px solid var(--line);
+  font-weight: 500;
+  font-size: 14px;
+  color: var(--muted);
+}
+
+.mast nav {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.theme-btn {
+  font: 550 14px var(--sans);
+  color: var(--muted);
+  background: none;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 7px 12px;
+  cursor: pointer;
+}
+
+.theme-btn:hover {
+  color: var(--ink);
+  border-color: var(--muted);
 }
 
 .title-block {
@@ -254,6 +321,24 @@ summary:hover {
 .controls {
   gap: 12px 24px;
   margin-top: 20px;
+}
+
+/* The window and tool switches stay in reach while reading, so a section can
+   be compared across windows without scrolling back to the top. Phones keep
+   them in the page flow: two rows of 44px targets would cover too much. */
+@media (min-width: 741px) and (min-height: 560px) {
+  html { scroll-padding-top: 76px; }
+  .controls {
+    position: sticky;
+    top: 0;
+    z-index: 5;
+    /* A little wider than the measure, so nothing scrolling underneath
+       shows at its edges. */
+    padding: 10px 12px;
+    margin: 10px -12px 0;
+    background: var(--paper);
+    box-shadow: 0 1px 0 var(--line);
+  }
 }
 
 .group {
@@ -306,6 +391,10 @@ summary:hover {
   color: var(--paper);
 }
 
+.provenance {
+  max-width: 62ch;
+}
+
 /* Sections and layout rhythm */
 section,
 footer {
@@ -343,8 +432,81 @@ section > .note {
 }
 
 .metrics {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr);
   margin: 28px 0 20px;
+  align-items: start;
+}
+
+.metrics small + b + small {
+  margin-top: 4px;
+  max-width: 30ch;
+}
+
+.metrics b a {
+  text-decoration-thickness: 2px;
+  text-underline-offset: 6px;
+}
+
+.m-cost {
+  display: flex;
+  gap: 12px 28px;
+  align-items: flex-end;
+  flex-wrap: wrap;
+}
+
+.spark {
+  flex: 0 1 208px;
+  min-width: 150px;
+}
+
+.spark svg {
+  color: var(--tone, var(--all));
+  overflow: visible;
+}
+
+.spark figcaption {
+  font-size: 12.5px;
+  color: var(--muted);
+  margin-top: 2px;
+  line-height: 1.35;
+}
+
+.sp-rest,
+.sp-own {
+  fill: none;
+  stroke: currentColor;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.sp-rest {
+  stroke-width: 1.5;
+  stroke-opacity: 0.45;
+}
+
+.sp-own {
+  stroke-width: 2.5;
+}
+
+.sp-area {
+  fill: currentColor;
+  fill-opacity: 0.12;
+}
+
+.sp-dot {
+  fill: currentColor;
+}
+
+.lead-figure {
+  margin-top: 16px;
+  font-size: 16px;
+  color: var(--ink);
+}
+
+.lead-figure b {
+  font: 650 28px/1 var(--sans);
+  letter-spacing: -0.03em;
+  margin-right: 4px;
 }
 
 .hero {
@@ -382,7 +544,7 @@ section > .note {
   font-size: clamp(54px, 6vw, 84px);
   line-height: 1.02;
   letter-spacing: -0.035em;
-  color: var(--accent);
+  color: var(--ink);
 }
 
 .hero-foot {
@@ -451,221 +613,6 @@ section > .note {
   color: var(--ink);
 }
 
-/* Activity heatmap table with integrated hourly + weekday cadence bars */
-.activity {
-  margin-top: 20px;
-  --bar: var(--accent);
-}
-
-.activity[data-tool] {
-  --bar: var(--ramp);
-  --h1: color-mix(in srgb, var(--ramp) 18%, var(--paper));
-  --h2: color-mix(in srgb, var(--ramp) 36%, var(--paper));
-  --h3: color-mix(in srgb, var(--ramp) 56%, var(--paper));
-  --h4: color-mix(in srgb, var(--ramp) 76%, var(--paper));
-  --h5: color-mix(in srgb, var(--ramp) 94%, var(--paper));
-}
-
-.map-wrap {
-  width: 100%;
-  overflow-x: auto;
-}
-
-table.map {
-  width: 100%;
-  border-collapse: separate;
-  border-spacing: 4px;
-  table-layout: fixed;
-  font: 13px var(--mono);
-  color: var(--muted);
-}
-
-table.map th,
-table.map td {
-  border: 0;
-  padding: 0;
-  background: transparent;
-}
-
-table.map col.col-day {
-  width: 42px;
-}
-
-table.map col.col-total {
-  width: 12%;
-}
-
-table.map tr.hour-bars th.hour-bar {
-  height: 68px;
-  vertical-align: bottom;
-}
-
-table.map .hbar {
-  display: flex;
-  align-items: flex-end;
-  height: 68px;
-  padding: 0 12%;
-}
-
-table.map .hbar i {
-  display: block;
-  width: 100%;
-  background: var(--bar);
-  border-radius: 3px;
-  min-height: 2px;
-}
-
-table.map .hbar i.zero {
-  min-height: 0;
-  height: 0;
-}
-
-table.map tr.hour-ticks th {
-  font: 12px var(--mono);
-  color: var(--muted);
-  text-align: center;
-  padding: 2px 0 4px;
-  font-weight: 400;
-}
-
-table.map tr.hour-ticks th.h-total {
-  padding-left: 10px;
-  text-align: left;
-}
-
-table.map tbody th {
-  font: 13px var(--mono);
-  color: var(--muted);
-  text-align: left;
-  font-weight: 400;
-  padding-right: 4px;
-}
-
-table.map tbody tr:hover {
-  background: transparent;
-}
-
-table.map td.c {
-  height: clamp(24px, 2.3vw, 34px);
-  border-radius: 5px;
-  background: var(--wash);
-  cursor: crosshair;
-}
-
-table.map td.c[data-level="1"] {
-  background: var(--h1);
-}
-
-table.map td.c[data-level="2"] {
-  background: var(--h2);
-}
-
-table.map td.c[data-level="3"] {
-  background: var(--h3);
-}
-
-table.map td.c[data-level="4"] {
-  background: var(--h4);
-}
-
-table.map td.c[data-level="5"] {
-  background: var(--h5);
-}
-
-table.map td.c:hover,
-table.map td.c:focus-visible {
-  outline: 2px solid var(--ink);
-  outline-offset: 1px;
-}
-
-table.map td.day-bar {
-  padding-left: 10px;
-  vertical-align: middle;
-}
-
-table.map .dbar {
-  display: flex;
-  align-items: center;
-  width: 100%;
-}
-
-table.map .dbar i {
-  display: block;
-  height: 14px;
-  background: var(--bar);
-  border-radius: 3px;
-  min-width: 2px;
-}
-
-table.map .dbar i.zero {
-  min-width: 0;
-  width: 0;
-}
-
-.map-foot {
-  margin-top: 14px;
-  padding: 12px 16px;
-  background: var(--wash);
-  border-radius: 8px;
-}
-
-.readout {
-  margin: 0;
-  font: 13px var(--mono);
-  color: var(--ink);
-}
-
-.legend {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin: 0;
-  font-size: 13px;
-  color: var(--muted);
-}
-
-.legend-name {
-  margin-right: 4px;
-}
-
-.legend i.c {
-  display: inline-block;
-  width: 18px;
-  height: 14px;
-  border-radius: 3px;
-  vertical-align: -2px;
-  background: var(--wash);
-}
-
-.legend i.c[data-level="1"] {
-  background: var(--h1);
-}
-
-.legend i.c[data-level="2"] {
-  background: var(--h2);
-}
-
-.legend i.c[data-level="3"] {
-  background: var(--h3);
-}
-
-.legend i.c[data-level="4"] {
-  background: var(--h4);
-}
-
-.legend i.c[data-level="5"] {
-  background: var(--h5);
-}
-
-.legend .step {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  margin-left: 8px;
-  font-family: var(--mono);
-  font-size: 12px;
-}
-
 /* SVG charts */
 svg {
   display: block;
@@ -702,92 +649,192 @@ svg .halo {
   stroke-linejoin: round;
 }
 
+/* A projected figure, not a cost yet. */
+svg .num.proj {
+  fill: var(--muted);
+  font-style: italic;
+}
+
 .plot {
   margin: 20px 0 12px;
 }
 
-.narrow {
+/* The cost chart is drawn once per band of viewport widths, so its text stays
+   near the size of the page's other small text: narrow up to 500px, small up
+   to 740px, medium up to 1000px, wide above. */
+.plot.medium,
+.plot.small,
+.plot.narrow {
   display: none;
 }
 
-.spend-narrow text {
+svg.spend-narrow text {
   font-size: 12px;
 }
 
-.spend-narrow .num {
-  font-size: 11.5px;
+/* Task mix by model: one aligned share matrix */
+.mix-wrap {
+  margin-top: 20px;
 }
 
-/* Model task-mix radar gallery */
-.gallery {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 24px;
-  margin-top: 24px;
+table.mix {
+  width: 100%;
+  /* Model and request columns, then 86px for each task kind. */
+  min-width: calc(312px + var(--kinds, 7) * 86px);
+  border-collapse: collapse;
+  table-layout: fixed;
+  font: 13px/1.3 var(--mono);
 }
 
-.model-radar {
-  background: linear-gradient(
-    color-mix(in srgb, var(--tone, var(--muted)) 6%, var(--paper)),
-    var(--paper)
-  );
-  border-top: 3px solid var(--tone, var(--muted));
-  padding: 18px 14px 10px;
+table.mix th,
+table.mix td {
+  padding: 9px 8px 10px;
+  text-align: left;
+  vertical-align: bottom;
+  border-bottom: 1px solid var(--wash);
 }
 
-.model-radar h3 {
-  font: 600 16px/1.25 var(--mono);
+table.mix thead th {
+  font: 550 13px/1.25 var(--sans);
   color: var(--ink);
-  letter-spacing: -0.02em;
-  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+  vertical-align: bottom;
 }
 
-.model-radar figcaption p {
-  margin-top: 4px;
-  font-size: 13px;
+table.mix thead small {
+  display: block;
+  font: 400 12px var(--mono);
+  color: var(--muted);
+  margin-top: 2px;
+}
+
+table.mix .mix-model {
+  width: 196px;
+}
+
+table.mix th.mix-req,
+table.mix td.mix-req {
+  width: 116px;
+  padding-right: 20px;
+}
+
+table.mix tbody th {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--paper);
+  font: 550 13px/1.3 var(--mono);
+  color: var(--ink);
+  overflow-wrap: anywhere;
+  padding-left: 12px;
+}
+
+table.mix thead .mix-model {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--paper);
+  padding-left: 12px;
+}
+
+/* Provider hue as a thin marker at the start of the row. */
+table.mix .mark {
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 4px;
+  border-radius: 2px;
+  background: var(--tone, var(--muted));
+}
+
+table.mix .n {
+  display: block;
+  color: var(--ink);
+  margin-bottom: 4px;
+}
+
+table.mix .zero {
   color: var(--muted);
 }
 
-.model-radar figcaption strong {
-  color: var(--tone, var(--ink));
+table.mix .bar {
+  display: block;
+  height: 8px;
+  background: var(--wash);
+  border-radius: 2px;
+  overflow: hidden;
 }
 
-.model-radar svg {
-  margin-top: 8px;
+table.mix .bar i {
+  display: block;
+  height: 100%;
+  background: var(--all);
+  min-width: 1px;
 }
 
-.model-radar svg text {
-  font: 13px var(--sans);
-  fill: var(--muted);
+/* None draws nothing: a sliver would read as a little. */
+table.mix .bar i[style="width:0.00%"] {
+  min-width: 0;
 }
 
-.model-radar svg text.num {
-  fill: var(--ink);
-  font-weight: 650;
+table.mix td.mix-req .bar i {
+  background: var(--muted);
 }
 
-.model-radar svg text.radar-share {
-  font: 12px var(--mono);
-  fill: var(--muted);
+table.mix [aria-sort] {
+  box-shadow: inset 0 -2px 0 var(--ink);
 }
 
-.model-radar .radar-ring,
-.model-radar .radar-axis {
-  stroke: var(--line);
-  stroke-width: 1;
-  fill: none;
+table.mix button.sort {
+  font: inherit;
+  color: inherit;
+  background: none;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  text-align: left;
+  cursor: pointer;
+  text-decoration: underline dotted var(--muted);
+  text-underline-offset: 4px;
 }
 
-.model-radar .radar-area {
-  fill: currentColor;
-  fill-opacity: 0.22;
-  stroke: currentColor;
-  stroke-width: 2.5;
-  stroke-linejoin: round;
+table.mix [aria-sort] button.sort {
+  text-decoration: none;
 }
 
-.model-radar .radar-point {
-  fill: currentColor;
+table.mix td.sorted .bar i {
+  background: var(--ink);
+}
+
+.mix-all:not(:checked) ~ .mix-wrap tbody tr:nth-child(n + 13) {
+  display: none;
+}
+
+.mix-all-btn {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  cursor: pointer;
+  font-weight: 560;
+  font-size: 14px;
+  color: var(--ink);
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+
+.mix-all-btn .less-label,
+.mix-all:checked ~ .mix-all-btn .more-label {
+  display: none;
+}
+
+.mix-all:checked ~ .mix-all-btn .less-label {
+  display: inline;
+}
+
+.mix-all:focus-visible ~ .mix-all-btn {
+  outline: 3px solid var(--accent);
+  outline-offset: 3px;
 }
 
 /* Disclosures */
@@ -805,16 +852,6 @@ summary {
   padding: 14px 0;
   list-style-position: outside;
   margin-left: 16px;
-}
-
-details > .gallery {
-  margin-top: 8px;
-  padding-bottom: 12px;
-}
-
-.mobile-radars-toggle,
-.mobile-radars-btn {
-  display: none;
 }
 
 /* Proportional horizontal bars (subagents, projects, limits) */
@@ -857,6 +894,59 @@ details > .gallery {
 
 .limits .bars {
   grid-template-columns: 128px 1fr 112px 58px;
+}
+
+.bar-group {
+  font: 550 13px var(--sans);
+  letter-spacing: 0;
+  color: var(--muted);
+  padding: 18px 0 2px;
+}
+
+.bar-group + .bars {
+  border-top: 0;
+}
+
+.bars.bars-axis {
+  padding: 2px 0 0;
+  border-top: 0;
+}
+
+.bars .axis {
+  position: relative;
+  display: block;
+  height: 22px;
+  font: 12px var(--mono);
+  color: var(--muted);
+  border-top: 1px solid var(--line);
+}
+
+.axis i {
+  position: absolute;
+  top: 4px;
+  font-style: normal;
+  transform: translateX(-50%);
+}
+
+.axis i:nth-child(1) { left: 0; transform: none; }
+.axis i:nth-child(2) { left: 25%; }
+.axis i:nth-child(3) { left: 50%; }
+.axis i:nth-child(4) { left: 75%; }
+.axis i:nth-child(5) { left: 100%; transform: translateX(-100%); }
+
+.axis-name {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Context columns recede; their dates and values stay readable. */
+svg .ctx rect,
+svg .ctx path {
+  opacity: 0.38;
+}
+
+svg .ctx text {
+  fill: var(--muted);
 }
 
 .bars.bars-head {
@@ -994,11 +1084,19 @@ details > .gallery {
 }
 
 /* Tables and ledgers */
+/* Wide tables scroll sideways inside their frame. The edge shadows show only
+   where more columns are hidden, and fade out at either end of the scroll. */
 .table-wrap {
   max-width: 100%;
   overflow-x: auto;
   position: relative;
   margin-top: 12px;
+  --cue: color-mix(in oklab, var(--ink) 26%, transparent);
+  background:
+    linear-gradient(to right, var(--paper) 40%, transparent) left / 44px 100% no-repeat local,
+    linear-gradient(to left, var(--paper) 40%, transparent) right / 44px 100% no-repeat local,
+    linear-gradient(to right, var(--cue), transparent) left / 14px 100% no-repeat scroll,
+    linear-gradient(to left, var(--cue), transparent) right / 14px 100% no-repeat scroll;
 }
 
 table.ledger {
@@ -1054,7 +1152,7 @@ table.ledger tbody th {
 }
 
 table.ledger tbody tr:hover {
-  background: var(--wash);
+  background: color-mix(in oklab, var(--wash) 60%, transparent);
 }
 
 table.ledger tr.total th,
@@ -1068,7 +1166,7 @@ table.ledger tfoot td {
 }
 
 table.ledger .zero {
-  color: var(--line);
+  color: var(--muted);
 }
 
 table.ledger td.title {
@@ -1085,36 +1183,6 @@ table.ledger td.bar {
 
 table.ledger.quiet {
   font-size: 13px;
-}
-
-table.ledger.matrix td i.c {
-  display: inline-block;
-  width: 10px;
-  height: 10px;
-  border-radius: 2px;
-  margin-right: 6px;
-  vertical-align: -1px;
-  background: var(--wash);
-}
-
-table.ledger.matrix td i.c[data-level="1"] {
-  background: var(--h1);
-}
-
-table.ledger.matrix td i.c[data-level="2"] {
-  background: var(--h2);
-}
-
-table.ledger.matrix td i.c[data-level="3"] {
-  background: var(--h3);
-}
-
-table.ledger.matrix td i.c[data-level="4"] {
-  background: var(--h4);
-}
-
-table.ledger.matrix td i.c[data-level="5"] {
-  background: var(--h5);
 }
 
 /* Legacy stepped units (used in private cache table and unit helpers) */
@@ -1149,7 +1217,7 @@ table.ledger.matrix td i.c[data-level="5"] {
 /* Subscription value page components */
 .facts {
   padding: 14px 18px;
-  border-left: 3px solid var(--accent);
+  border-left: 3px solid var(--muted);
   background: var(--wash);
   border-radius: 0 8px 8px 0;
   margin: 16px 0 24px;
@@ -1262,6 +1330,7 @@ table.ledger.matrix td i.c[data-level="5"] {
 
 .stage > :only-child {
   grid-column: 1 / -1;
+  max-width: 680px;
 }
 
 .stage .chart-fig {
@@ -1366,6 +1435,39 @@ table.ledger.matrix td i.c[data-level="5"] {
   fill: var(--paper);
 }
 
+svg text.dr-label {
+  font: 550 12px var(--sans);
+  fill: var(--tone, var(--ink));
+}
+
+svg text.dr-label.ref {
+  fill: var(--muted);
+}
+
+.dr-lead {
+  stroke: var(--muted);
+  stroke-width: 1;
+  fill: none;
+}
+
+.mult-fig {
+  max-width: 640px;
+}
+
+.mult-bars rect {
+  fill: currentColor;
+}
+
+.mult-bars rect.partial {
+  fill-opacity: 0.45;
+}
+
+.mult-bars .par {
+  stroke: var(--ink);
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
 .mw-range {
   stroke: currentColor;
   stroke-width: 6;
@@ -1431,10 +1533,6 @@ footer p {
 
 /* Responsive breakpoints */
 @media (max-width: 1000px) {
-  .gallery {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .metrics > div + div,
   .hero > div + div {
     padding-left: 16px;
@@ -1443,10 +1541,6 @@ footer p {
   .stage {
     grid-template-columns: 100%;
     gap: 28px;
-  }
-
-  table.map {
-    border-spacing: 2px;
   }
 
   .buy {
@@ -1461,18 +1555,17 @@ footer p {
     font-size: 20px;
   }
 
-  .wide {
+  /* One chart to a row: keep its text the size it has side by side. */
+  .stage > * {
+    max-width: 680px;
+  }
+
+  .plot.wide {
     display: none;
   }
 
-  .narrow {
+  .plot.medium {
     display: block;
-  }
-}
-
-@media (max-width: 1000px) and (min-width: 741px) {
-  table.map tr.hour-ticks th:not([data-major]):not(.h-total):not(.corner) {
-    font-size: 0;
   }
 }
 
@@ -1504,10 +1597,77 @@ footer p {
     display: none;
   }
 
+  /* Touch targets: every control is at least 44px tall. */
   .seg a,
   .toggle label {
     font-size: 13px;
-    padding: 6px 9px;
+    padding: 6px 10px;
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+  }
+
+  .theme-btn,
+  summary {
+    min-height: 44px;
+  }
+
+  summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: 0;
+  }
+
+  summary::before {
+    content: "";
+    border: 5px solid transparent;
+    border-left: 7px solid currentColor;
+    border-right: 0;
+  }
+
+  details[open] > summary::before {
+    transform: rotate(90deg);
+  }
+
+  .bars .row-label a,
+  .back,
+  .metrics b a,
+  table.mix button.sort,
+  footer a {
+    display: inline-flex;
+    align-items: center;
+    min-height: 44px;
+  }
+
+  table.mix button.sort {
+    min-width: 44px;
+  }
+
+  .back {
+    margin-left: 10px;
+    padding-left: 10px;
+  }
+
+  .metrics {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .metrics .m-cost {
+    grid-column: 1 / -1;
+  }
+
+  table.mix .mix-model {
+    width: 132px;
+  }
+
+  table.mix {
+    min-width: calc(248px + var(--kinds, 7) * 86px);
+  }
+
+  .bars-axis .axis-name {
+    grid-row: 3;
+    grid-column: 1 / -1;
   }
 
   .metrics,
@@ -1541,132 +1701,9 @@ footer p {
     padding-top: 22px;
   }
 
-  .gallery,
   .notes {
     grid-template-columns: 100%;
     gap: 16px;
-  }
-
-  .gallery-featured .model-radar:nth-child(n + 4) {
-    display: none;
-  }
-
-  .mobile-radars-toggle:checked ~ .gallery-featured .model-radar:nth-child(n + 4) {
-    display: block;
-  }
-
-  .mobile-radars-toggle {
-    display: block;
-  }
-
-  .mobile-radars-btn {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
-    font-weight: 560;
-    font-size: 14px;
-    color: var(--ink);
-    padding: 14px 0;
-    margin-top: 16px;
-    border-top: 1px solid var(--line);
-  }
-
-  .mobile-radars-btn::before {
-    content: "";
-    width: 0;
-    height: 0;
-    border-top: 4.5px solid transparent;
-    border-bottom: 4.5px solid transparent;
-    border-left: 7px solid currentColor;
-    margin-left: 2px;
-    flex-shrink: 0;
-  }
-
-  .mobile-radars-toggle:checked ~ .mobile-radars-btn::before {
-    border-left: 4.5px solid transparent;
-    border-right: 4.5px solid transparent;
-    border-top: 7px solid currentColor;
-    border-bottom: 0;
-    margin-left: 0;
-  }
-
-  .mobile-radars-btn + details {
-    margin-top: 0;
-  }
-
-  .mobile-radars-btn .less-label {
-    display: none;
-  }
-
-  .mobile-radars-toggle:checked ~ .mobile-radars-btn .more-label {
-    display: none;
-  }
-
-  .mobile-radars-toggle:checked ~ .mobile-radars-btn .less-label {
-    display: inline;
-  }
-
-  .mobile-radars-toggle:focus-visible ~ .mobile-radars-btn {
-    outline: 3px solid var(--accent);
-    outline-offset: 3px;
-  }
-
-  table.map {
-    border-spacing: 2px;
-  }
-
-  table.map col.col-day {
-    width: 28px;
-  }
-
-  table.map col.col-total {
-    width: 9%;
-  }
-
-  table.map tr.hour-bars th.hour-bar,
-  table.map .hbar {
-    height: 44px;
-  }
-
-  table.map tr.hour-ticks th {
-    font-size: 0;
-    overflow: visible;
-  }
-
-  table.map tr.hour-ticks th[data-mobile-tick] {
-    font-size: 10px;
-  }
-
-  table.map tr.hour-ticks th.h-total {
-    font-size: 0;
-    padding-left: 2px;
-  }
-
-  table.map tbody th {
-    font-size: 10px;
-  }
-
-  table.map td.c {
-    border-radius: 2px;
-    height: 15px;
-  }
-
-  table.map td.day-bar {
-    padding-left: 3px;
-  }
-
-  table.map .dbar i {
-    height: 9px;
-  }
-
-  .map-foot {
-    padding: 10px 12px;
-  }
-
-  .readout {
-    font-size: 12px;
-    min-height: 36px;
   }
 
   .bars.bars-head {
@@ -1714,16 +1751,12 @@ footer p {
     line-height: 1.35;
   }
 
-  .value-wide {
+  .plot.medium {
     display: none;
   }
 
-  .value-narrow {
+  .plot.small {
     display: block;
-  }
-
-  .stage svg.value-narrow text {
-    font-size: 12px;
   }
 
   .tools {
@@ -1847,13 +1880,43 @@ footer p {
   }
 }
 
+/* Phones: the compact drawings of the cost, drift and model charts. */
+@media (max-width: 500px) {
+  .plot.small,
+  .value-wide {
+    display: none;
+  }
+
+  .plot.narrow {
+    display: block;
+  }
+
+  .value-narrow {
+    display: block;
+  }
+
+  .stage svg.value-narrow text {
+    font-size: 12px;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   * {
     transition: none !important;
+    animation: none !important;
+    scroll-behavior: auto !important;
   }
 }
 
 @media print {
+  /* Paper is light whatever the page was showing: the dark theme's pale
+     text would print on white and all but vanish. */
+  :root,
+  :root[data-theme] {
+    color-scheme: light !important;
+  }
+
+  .controls { position: static; box-shadow: none; }
   body {
     width: 100%;
     print-color-adjust: exact;
@@ -1865,30 +1928,40 @@ footer p {
     display: none;
   }
 
-  .stage,
-  .gallery {
+  .stage {
     break-inside: auto;
   }
 
   figure,
   .buy,
-  table.map,
   .plot,
   tr {
     break-inside: avoid;
   }
 
-  .table-wrap,
-  .map-wrap {
+  .table-wrap {
     overflow: visible;
+    background: none;
   }
 
-  .narrow,
+  .mix-all ~ .mix-wrap tbody tr:nth-child(n + 13) {
+    display: table-row;
+  }
+
+  .theme-btn,
+  .back,
+  .mix-all-btn {
+    display: none;
+  }
+
+  .plot.medium,
+  .plot.small,
+  .plot.narrow,
   .value-narrow {
     display: none;
   }
 
-  .wide,
+  .plot.wide,
   .value-wide {
     display: block;
   }
@@ -1896,88 +1969,151 @@ footer p {
 </style>
 </head>
 <body>
-<header class="flex mast"><div class="brand"><svg viewBox="0 0 40 28" role="img" aria-label="AI usage report"><rect x="0" y="19" width="5" height="8" rx="1.5" fill="var(--h1)"/><rect x="7" y="11" width="5" height="16" rx="1.5" fill="var(--h2)"/><rect x="14" y="3" width="5" height="24" rx="1.5" fill="var(--h3)"/><rect x="21" y="13" width="5" height="14" rx="1.5" fill="var(--h4)"/><rect x="28" y="6" width="5" height="21" rx="1.5" fill="var(--h5)"/><rect x="35" y="17" width="5" height="10" rx="1.5" fill="var(--h1)"/></svg><span>AI usage report</span></div><nav aria-label="Page"><div class="seg"><a href="index-all-claude-code.html" aria-current="page">Usage habits</a><a href="value.html">Subscription value</a></div></nav></header>
+<header class="flex mast"><div class="brand"><svg viewBox="0 0 40 28" aria-hidden="true"><rect x="0" y="19" width="5" height="8" rx="1.5" opacity=".35"/><rect x="7" y="11" width="5" height="16" rx="1.5" opacity=".55"/><rect x="14" y="3" width="5" height="24" rx="1.5"/><rect x="21" y="13" width="5" height="14" rx="1.5" opacity=".7"/><rect x="28" y="6" width="5" height="21" rx="1.5" opacity=".85"/><rect x="35" y="17" width="5" height="10" rx="1.5" opacity=".35"/></svg><span>AI usage report</span><a class="back" href="../">Back to Projects</a></div><nav aria-label="Page"><div class="seg"><a href="index-all-claude-code.html" aria-current="page">Usage habits</a><a href="value.html">Subscription value</a></div><button type="button" class="theme-btn" data-theme-toggle hidden>Light theme</button></nav></header>
 <main>
-<div class="flex title-block"><div><h1>Usage habits</h1><p class="provenance">11,987 sessions and 369,462 requests since 27 May 2026.</p></div>
-<div class="meta-right">All time to Wed 16 Dec 2026, 09:20, local time UTC-05:00.</div></div>
-<nav class="controls" aria-label="Window and tool"><div class="group"><span class="group-name">Window</span><div class="seg"><a href="index-1w-claude-code.html">1 week</a><a href="index-claude-code.html">4 weeks</a><a href="index-12w-claude-code.html">12 weeks</a><a href="index-all-claude-code.html" aria-current="page">All time</a></div></div><div class="group"><span class="group-name">Tool</span><div class="seg"><a href="index-all.html">All</a><a class="tool" data-tool="claude-code" href="index-all-claude-code.html" aria-current="page">Claude Code</a><a class="tool" data-tool="codex" href="index-all-codex.html">Codex</a><a class="tool" data-tool="antigravity" href="index-all-antigravity.html">Antigravity</a></div></div></nav><div class="metrics"><div><small>Est. API cost</small><b>$10,671</b></div><div><small>Requests</small><b>187,317</b></div><div><small>Subagent token share</small><b>86%</b></div><div><small>Cache hit rate</small><b>97%</b></div></div><section id="spend" aria-labelledby="spend-title"><h2 id="spend-title">Estimated API cost</h2><p class="note">Usage at API list prices. Subscription charges are separate. Figures round independently to the nearest dollar.</p><div class="plot wide"><svg viewBox="0 0 1184 346" role="img" aria-labelledby="spend-w-title spend-w-desc"><title id="spend-w-title">Estimated API cost by month</title><desc id="spend-w-desc">Oct 2026: est. $2,318; Nov 2026: est. $4,344; Dec 2026: est. $4,009, on pace for $8,076</desc><path d="M68 308.0L1180 308.0" class="grid"/><text x="60" y="312.5" text-anchor="end">$0</text><path d="M68 239.0L1180 239.0" class="grid"/><text x="60" y="243.5" text-anchor="end">$2,500</text><path d="M68 170.0L1180 170.0" class="grid"/><text x="60" y="174.5" text-anchor="end">$5,000</text><path d="M68 101.0L1180 101.0" class="grid"/><text x="60" y="105.5" text-anchor="end">$7,500</text><path d="M68 32.0L1180 32.0" class="grid"/><text x="60" y="36.5" text-anchor="end">$10,000</text><g><title>Oct 2026: est. $2,318 (Claude Code $2,318)</title><rect x="178.0" y="244.0" width="148.0" height="64.0" fill="var(--claude-code)"/><text x="252.0" y="235.0" text-anchor="middle" class="num halo">$2,318</text><text x="252.0" y="330.0" text-anchor="middle">Oct</text></g><g><title>Nov 2026: est. $4,344 (Claude Code $4,344)</title><rect x="546.0" y="188.1" width="148.0" height="119.9" fill="var(--claude-code)"/><text x="620.0" y="179.1" text-anchor="middle" class="num halo">$4,344</text><text x="620.0" y="330.0" text-anchor="middle">Nov</text></g><g><title>Dec 2026: est. $4,009 (Claude Code $4,009), on pace for $8,076</title><rect x="914.0" y="197.4" width="148.0" height="110.6" fill="var(--claude-code)"/><path d="M914.0 197.4V85.1h148.0V197.4" stroke="currentColor" stroke-width="2" stroke-dasharray="5 4" fill="none"/><text x="988.0" y="76.1" text-anchor="middle" class="num halo">$8,076</text><text x="988.0" y="189.4" text-anchor="middle" class="num halo">$4,009</text><text x="988.0" y="330.0" text-anchor="middle">Dec</text></g></svg></div><div class="plot narrow"><svg class="spend-narrow" viewBox="0 0 440 278" role="img" aria-labelledby="spend-n-title spend-n-desc"><title id="spend-n-title">Estimated API cost by month</title><desc id="spend-n-desc">Oct 2026: est. $2,318; Nov 2026: est. $4,344; Dec 2026: est. $4,009, on pace for $8,076</desc><path d="M68 240.0L436 240.0" class="grid"/><text x="60" y="244.5" text-anchor="end">$0</text><path d="M68 188.0L436 188.0" class="grid"/><text x="60" y="192.5" text-anchor="end">$2,500</text><path d="M68 136.0L436 136.0" class="grid"/><text x="60" y="140.5" text-anchor="end">$5,000</text><path d="M68 84.0L436 84.0" class="grid"/><text x="60" y="88.5" text-anchor="end">$7,500</text><path d="M68 32.0L436 32.0" class="grid"/><text x="60" y="36.5" text-anchor="end">$10,000</text><g><title>Oct 2026: est. $2,318 (Claude Code $2,318)</title><rect x="100.0" y="191.8" width="56.0" height="48.2" fill="var(--claude-code)"/><text x="128.0" y="182.8" text-anchor="middle" class="num halo">$2,318</text><text x="128.0" y="262.0" text-anchor="middle">Oct</text></g><g><title>Nov 2026: est. $4,344 (Claude Code $4,344)</title><rect x="220.0" y="149.6" width="56.0" height="90.4" fill="var(--claude-code)"/><text x="248.0" y="140.6" text-anchor="middle" class="num halo">$4,344</text><text x="248.0" y="262.0" text-anchor="middle">Nov</text></g><g><title>Dec 2026: est. $4,009 (Claude Code $4,009), on pace for $8,076</title><rect x="340.0" y="156.6" width="56.0" height="83.4" fill="var(--claude-code)"/><path d="M340.0 156.6V72.0h56.0V156.6" stroke="currentColor" stroke-width="2" stroke-dasharray="5 4" fill="none"/><text x="368.0" y="63.0" text-anchor="middle" class="num halo">$8,076</text><text x="368.0" y="262.0" text-anchor="middle">Dec</text></g></svg></div><p class="note">The dashed outline projects the current month at each tool's pace so far.</p><details class="spend-counts"><summary>Exact monthly figures</summary><div class="table-wrap"><table class="ledger quiet"><thead><tr><th scope="col">Month</th><th scope="col"><span class="tool" data-tool="claude-code">Claude Code</span></th></tr></thead><tbody><tr><th scope="row">Oct 2026</th><td>$2,318</td></tr><tr><th scope="row">Nov 2026</th><td>$4,344</td></tr><tr><th scope="row">Dec 2026</th><td>$4,009</td></tr><tr class="total"><th scope="row">Total</th><td>$10,671</td></tr></tbody></table></div></details><p class="note">97% of input tokens were cache reads, priced at the cheaper cache rate.</p></section>
-<section id="models" aria-labelledby="models-title"><h2 id="models-title">Task mix by model</h2><p class="note">Up to six most requested models appear first. Each outer ring marks that model's largest task share; subagents inherit their parent's task.</p><input type="checkbox" class="sr mobile-radars-toggle" id="radars-more-m"><div class="gallery gallery-featured"><figure class="model-radar" data-provider="anthropic"><figcaption><h3>claude-opus-5-5</h3><p>116,319 requests &middot; <strong>coding 35.9%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-0-title radar-0-desc"><title id="radar-0-title">claude-opus-5-5 task mix</title><desc id="radar-0-desc">Share of this model's requests. The outer ring is the largest topic, 35.9%. research: 5,320 requests, 4.6%; coding: 41,790 requests, 35.9%; debugging: 6,176 requests, 5.3%; writing: 2,625 requests, 2.3%; review: 16,578 requests, 14.3%; data-analysis: 8,678 requests, 7.5%; ops-config: 19,218 requests, 16.5%; other: 15,934 requests, 13.7%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,130.80 242.23,79.77 193.01,142.00 183.91,145.91 180.00,176.91 167.08,154.92 139.53,142.00 156.27,118.27"/><circle class="radar-point" cx="180.00" cy="130.80" r="3"><title>research: 5,320 requests (4.6%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">4.6%</text><circle class="radar-point" cx="242.23" cy="79.77" r="3"><title>coding: 41,790 requests (35.9%)</title></circle><text class="num" x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">35.9%</text><circle class="radar-point" cx="193.01" cy="142.00" r="3"><title>debugging: 6,176 requests (5.3%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">5.3%</text><circle class="radar-point" cx="183.91" cy="145.91" r="3"><title>writing: 2,625 requests (2.3%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">2.3%</text><circle class="radar-point" cx="180.00" cy="176.91" r="3"><title>review: 16,578 requests (14.3%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">14.3%</text><circle class="radar-point" cx="167.08" cy="154.92" r="3"><title>data-analysis: 8,678 requests (7.5%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">7.5%</text><circle class="radar-point" cx="139.53" cy="142.00" r="3"><title>ops-config: 19,218 requests (16.5%)</title></circle><text x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">16.5%</text><circle class="radar-point" cx="156.27" cy="118.27" r="3"><title>other: 15,934 requests (13.7%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">13.7%</text></svg></figure><figure class="model-radar" data-provider="anthropic"><figcaption><h3>claude-haiku-5-5</h3><p>35,369 requests &middot; <strong>coding 42.2%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-1-title radar-1-desc"><title id="radar-1-title">claude-haiku-5-5 task mix</title><desc id="radar-1-desc">Share of this model's requests. The outer ring is the largest topic, 42.2%. research: 948 requests, 2.7%; coding: 14,939 requests, 42.2%; debugging: 1,007 requests, 2.8%; writing: 342 requests, 1.0%; review: 11,281 requests, 31.9%; data-analysis: 1,260 requests, 3.6%; ops-config: 4,064 requests, 11.5%; other: 1,528 requests, 4.3%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,136.42 242.23,79.77 185.93,142.00 181.42,143.42 180.00,208.45 174.75,147.25 156.06,142.00 173.64,135.64"/><circle class="radar-point" cx="180.00" cy="136.42" r="3"><title>research: 948 requests (2.7%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">2.7%</text><circle class="radar-point" cx="242.23" cy="79.77" r="3"><title>coding: 14,939 requests (42.2%)</title></circle><text class="num" x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">42.2%</text><circle class="radar-point" cx="185.93" cy="142.00" r="3"><title>debugging: 1,007 requests (2.8%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">2.8%</text><circle class="radar-point" cx="181.42" cy="143.42" r="3"><title>writing: 342 requests (1.0%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">1.0%</text><circle class="radar-point" cx="180.00" cy="208.45" r="3"><title>review: 11,281 requests (31.9%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">31.9%</text><circle class="radar-point" cx="174.75" cy="147.25" r="3"><title>data-analysis: 1,260 requests (3.6%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">3.6%</text><circle class="radar-point" cx="156.06" cy="142.00" r="3"><title>ops-config: 4,064 requests (11.5%)</title></circle><text x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">11.5%</text><circle class="radar-point" cx="173.64" cy="135.64" r="3"><title>other: 1,528 requests (4.3%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">4.3%</text></svg></figure><figure class="model-radar" data-provider="anthropic"><figcaption><h3>claude-sonnet-5-5</h3><p>14,430 requests &middot; <strong>coding 61.5%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-2-title radar-2-desc"><title id="radar-2-title">claude-sonnet-5-5 task mix</title><desc id="radar-2-desc">Share of this model's requests. The outer ring is the largest topic, 61.5%. research: 635 requests, 4.4%; coding: 8,872 requests, 61.5%; debugging: 409 requests, 2.8%; writing: 223 requests, 1.5%; review: 254 requests, 1.8%; data-analysis: 0 requests, 0.0%; ops-config: 3,470 requests, 24.0%; other: 567 requests, 3.9%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,135.70 242.23,79.77 184.06,142.00 181.56,143.56 180.00,144.52 180.00,142.00 145.58,142.00 176.02,138.02"/><circle class="radar-point" cx="180.00" cy="135.70" r="3"><title>research: 635 requests (4.4%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">4.4%</text><circle class="radar-point" cx="242.23" cy="79.77" r="3"><title>coding: 8,872 requests (61.5%)</title></circle><text class="num" x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">61.5%</text><circle class="radar-point" cx="184.06" cy="142.00" r="3"><title>debugging: 409 requests (2.8%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">2.8%</text><circle class="radar-point" cx="181.56" cy="143.56" r="3"><title>writing: 223 requests (1.5%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">1.5%</text><circle class="radar-point" cx="180.00" cy="144.52" r="3"><title>review: 254 requests (1.8%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">1.8%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>data-analysis: 0 requests (0.0%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="145.58" cy="142.00" r="3"><title>ops-config: 3,470 requests (24.0%)</title></circle><text x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">24.0%</text><circle class="radar-point" cx="176.02" cy="138.02" r="3"><title>other: 567 requests (3.9%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">3.9%</text></svg></figure><figure class="model-radar" data-provider="anthropic"><figcaption><h3>claude-fable-5-2</h3><p>13,536 requests &middot; <strong>coding 53.9%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-3-title radar-3-desc"><title id="radar-3-title">claude-fable-5-2 task mix</title><desc id="radar-3-desc">Share of this model's requests. The outer ring is the largest topic, 53.9%. research: 34 requests, 0.3%; coding: 7,290 requests, 53.9%; debugging: 1,387 requests, 10.2%; writing: 822 requests, 6.1%; review: 2,033 requests, 15.0%; data-analysis: 74 requests, 0.5%; ops-config: 1,378 requests, 10.2%; other: 518 requests, 3.8%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,141.59 242.23,79.77 196.74,142.00 187.02,149.02 180.00,166.54 179.37,142.63 163.37,142.00 175.58,137.58"/><circle class="radar-point" cx="180.00" cy="141.59" r="3"><title>research: 34 requests (0.3%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">0.3%</text><circle class="radar-point" cx="242.23" cy="79.77" r="3"><title>coding: 7,290 requests (53.9%)</title></circle><text class="num" x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">53.9%</text><circle class="radar-point" cx="196.74" cy="142.00" r="3"><title>debugging: 1,387 requests (10.2%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">10.2%</text><circle class="radar-point" cx="187.02" cy="149.02" r="3"><title>writing: 822 requests (6.1%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">6.1%</text><circle class="radar-point" cx="180.00" cy="166.54" r="3"><title>review: 2,033 requests (15.0%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">15.0%</text><circle class="radar-point" cx="179.37" cy="142.63" r="3"><title>data-analysis: 74 requests (0.5%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">0.5%</text><circle class="radar-point" cx="163.37" cy="142.00" r="3"><title>ops-config: 1,378 requests (10.2%)</title></circle><text x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">10.2%</text><circle class="radar-point" cx="175.58" cy="137.58" r="3"><title>other: 518 requests (3.8%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">3.8%</text></svg></figure><figure class="model-radar" data-provider="anthropic"><figcaption><h3>claude-fable-5-1</h3><p>6,975 requests &middot; <strong>coding 33.0%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-4-title radar-4-desc"><title id="radar-4-title">claude-fable-5-1 task mix</title><desc id="radar-4-desc">Share of this model's requests. The outer ring is the largest topic, 33.0%. research: 1,319 requests, 18.9%; coding: 2,299 requests, 33.0%; debugging: 433 requests, 6.2%; writing: 95 requests, 1.4%; review: 991 requests, 14.2%; data-analysis: 1,427 requests, 20.5%; ops-config: 318 requests, 4.6%; other: 93 requests, 1.3%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,91.51 242.23,79.77 196.57,142.00 182.57,144.57 180.00,179.93 141.38,180.62 167.83,142.00 177.48,139.48"/><circle class="radar-point" cx="180.00" cy="91.51" r="3"><title>research: 1,319 requests (18.9%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">18.9%</text><circle class="radar-point" cx="242.23" cy="79.77" r="3"><title>coding: 2,299 requests (33.0%)</title></circle><text class="num" x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">33.0%</text><circle class="radar-point" cx="196.57" cy="142.00" r="3"><title>debugging: 433 requests (6.2%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">6.2%</text><circle class="radar-point" cx="182.57" cy="144.57" r="3"><title>writing: 95 requests (1.4%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">1.4%</text><circle class="radar-point" cx="180.00" cy="179.93" r="3"><title>review: 991 requests (14.2%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">14.2%</text><circle class="radar-point" cx="141.38" cy="180.62" r="3"><title>data-analysis: 1,427 requests (20.5%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">20.5%</text><circle class="radar-point" cx="167.83" cy="142.00" r="3"><title>ops-config: 318 requests (4.6%)</title></circle><text x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">4.6%</text><circle class="radar-point" cx="177.48" cy="139.48" r="3"><title>other: 93 requests (1.3%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">1.3%</text></svg></figure><figure class="model-radar" data-provider="anthropic"><figcaption><h3>claude-opus-4-6</h3><p>389 requests &middot; <strong>coding 100.0%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-5-title radar-5-desc"><title id="radar-5-title">claude-opus-4-6 task mix</title><desc id="radar-5-desc">Share of this model's requests. The outer ring is the largest topic, 100.0%. research: 0 requests, 0.0%; coding: 389 requests, 100.0%; debugging: 0 requests, 0.0%; writing: 0 requests, 0.0%; review: 0 requests, 0.0%; data-analysis: 0 requests, 0.0%; ops-config: 0 requests, 0.0%; other: 0 requests, 0.0%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,142.00 242.23,79.77 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00"/><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>research: 0 requests (0.0%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="242.23" cy="79.77" r="3"><title>coding: 389 requests (100.0%)</title></circle><text class="num" x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">100.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>debugging: 0 requests (0.0%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>writing: 0 requests (0.0%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>review: 0 requests (0.0%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>data-analysis: 0 requests (0.0%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>ops-config: 0 requests (0.0%)</title></circle><text x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>other: 0 requests (0.0%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">0.0%</text></svg></figure></div><label class="mobile-radars-btn" for="radars-more-m"><span class="more-label">Show 3 more featured models</span><span class="less-label">Show fewer featured models</span></label><details class="more-radars"><summary>1 more model</summary><div class="gallery"><figure class="model-radar" data-provider="anthropic"><figcaption><h3>claude-haiku-4-5</h3><p>299 requests &middot; <strong>ops config 100.0%</strong></p></figcaption><svg viewBox="0 0 360 290" role="img" aria-labelledby="radar-6-title radar-6-desc"><title id="radar-6-title">claude-haiku-4-5 task mix</title><desc id="radar-6-desc">Share of this model's requests. The outer ring is the largest topic, 100.0%. research: 0 requests, 0.0%; coding: 0 requests, 0.0%; debugging: 0 requests, 0.0%; writing: 0 requests, 0.0%; review: 0 requests, 0.0%; data-analysis: 0 requests, 0.0%; ops-config: 299 requests, 100.0%; other: 0 requests, 0.0%.</desc><polygon class="radar-ring" points="180.00,120.00 195.56,126.44 202.00,142.00 195.56,157.56 180.00,164.00 164.44,157.56 158.00,142.00 164.44,126.44"/><polygon class="radar-ring" points="180.00,98.00 211.11,110.89 224.00,142.00 211.11,173.11 180.00,186.00 148.89,173.11 136.00,142.00 148.89,110.89"/><polygon class="radar-ring" points="180.00,76.00 226.67,95.33 246.00,142.00 226.67,188.67 180.00,208.00 133.33,188.67 114.00,142.00 133.33,95.33"/><polygon class="radar-ring" points="180.00,54.00 242.23,79.77 268.00,142.00 242.23,204.23 180.00,230.00 117.77,204.23 92.00,142.00 117.77,79.77"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="54.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="79.77"/><line class="radar-axis" x1="180" y1="142" x2="268.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="242.23" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="180.00" y2="230.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="204.23"/><line class="radar-axis" x1="180" y1="142" x2="92.00" y2="142.00"/><line class="radar-axis" x1="180" y1="142" x2="117.77" y2="79.77"/><polygon class="radar-area" points="180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 180.00,142.00 92.00,142.00 180.00,142.00"/><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>research: 0 requests (0.0%)</title></circle><text x="180.0" y="18.0" text-anchor="middle">Research</text><text class="radar-share" x="180.0" y="37.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>coding: 0 requests (0.0%)</title></circle><text x="281.0" y="48.0" text-anchor="middle">Coding</text><text class="radar-share" x="281.0" y="67.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>debugging: 0 requests (0.0%)</title></circle><text x="313.0" y="138.0" text-anchor="middle">Debugging</text><text class="radar-share" x="313.0" y="157.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>writing: 0 requests (0.0%)</title></circle><text x="278.0" y="228.0" text-anchor="middle">Writing</text><text class="radar-share" x="278.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>review: 0 requests (0.0%)</title></circle><text x="180.0" y="256.0" text-anchor="middle">Review</text><text class="radar-share" x="180.0" y="275.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>data-analysis: 0 requests (0.0%)</title></circle><text x="80.0" y="228.0" text-anchor="middle">Data analysis</text><text class="radar-share" x="80.0" y="247.0" text-anchor="middle">0.0%</text><circle class="radar-point" cx="92.00" cy="142.00" r="3"><title>ops-config: 299 requests (100.0%)</title></circle><text class="num" x="48.0" y="138.0" text-anchor="middle">Ops config</text><text class="radar-share" x="48.0" y="157.0" text-anchor="middle">100.0%</text><circle class="radar-point" cx="180.00" cy="142.00" r="3"><title>other: 0 requests (0.0%)</title></circle><text x="79.0" y="48.0" text-anchor="middle">Other</text><text class="radar-share" x="79.0" y="67.0" text-anchor="middle">0.0%</text></svg></figure></div></details><details class="model-counts"><summary>Exact request counts by task kind</summary><div class="table-wrap"><table class="ledger matrix"><thead><tr><th scope="col">Model</th><th scope="col">research</th><th scope="col">coding</th><th scope="col">debugging</th><th scope="col">writing</th><th scope="col">review</th><th scope="col">data-analysis</th><th scope="col">ops-config</th><th scope="col">other</th><th scope="col">Total</th></tr></thead><tbody><tr><th scope="row">claude-opus-5-5</th><td title="5,320 requests, research"><i class="c" data-level="4" aria-hidden="true"></i>5,320</td><td title="41,790 requests, coding"><i class="c" data-level="5" aria-hidden="true"></i>41,790</td><td title="6,176 requests, debugging"><i class="c" data-level="4" aria-hidden="true"></i>6,176</td><td title="2,625 requests, writing"><i class="c" data-level="4" aria-hidden="true"></i>2,625</td><td title="16,578 requests, review"><i class="c" data-level="5" aria-hidden="true"></i>16,578</td><td title="8,678 requests, data-analysis"><i class="c" data-level="5" aria-hidden="true"></i>8,678</td><td title="19,218 requests, ops-config"><i class="c" data-level="5" aria-hidden="true"></i>19,218</td><td title="15,934 requests, other"><i class="c" data-level="5" aria-hidden="true"></i>15,934</td><td>116,319</td></tr><tr><th scope="row">claude-haiku-5-5</th><td title="948 requests, research"><i class="c" data-level="3" aria-hidden="true"></i>948</td><td title="14,939 requests, coding"><i class="c" data-level="5" aria-hidden="true"></i>14,939</td><td title="1,007 requests, debugging"><i class="c" data-level="3" aria-hidden="true"></i>1,007</td><td title="342 requests, writing"><i class="c" data-level="2" aria-hidden="true"></i>342</td><td title="11,281 requests, review"><i class="c" data-level="5" aria-hidden="true"></i>11,281</td><td title="1,260 requests, data-analysis"><i class="c" data-level="3" aria-hidden="true"></i>1,260</td><td title="4,064 requests, ops-config"><i class="c" data-level="4" aria-hidden="true"></i>4,064</td><td title="1,528 requests, other"><i class="c" data-level="4" aria-hidden="true"></i>1,528</td><td>35,369</td></tr><tr><th scope="row">claude-sonnet-5-5</th><td title="635 requests, research"><i class="c" data-level="2" aria-hidden="true"></i>635</td><td title="8,872 requests, coding"><i class="c" data-level="5" aria-hidden="true"></i>8,872</td><td title="409 requests, debugging"><i class="c" data-level="2" aria-hidden="true"></i>409</td><td title="223 requests, writing"><i class="c" data-level="1" aria-hidden="true"></i>223</td><td title="254 requests, review"><i class="c" data-level="1" aria-hidden="true"></i>254</td><td title="0 requests, data-analysis"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="3,470 requests, ops-config"><i class="c" data-level="4" aria-hidden="true"></i>3,470</td><td title="567 requests, other"><i class="c" data-level="2" aria-hidden="true"></i>567</td><td>14,430</td></tr><tr><th scope="row">claude-fable-5-2</th><td title="34 requests, research"><i class="c" data-level="1" aria-hidden="true"></i>34</td><td title="7,290 requests, coding"><i class="c" data-level="5" aria-hidden="true"></i>7,290</td><td title="1,387 requests, debugging"><i class="c" data-level="3" aria-hidden="true"></i>1,387</td><td title="822 requests, writing"><i class="c" data-level="2" aria-hidden="true"></i>822</td><td title="2,033 requests, review"><i class="c" data-level="4" aria-hidden="true"></i>2,033</td><td title="74 requests, data-analysis"><i class="c" data-level="1" aria-hidden="true"></i>74</td><td title="1,378 requests, ops-config"><i class="c" data-level="3" aria-hidden="true"></i>1,378</td><td title="518 requests, other"><i class="c" data-level="2" aria-hidden="true"></i>518</td><td>13,536</td></tr><tr><th scope="row">claude-fable-5-1</th><td title="1,319 requests, research"><i class="c" data-level="3" aria-hidden="true"></i>1,319</td><td title="2,299 requests, coding"><i class="c" data-level="4" aria-hidden="true"></i>2,299</td><td title="433 requests, debugging"><i class="c" data-level="2" aria-hidden="true"></i>433</td><td title="95 requests, writing"><i class="c" data-level="1" aria-hidden="true"></i>95</td><td title="991 requests, review"><i class="c" data-level="3" aria-hidden="true"></i>991</td><td title="1,427 requests, data-analysis"><i class="c" data-level="3" aria-hidden="true"></i>1,427</td><td title="318 requests, ops-config"><i class="c" data-level="1" aria-hidden="true"></i>318</td><td title="93 requests, other"><i class="c" data-level="1" aria-hidden="true"></i>93</td><td>6,975</td></tr><tr><th scope="row">claude-opus-4-6</th><td title="0 requests, research"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="389 requests, coding"><i class="c" data-level="2" aria-hidden="true"></i>389</td><td title="0 requests, debugging"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, writing"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, review"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, data-analysis"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, ops-config"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, other"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td>389</td></tr><tr><th scope="row">claude-haiku-4-5</th><td title="0 requests, research"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, coding"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, debugging"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, writing"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, review"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="0 requests, data-analysis"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td title="299 requests, ops-config"><i class="c" data-level="1" aria-hidden="true"></i>299</td><td title="0 requests, other"><i class="c" data-level="0" aria-hidden="true"></i><span class="zero">0</span></td><td>299</td></tr><tr class="total"><th scope="row">Total</th><td>8,256</td><td>75,579</td><td>9,412</td><td>4,107</td><td>31,137</td><td>11,439</td><td>28,747</td><td>18,640</td><td>187,317</td></tr></tbody></table></div><p class="legend" aria-label="Shade scale"><span class="legend-name">Requests from</span><span class="step"><i class="c" data-level="1"></i>34</span><span class="step"><i class="c" data-level="2"></i>342</span><span class="step"><i class="c" data-level="3"></i>948</span><span class="step"><i class="c" data-level="4"></i>1,528</span><span class="step"><i class="c" data-level="5"></i>7,290</span></p></details></section>
-<section id="agents" aria-labelledby="agents-title"><h2 id="agents-title">Subagent activity</h2><p class="note">Token shares count uncached input and output.</p><figure class="chart-fig toggled handoff"><input type="radio" class="sr" name="handoff" id="handoff-tool" checked><input type="radio" class="sr" name="handoff" id="handoff-month"><figcaption><div class="toggle"><label for="handoff-tool">By tool</label><label for="handoff-month">By month</label></div></figcaption><div class="panel"><p>Share of tokens in subagent threads and sessions with subagents.</p><div class="bar-list"><div class="bars bars-head" aria-hidden="true"><span>Tool</span><span></span><span>Share</span><span>Sessions</span></div><div class="bars"><span class="row-label"><span class="tool" data-tool="claude-code">Claude Code</span></span><div class="bar-slot"><div class="rail" role="img" aria-label="86%" title="86%"><i data-tool="claude-code" style="width:86.2%"></i></div></div><b>86%</b><small>301 of 1,088</small></div></div></div><div class="panel"><p>Share of tokens in subagent threads across all recorded months.</p><div class="bar-list"><div class="bars bars-3 bars-head" aria-hidden="true"><span>Month</span><span></span><span>Share</span></div><div class="bars bars-3"><span class="row-label">Oct</span><div class="bar-slot"><div class="rail" role="img" aria-label="74%" title="74%"><i style="width:74.4%"></i></div></div><b>74%</b></div><div class="bars bars-3"><span class="row-label">Nov</span><div class="bar-slot"><div class="rail" role="img" aria-label="80%" title="80%"><i style="width:79.8%"></i></div></div><b>80%</b></div><div class="bars bars-3"><span class="row-label">Dec, so far</span><div class="bar-slot"><div class="rail" role="img" aria-label="43%" title="43%"><i style="width:42.7%"></i></div></div><b>43%</b></div></div></div></figure></section>
-<section id="projects" aria-labelledby="projects-title"><h2 id="projects-title">Cost by project</h2><p class="note">Bar length shows estimated API cost; each color shows a tool's share of requests.</p><div class="bar-list projects-list"><div class="bars bars-head" aria-hidden="true"><span>Project</span><span></span><span>Est. cost</span><span>Tokens</span></div><div class="bars"><span class="row-label"><a href="https://github.com/EinsteinToolkit/AsterX" rel="noopener">AsterX</a></span><div class="bar-slot"><div class="rail" style="width:100.0%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:81598"></i></div></div><b>$4,205</b><b class="muted-num" title="10,131,456,727 tokens · 1,550 sessions">10.1B</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/aweSOM" rel="noopener">aweSOM</a></span><div class="bar-slot"><div class="rail" style="width:47.9%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:28924"></i></div></div><b>$2,014</b><b class="muted-num" title="3,524,582,579 tokens · 503 sessions">3.5B</b></div><div class="bars"><span class="row-label">project D</span><div class="bar-slot"><div class="rail" style="width:30.0%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:17547"></i></div></div><b>$1,261</b><b class="muted-num" title="1,976,445,798 tokens · 449 sessions">2.0B</b></div><div class="bars"><span class="row-label">project C</span><div class="bar-slot"><div class="rail" style="width:22.4%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:18633"></i></div></div><b>$942</b><b class="muted-num" title="1,559,916,098 tokens · 725 sessions">1.6B</b></div><div class="bars"><span class="row-label">project I</span><div class="bar-slot"><div class="rail" style="width:12.6%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:11979"></i></div></div><b>$530</b><b class="muted-num" title="1,389,169,025 tokens · 491 sessions">1.4B</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/t3code" rel="noopener">t3code</a></span><div class="bar-slot"><div class="rail" style="width:10.0%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:9137"></i></div></div><b>$420</b><b class="muted-num" title="978,925,518 tokens · 205 sessions">979M</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/design" rel="noopener">design</a></span><div class="bar-slot"><div class="rail" style="width:9.5%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:5459"></i></div></div><b>$399</b><b class="muted-num" title="582,768,136 tokens · 195 sessions">583M</b></div><div class="bars"><span class="row-label">project F</span><div class="bar-slot"><div class="rail" style="width:6.8%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:2331"></i></div></div><b>$284</b><b class="muted-num" title="244,292,623 tokens · 91 sessions">244M</b></div><div class="bars"><span class="row-label">project L</span><div class="bar-slot"><div class="rail" style="width:3.9%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:4464"></i></div></div><b>$166</b><b class="muted-num" title="497,297,194 tokens · 72 sessions">497M</b></div><div class="bars"><span class="row-label">project N</span><div class="bar-slot"><div class="rail" style="width:3.2%" role="img" aria-label="Claude Code 100%" title="Requests: Claude Code 100%"><i data-tool="claude-code" style="flex:1499"></i></div></div><b>$136</b><b class="muted-num" title="159,043,738 tokens · 49 sessions">159M</b></div></div><p class="note">The 10 costliest of 61 projects with activity in this window. Token counts include cached tokens. Linked projects are public on GitHub. Other project names are pseudonyms shared across this export. Tool shares are percentages of requests.</p></section>
-<section id="limits" aria-labelledby="limits-title"><h2 id="limits-title">How often a window ran out</h2><p class="note">Closed plan windows only. Each bar includes at least five windows and excludes model pools.</p><figure class="chart-fig toggled limits"><input type="radio" class="sr" name="limits" id="limits-session" checked><input type="radio" class="sr" name="limits" id="limits-weekly"><figcaption><div class="toggle"><label for="limits-session">5 hr</label><label for="limits-weekly">Weekly</label></div></figcaption><div class="panel"><div class="bar-list"><div class="bars"><span class="row-label"><span class="tool" data-tool="claude-code">Claude Code</span></span><div class="bar-slot"><div class="rail" role="img" aria-label="Claude Code: 134 of 241 windows Under 25% · 73 of 241 windows 25–75% · 20 of 241 windows 75–99% · 14 of 241 windows Ran out" title="134 of 241 windows Under 25% · 73 of 241 windows 25–75% · 20 of 241 windows 75–99% · 14 of 241 windows Ran out"><i style="--tone:var(--h1);flex:134" title="Claude Code: 134 of 241 windows Under 25%"></i><i style="--tone:var(--h2);flex:73" title="Claude Code: 73 of 241 windows 25–75%"></i><i style="--tone:var(--h3);flex:20" title="Claude Code: 20 of 241 windows 75–99%"></i><i style="--tone:var(--h5);flex:14" title="Claude Code: 14 of 241 windows Ran out"></i></div></div><b>14 of 241</b><small>ran out</small></div></div></div><div class="panel"><div class="bar-list"><div class="bars"><span class="row-label"><span class="tool" data-tool="claude-code">Claude Code</span></span><div class="bar-slot"><div class="rail" role="img" aria-label="Claude Code: 0 of 8 windows Under 25% · 1 of 8 windows 25–75% · 1 of 8 windows 75–99% · 6 of 8 windows Ran out" title="0 of 8 windows Under 25% · 1 of 8 windows 25–75% · 1 of 8 windows 75–99% · 6 of 8 windows Ran out"><i style="--tone:var(--h2);flex:1" title="Claude Code: 1 of 8 windows 25–75%"></i><i style="--tone:var(--h3);flex:1" title="Claude Code: 1 of 8 windows 75–99%"></i><i style="--tone:var(--h5);flex:6" title="Claude Code: 6 of 8 windows Ran out"></i></div></div><b>6 of 8</b><small>ran out</small></div></div></div><div class="tools"><span><i class="dot" style="--tone:var(--h1)"></i>Under 25%</span><span><i class="dot" style="--tone:var(--h2)"></i>25–75%</span><span><i class="dot" style="--tone:var(--h3)"></i>75–99%</span><span><i class="dot" style="--tone:var(--h5)"></i>Ran out</span></div></figure></section>
+<div class="flex title-block"><div><h1>Usage habits</h1><p class="provenance">All time: 12,904 sessions and 396,541 requests since May 2026. The figures below cover the window selected.</p></div>
+<div class="meta-right">All time to 20 Dec 2026.</div></div>
+<nav class="controls" aria-label="Window and tool"><div class="group"><span class="group-name">Window</span><div class="seg"><a href="index-1w-claude-code.html">1 week</a><a href="index-claude-code.html">4 weeks</a><a href="index-12w-claude-code.html">12 weeks</a><a href="index-all-claude-code.html" aria-current="page">All time</a></div></div><div class="group"><span class="group-name">Tool</span><div class="seg"><a href="index-all.html">All</a><a class="tool" data-tool="claude-code" href="index-all-claude-code.html" aria-current="page">Claude Code</a><a class="tool" data-tool="codex" href="index-all-codex.html">Codex</a><a class="tool" data-tool="antigravity" href="index-all-antigravity.html">Antigravity</a></div></div></nav><div class="metrics"><div class="m-cost"><div><small>Estimated API cost, all time</small><b>$11,495</b><small>What this usage would cost at API prices.</small></div><figure class="spark" data-tool="claude-code"><svg viewBox="0 0 208 52" role="img" aria-labelledby="spark-title spark-desc"><title id="spark-title">Estimated API cost by month</title><desc id="spark-desc">Oct 2026 $2,342; Nov 2026 $4,188; Dec 2026 $4,965</desc><polygon class="sp-area" points="5.0,47.0 5.0,27.2 104.0,11.6 203.0,5.0 203.0,47.0"/><polyline class="sp-own" points="5.0,27.2 104.0,11.6 203.0,5.0"/><circle class="sp-dot" cx="203.0" cy="5.0" r="3.5"/></svg><figcaption>By month since Oct 2026</figcaption></figure></div><div><small>Requests, all time</small><b>201,964</b><small>Model calls, subagents included.</small></div></div><section id="spend" aria-labelledby="spend-title"><h2 id="spend-title">Estimated API cost</h2><p class="note">Usage at API list prices. Subscription charges are separate. Figures round independently to the nearest dollar.</p><div class="plot wide"><svg viewBox="0 0 1184 346" role="img" aria-labelledby="spend-w-title spend-w-desc"><title id="spend-w-title">Estimated API cost by month</title><desc id="spend-w-desc">Oct 2026: est. $2,342; Nov 2026: est. $4,188; Dec 2026: est. $4,965, on pace for $8,275</desc><path d="M73 308.0L1180 308.0" class="grid"/><text x="65.2" y="312.5" text-anchor="end">$0</text><path d="M73 239.0L1180 239.0" class="grid"/><text x="65.2" y="243.5" text-anchor="end">$2,500</text><path d="M73 170.0L1180 170.0" class="grid"/><text x="65.2" y="174.5" text-anchor="end">$5,000</text><path d="M73 101.0L1180 101.0" class="grid"/><text x="65.2" y="105.5" text-anchor="end">$7,500</text><path d="M73 32.0L1180 32.0" class="grid"/><text x="65.2" y="36.5" text-anchor="end">$10,000</text><g><title>Oct 2026: est. $2,342 (Claude Code $2,342)</title><rect x="182.4" y="243.4" width="148.0" height="64.6" fill="var(--claude-code)"/><text x="256.4" y="234.4" text-anchor="middle" class="num halo">$2,342</text><text x="256.4" y="330.0" text-anchor="middle">Oct</text></g><g><title>Nov 2026: est. $4,188 (Claude Code $4,188)</title><rect x="548.6" y="192.4" width="148.0" height="115.6" fill="var(--claude-code)"/><text x="622.6" y="183.4" text-anchor="middle" class="num halo">$4,188</text><text x="622.6" y="330.0" text-anchor="middle">Nov</text></g><g><title>Dec 2026: est. $4,965 (Claude Code $4,965), on pace for $8,275</title><rect x="914.9" y="171.0" width="148.0" height="137.0" fill="var(--claude-code)"/><path d="M914.9 171.0V79.6h148.0V171.0" stroke="currentColor" stroke-width="2" stroke-dasharray="5 4" fill="none"/><text x="988.9" y="70.6" text-anchor="middle" class="num halo proj">$8,275</text><text x="988.9" y="162.0" text-anchor="middle" class="num halo">$4,965</text><text x="988.9" y="330.0" text-anchor="middle">Dec</text></g></svg></div><div class="plot medium"><svg viewBox="0 0 840 334" role="img" aria-labelledby="spend-m-title spend-m-desc"><title id="spend-m-title">Estimated API cost by month</title><desc id="spend-m-desc">Oct 2026: est. $2,342; Nov 2026: est. $4,188; Dec 2026: est. $4,965, on pace for $8,275</desc><path d="M73 296.0L836 296.0" class="grid"/><text x="65.2" y="300.5" text-anchor="end">$0</text><path d="M73 233.5L836 233.5" class="grid"/><text x="65.2" y="238.0" text-anchor="end">$2,500</text><path d="M73 171.0L836 171.0" class="grid"/><text x="65.2" y="175.5" text-anchor="end">$5,000</text><path d="M73 108.5L836 108.5" class="grid"/><text x="65.2" y="113.0" text-anchor="end">$7,500</text><path d="M73 46.0L836 46.0" class="grid"/><text x="65.2" y="50.5" text-anchor="end">$10,000</text><g><title>Oct 2026: est. $2,342 (Claude Code $2,342)</title><rect x="144.0" y="237.4" width="110.0" height="58.6" fill="var(--claude-code)"/><text x="199.0" y="228.4" text-anchor="middle" class="num halo">$2,342</text><text x="199.0" y="318.0" text-anchor="middle">Oct</text></g><g><title>Nov 2026: est. $4,188 (Claude Code $4,188)</title><rect x="395.6" y="191.3" width="110.0" height="104.7" fill="var(--claude-code)"/><text x="450.6" y="182.3" text-anchor="middle" class="num halo">$4,188</text><text x="450.6" y="318.0" text-anchor="middle">Nov</text></g><g><title>Dec 2026: est. $4,965 (Claude Code $4,965), on pace for $8,275</title><rect x="647.2" y="171.9" width="110.0" height="124.1" fill="var(--claude-code)"/><path d="M647.2 171.9V89.1h110.0V171.9" stroke="currentColor" stroke-width="2" stroke-dasharray="5 4" fill="none"/><text x="702.2" y="80.1" text-anchor="middle" class="num halo proj">$8,275</text><text x="702.2" y="162.9" text-anchor="middle" class="num halo">$4,965</text><text x="702.2" y="318.0" text-anchor="middle">Dec</text></g></svg></div><div class="plot small"><svg viewBox="0 0 600 314" role="img" aria-labelledby="spend-s-title spend-s-desc"><title id="spend-s-title">Estimated API cost by month</title><desc id="spend-s-desc">Oct 2026: est. $2,342; Nov 2026: est. $4,188; Dec 2026: est. $4,965, on pace for $8,275</desc><path d="M73 276.0L596 276.0" class="grid"/><text x="65.2" y="280.5" text-anchor="end">$0</text><path d="M73 218.5L596 218.5" class="grid"/><text x="65.2" y="223.0" text-anchor="end">$2,500</text><path d="M73 161.0L596 161.0" class="grid"/><text x="65.2" y="165.5" text-anchor="end">$5,000</text><path d="M73 103.5L596 103.5" class="grid"/><text x="65.2" y="108.0" text-anchor="end">$7,500</text><path d="M73 46.0L596 46.0" class="grid"/><text x="65.2" y="50.5" text-anchor="end">$10,000</text><g><title>Oct 2026: est. $2,342 (Claude Code $2,342)</title><rect x="117.0" y="222.1" width="84.0" height="53.9" fill="var(--claude-code)"/><text x="159.0" y="213.1" text-anchor="middle" class="num halo">$2,342</text><text x="159.0" y="298.0" text-anchor="middle">Oct</text></g><g><title>Nov 2026: est. $4,188 (Claude Code $4,188)</title><rect x="288.6" y="179.7" width="84.0" height="96.3" fill="var(--claude-code)"/><text x="330.6" y="170.7" text-anchor="middle" class="num halo">$4,188</text><text x="330.6" y="298.0" text-anchor="middle">Nov</text></g><g><title>Dec 2026: est. $4,965 (Claude Code $4,965), on pace for $8,275</title><rect x="460.2" y="161.8" width="84.0" height="114.2" fill="var(--claude-code)"/><path d="M460.2 161.8V85.7h84.0V161.8" stroke="currentColor" stroke-width="2" stroke-dasharray="5 4" fill="none"/><text x="502.2" y="76.7" text-anchor="middle" class="num halo proj">$8,275</text><text x="502.2" y="152.8" text-anchor="middle" class="num halo">$4,965</text><text x="502.2" y="298.0" text-anchor="middle">Dec</text></g></svg></div><div class="plot narrow"><svg class="spend-narrow" viewBox="0 0 360 288" role="img" aria-labelledby="spend-n-title spend-n-desc"><title id="spend-n-title">Estimated API cost by month</title><desc id="spend-n-desc">Oct 2026: est. $2,342; Nov 2026: est. $4,188; Dec 2026: est. $4,965, on pace for $8,275</desc><path d="M64 250.0L356 250.0" class="grid"/><text x="56.5" y="254.5" text-anchor="end">$0</text><path d="M64 198.0L356 198.0" class="grid"/><text x="56.5" y="202.5" text-anchor="end">$2,500</text><path d="M64 146.0L356 146.0" class="grid"/><text x="56.5" y="150.5" text-anchor="end">$5,000</text><path d="M64 94.0L356 94.0" class="grid"/><text x="56.5" y="98.5" text-anchor="end">$7,500</text><path d="M64 42.0L356 42.0" class="grid"/><text x="56.5" y="46.5" text-anchor="end">$10,000</text><g><title>Oct 2026: est. $2,342 (Claude Code $2,342)</title><rect x="83.8" y="201.3" width="56.0" height="48.7" fill="var(--claude-code)"/><text x="111.8" y="192.3" text-anchor="middle" class="num halo">$2,342</text><text x="111.8" y="272.0" text-anchor="middle">Oct</text></g><g><title>Nov 2026: est. $4,188 (Claude Code $4,188)</title><rect x="178.2" y="162.9" width="56.0" height="87.1" fill="var(--claude-code)"/><text x="206.2" y="153.9" text-anchor="middle" class="num halo">$4,188</text><text x="206.2" y="272.0" text-anchor="middle">Nov</text></g><g><title>Dec 2026: est. $4,965 (Claude Code $4,965), on pace for $8,275</title><rect x="272.8" y="146.7" width="56.0" height="103.3" fill="var(--claude-code)"/><path d="M272.8 146.7V77.9h56.0V146.7" stroke="currentColor" stroke-width="2" stroke-dasharray="5 4" fill="none"/><text x="300.8" y="68.9" text-anchor="middle" class="num halo proj">$8,275</text><text x="300.8" y="137.7" text-anchor="middle" class="num halo">$4,965</text><text x="300.8" y="272.0" text-anchor="middle">Dec</text></g></svg></div><p class="note">A month is the whole calendar weeks that fall mostly inside it: four or five weeks. The dashed outline and the slanted figure above it project the current month from its full weeks so far.</p><details class="spend-counts"><summary>Exact monthly figures</summary><div class="table-wrap" tabindex="0" role="region" aria-label="Exact monthly figures"><table class="ledger quiet"><thead><tr><th scope="col">Month</th><th scope="col"><span class="tool" data-tool="claude-code">Claude Code</span></th></tr></thead><tbody><tr><th scope="row">Oct 2026</th><td>$2,342</td></tr><tr><th scope="row">Nov 2026</th><td>$4,188</td></tr><tr><th scope="row">Dec 2026</th><td>$4,965</td></tr><tr class="total"><th scope="row">Total</th><td>$11,495</td></tr></tbody></table></div></details><p class="note">97% of input tokens were cache reads, priced at the cheaper cache rate.</p></section>
+<section id="models" aria-labelledby="models-title"><h2 id="models-title">Task mix by model</h2><p class="note">Each cell is the share of that model's requests spent on a task kind, and every bar is drawn on the same 0 to 100% scale. Models run from most to fewest requests, task kinds from most to least common. A subagent counts under its parent's task.</p><div class="table-wrap mix-wrap" style="--kinds:8" tabindex="0" role="region" aria-label="Task mix table"><table class="mix"><thead><tr><th scope="col" class="mix-model">Model</th><th scope="col" class="mix-req" data-sort="req" aria-sort="descending"><span class="sort">Requests</span></th><th scope="col" data-sort="0"><span class="sort">Coding</span><small>40% overall</small></th><th scope="col" data-sort="1"><span class="sort">Ops config</span><small>17% overall</small></th><th scope="col" data-sort="2"><span class="sort">Review</span><small>15% overall</small></th><th scope="col" data-sort="3"><span class="sort">Other</span><small>11% overall</small></th><th scope="col" data-sort="4"><span class="sort">Data analysis</span><small>6% overall</small></th><th scope="col" data-sort="5"><span class="sort">Debugging</span><small>5% overall</small></th><th scope="col" data-sort="6"><span class="sort">Research</span><small>4% overall</small></th><th scope="col" data-sort="7"><span class="sort">Writing</span><small>2% overall</small></th></tr></thead><tbody><tr data-provider="anthropic"><th scope="row" title="Anthropic"><i class="mark" aria-hidden="true"></i>claude-opus-5-5</th><td class="mix-req" data-v="127367"><span class="n">127,367</span><span class="bar" aria-hidden="true"><i style="width:100.00%"></i></span></td><td data-v="36.2637" title="46,188 of 127,367 requests, coding"><span class="n">36.3%</span><span class="bar" aria-hidden="true"><i style="width:36.26%"></i></span></td><td data-v="17.8822" title="22,776 of 127,367 requests, ops-config"><span class="n">17.9%</span><span class="bar" aria-hidden="true"><i style="width:17.88%"></i></span></td><td data-v="13.0159" title="16,578 of 127,367 requests, review"><span class="n">13.0%</span><span class="bar" aria-hidden="true"><i style="width:13.02%"></i></span></td><td data-v="14.9285" title="19,014 of 127,367 requests, other"><span class="n">14.9%</span><span class="bar" aria-hidden="true"><i style="width:14.93%"></i></span></td><td data-v="6.8134" title="8,678 of 127,367 requests, data-analysis"><span class="n">6.8%</span><span class="bar" aria-hidden="true"><i style="width:6.81%"></i></span></td><td data-v="4.8584" title="6,188 of 127,367 requests, debugging"><span class="n">4.9%</span><span class="bar" aria-hidden="true"><i style="width:4.86%"></i></span></td><td data-v="4.1769" title="5,320 of 127,367 requests, research"><span class="n">4.2%</span><span class="bar" aria-hidden="true"><i style="width:4.18%"></i></span></td><td data-v="2.0610" title="2,625 of 127,367 requests, writing"><span class="n">2.1%</span><span class="bar" aria-hidden="true"><i style="width:2.06%"></i></span></td></tr><tr data-provider="anthropic"><th scope="row" title="Anthropic"><i class="mark" aria-hidden="true"></i>claude-haiku-5-5</th><td class="mix-req" data-v="37629"><span class="n">37,629</span><span class="bar" aria-hidden="true"><i style="width:29.54%"></i></span></td><td data-v="42.3477" title="15,935 of 37,629 requests, coding"><span class="n">42.3%</span><span class="bar" aria-hidden="true"><i style="width:42.35%"></i></span></td><td data-v="12.5276" title="4,714 of 37,629 requests, ops-config"><span class="n">12.5%</span><span class="bar" aria-hidden="true"><i style="width:12.53%"></i></span></td><td data-v="29.9795" title="11,281 of 37,629 requests, review"><span class="n">30.0%</span><span class="bar" aria-hidden="true"><i style="width:29.98%"></i></span></td><td data-v="5.0201" title="1,889 of 37,629 requests, other"><span class="n">5.0%</span><span class="bar" aria-hidden="true"><i style="width:5.02%"></i></span></td><td data-v="3.3485" title="1,260 of 37,629 requests, data-analysis"><span class="n">3.3%</span><span class="bar" aria-hidden="true"><i style="width:3.35%"></i></span></td><td data-v="2.6761" title="1,007 of 37,629 requests, debugging"><span class="n">2.7%</span><span class="bar" aria-hidden="true"><i style="width:2.68%"></i></span></td><td data-v="2.5193" title="948 of 37,629 requests, research"><span class="n">2.5%</span><span class="bar" aria-hidden="true"><i style="width:2.52%"></i></span></td><td data-v="1.5812" title="595 of 37,629 requests, writing"><span class="n">1.6%</span><span class="bar" aria-hidden="true"><i style="width:1.58%"></i></span></td></tr><tr data-provider="anthropic"><th scope="row" title="Anthropic"><i class="mark" aria-hidden="true"></i>claude-sonnet-5-5</th><td class="mix-req" data-v="14770"><span class="n">14,770</span><span class="bar" aria-hidden="true"><i style="width:11.60%"></i></span></td><td data-v="60.0677" title="8,872 of 14,770 requests, coding"><span class="n">60.1%</span><span class="bar" aria-hidden="true"><i style="width:60.07%"></i></span></td><td data-v="25.7955" title="3,810 of 14,770 requests, ops-config"><span class="n">25.8%</span><span class="bar" aria-hidden="true"><i style="width:25.80%"></i></span></td><td data-v="1.7197" title="254 of 14,770 requests, review"><span class="n">1.7%</span><span class="bar" aria-hidden="true"><i style="width:1.72%"></i></span></td><td data-v="3.8389" title="567 of 14,770 requests, other"><span class="n">3.8%</span><span class="bar" aria-hidden="true"><i style="width:3.84%"></i></span></td><td data-v="0.0000" title="0 of 14,770 requests, data-analysis"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="2.7691" title="409 of 14,770 requests, debugging"><span class="n">2.8%</span><span class="bar" aria-hidden="true"><i style="width:2.77%"></i></span></td><td data-v="4.2993" title="635 of 14,770 requests, research"><span class="n">4.3%</span><span class="bar" aria-hidden="true"><i style="width:4.30%"></i></span></td><td data-v="1.5098" title="223 of 14,770 requests, writing"><span class="n">1.5%</span><span class="bar" aria-hidden="true"><i style="width:1.51%"></i></span></td></tr><tr data-provider="anthropic"><th scope="row" title="Anthropic"><i class="mark" aria-hidden="true"></i>claude-fable-5-2</th><td class="mix-req" data-v="14535"><span class="n">14,535</span><span class="bar" aria-hidden="true"><i style="width:11.41%"></i></span></td><td data-v="51.1386" title="7,433 of 14,535 requests, coding"><span class="n">51.1%</span><span class="bar" aria-hidden="true"><i style="width:51.14%"></i></span></td><td data-v="11.0492" title="1,606 of 14,535 requests, ops-config"><span class="n">11.0%</span><span class="bar" aria-hidden="true"><i style="width:11.05%"></i></span></td><td data-v="13.9869" title="2,033 of 14,535 requests, review"><span class="n">14.0%</span><span class="bar" aria-hidden="true"><i style="width:13.99%"></i></span></td><td data-v="3.5638" title="518 of 14,535 requests, other"><span class="n">3.6%</span><span class="bar" aria-hidden="true"><i style="width:3.56%"></i></span></td><td data-v="0.5091" title="74 of 14,535 requests, data-analysis"><span class="n">0.5%</span><span class="bar" aria-hidden="true"><i style="width:0.51%"></i></span></td><td data-v="11.0492" title="1,606 of 14,535 requests, debugging"><span class="n">11.0%</span><span class="bar" aria-hidden="true"><i style="width:11.05%"></i></span></td><td data-v="0.3784" title="55 of 14,535 requests, research"><span class="n">0.4%</span><span class="bar" aria-hidden="true"><i style="width:0.38%"></i></span></td><td data-v="8.3247" title="1,210 of 14,535 requests, writing"><span class="n">8.3%</span><span class="bar" aria-hidden="true"><i style="width:8.32%"></i></span></td></tr><tr data-provider="anthropic"><th scope="row" title="Anthropic"><i class="mark" aria-hidden="true"></i>claude-fable-5-1</th><td class="mix-req" data-v="6975"><span class="n">6,975</span><span class="bar" aria-hidden="true"><i style="width:5.48%"></i></span></td><td data-v="32.9606" title="2,299 of 6,975 requests, coding"><span class="n">33.0%</span><span class="bar" aria-hidden="true"><i style="width:32.96%"></i></span></td><td data-v="4.5591" title="318 of 6,975 requests, ops-config"><span class="n">4.6%</span><span class="bar" aria-hidden="true"><i style="width:4.56%"></i></span></td><td data-v="14.2079" title="991 of 6,975 requests, review"><span class="n">14.2%</span><span class="bar" aria-hidden="true"><i style="width:14.21%"></i></span></td><td data-v="1.3333" title="93 of 6,975 requests, other"><span class="n">1.3%</span><span class="bar" aria-hidden="true"><i style="width:1.33%"></i></span></td><td data-v="20.4588" title="1,427 of 6,975 requests, data-analysis"><span class="n">20.5%</span><span class="bar" aria-hidden="true"><i style="width:20.46%"></i></span></td><td data-v="6.2079" title="433 of 6,975 requests, debugging"><span class="n">6.2%</span><span class="bar" aria-hidden="true"><i style="width:6.21%"></i></span></td><td data-v="18.9104" title="1,319 of 6,975 requests, research"><span class="n">18.9%</span><span class="bar" aria-hidden="true"><i style="width:18.91%"></i></span></td><td data-v="1.3620" title="95 of 6,975 requests, writing"><span class="n">1.4%</span><span class="bar" aria-hidden="true"><i style="width:1.36%"></i></span></td></tr><tr data-provider="anthropic"><th scope="row" title="Anthropic"><i class="mark" aria-hidden="true"></i>claude-opus-4-6</th><td class="mix-req" data-v="389"><span class="n">389</span><span class="bar" aria-hidden="true"><i style="width:0.31%"></i></span></td><td data-v="100.0000" title="389 of 389 requests, coding"><span class="n">100.0%</span><span class="bar" aria-hidden="true"><i style="width:100.00%"></i></span></td><td data-v="0.0000" title="0 of 389 requests, ops-config"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 389 requests, review"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 389 requests, other"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 389 requests, data-analysis"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 389 requests, debugging"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 389 requests, research"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 389 requests, writing"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td></tr><tr data-provider="anthropic"><th scope="row" title="Anthropic"><i class="mark" aria-hidden="true"></i>claude-haiku-4-5</th><td class="mix-req" data-v="299"><span class="n">299</span><span class="bar" aria-hidden="true"><i style="width:0.23%"></i></span></td><td data-v="0.0000" title="0 of 299 requests, coding"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="100.0000" title="299 of 299 requests, ops-config"><span class="n">100.0%</span><span class="bar" aria-hidden="true"><i style="width:100.00%"></i></span></td><td data-v="0.0000" title="0 of 299 requests, review"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 299 requests, other"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 299 requests, data-analysis"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 299 requests, debugging"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 299 requests, research"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td><td data-v="0.0000" title="0 of 299 requests, writing"><span class="n"><span class="zero">0</span></span><span class="bar" aria-hidden="true"><i style="width:0.00%"></i></span></td></tr></tbody></table></div><details class="model-counts"><summary>Exact request counts by task kind</summary><div class="table-wrap" tabindex="0" role="region" aria-label="Exact request counts by task kind"><table class="ledger matrix"><thead><tr><th scope="col">Model</th><th scope="col">coding</th><th scope="col">ops-config</th><th scope="col">review</th><th scope="col">other</th><th scope="col">data-analysis</th><th scope="col">debugging</th><th scope="col">research</th><th scope="col">writing</th><th scope="col">Total</th></tr></thead><tbody><tr><th scope="row">claude-opus-5-5</th><td title="46,188 requests, coding">46,188</td><td title="22,776 requests, ops-config">22,776</td><td title="16,578 requests, review">16,578</td><td title="19,014 requests, other">19,014</td><td title="8,678 requests, data-analysis">8,678</td><td title="6,188 requests, debugging">6,188</td><td title="5,320 requests, research">5,320</td><td title="2,625 requests, writing">2,625</td><td>127,367</td></tr><tr><th scope="row">claude-haiku-5-5</th><td title="15,935 requests, coding">15,935</td><td title="4,714 requests, ops-config">4,714</td><td title="11,281 requests, review">11,281</td><td title="1,889 requests, other">1,889</td><td title="1,260 requests, data-analysis">1,260</td><td title="1,007 requests, debugging">1,007</td><td title="948 requests, research">948</td><td title="595 requests, writing">595</td><td>37,629</td></tr><tr><th scope="row">claude-sonnet-5-5</th><td title="8,872 requests, coding">8,872</td><td title="3,810 requests, ops-config">3,810</td><td title="254 requests, review">254</td><td title="567 requests, other">567</td><td title="0 requests, data-analysis"><span class="zero">0</span></td><td title="409 requests, debugging">409</td><td title="635 requests, research">635</td><td title="223 requests, writing">223</td><td>14,770</td></tr><tr><th scope="row">claude-fable-5-2</th><td title="7,433 requests, coding">7,433</td><td title="1,606 requests, ops-config">1,606</td><td title="2,033 requests, review">2,033</td><td title="518 requests, other">518</td><td title="74 requests, data-analysis">74</td><td title="1,606 requests, debugging">1,606</td><td title="55 requests, research">55</td><td title="1,210 requests, writing">1,210</td><td>14,535</td></tr><tr><th scope="row">claude-fable-5-1</th><td title="2,299 requests, coding">2,299</td><td title="318 requests, ops-config">318</td><td title="991 requests, review">991</td><td title="93 requests, other">93</td><td title="1,427 requests, data-analysis">1,427</td><td title="433 requests, debugging">433</td><td title="1,319 requests, research">1,319</td><td title="95 requests, writing">95</td><td>6,975</td></tr><tr><th scope="row">claude-opus-4-6</th><td title="389 requests, coding">389</td><td title="0 requests, ops-config"><span class="zero">0</span></td><td title="0 requests, review"><span class="zero">0</span></td><td title="0 requests, other"><span class="zero">0</span></td><td title="0 requests, data-analysis"><span class="zero">0</span></td><td title="0 requests, debugging"><span class="zero">0</span></td><td title="0 requests, research"><span class="zero">0</span></td><td title="0 requests, writing"><span class="zero">0</span></td><td>389</td></tr><tr><th scope="row">claude-haiku-4-5</th><td title="0 requests, coding"><span class="zero">0</span></td><td title="299 requests, ops-config">299</td><td title="0 requests, review"><span class="zero">0</span></td><td title="0 requests, other"><span class="zero">0</span></td><td title="0 requests, data-analysis"><span class="zero">0</span></td><td title="0 requests, debugging"><span class="zero">0</span></td><td title="0 requests, research"><span class="zero">0</span></td><td title="0 requests, writing"><span class="zero">0</span></td><td>299</td></tr><tr class="total"><th scope="row">Total</th><td>81,116</td><td>33,523</td><td>31,137</td><td>22,081</td><td>11,439</td><td>9,643</td><td>8,277</td><td>4,748</td><td>201,964</td></tr></tbody></table></div></details></section>
+<section id="agents" aria-labelledby="agents-title"><h2 id="agents-title">Work handed to subagents</h2><p class="note">A subagent is a helper session that the main agent starts for one part of a task and that reports back when done. The share is subagent tokens over all tokens, counting uncached input and output.</p><p class="lead-figure"><b>85%</b> of tokens, all time, went through subagent sessions in Claude Code.</p><figure class="chart-fig toggled handoff"><input type="radio" class="sr" name="handoff" id="handoff-tool" checked><input type="radio" class="sr" name="handoff" id="handoff-month"><figcaption><div class="toggle"><label for="handoff-tool">By tool, all time</label><label for="handoff-month">By month, all time</label></div></figcaption><div class="panel"><p>Subagent share of tokens, and sessions that started at least one subagent out of all top-level sessions.</p><div class="bar-list"><div class="bars bars-head" aria-hidden="true"><span>Tool</span><span></span><span>Share</span><span>Sessions</span></div><div class="bars"><span class="row-label"><span class="tool" data-tool="claude-code">Claude Code</span></span><div class="bar-slot"><div class="rail" role="img" aria-label="85%" title="85%"><i data-tool="claude-code" style="width:84.7%"></i></div></div><b>85%</b><small>313 of 1,504</small></div></div></div><div class="panel"><p>Subagent share of tokens in each of the last twelve months. This view covers all time and does not follow the window selected above.</p><div class="bar-list"><div class="bars bars-3 bars-head" aria-hidden="true"><span>Month</span><span></span><span>Share</span></div><div class="bars bars-3"><span class="row-label">Oct</span><div class="bar-slot"><div class="rail" role="img" aria-label="74%" title="74%"><i style="width:74.4%"></i></div></div><b>74%</b></div><div class="bars bars-3"><span class="row-label">Nov</span><div class="bar-slot"><div class="rail" role="img" aria-label="79%" title="79%"><i style="width:79.4%"></i></div></div><b>79%</b></div><div class="bars bars-3"><span class="row-label">Dec, so far</span><div class="bar-slot"><div class="rail" role="img" aria-label="41%" title="41%"><i style="width:41.1%"></i></div></div><b>41%</b></div></div></div></figure></section>
+<section id="projects" aria-labelledby="projects-title"><h2 id="projects-title">Cost by project</h2><p class="note">Bar length is estimated API cost, and each coloured segment is the part of that cost from one tool.</p><div class="bar-list projects-list"><div class="bars bars-head" aria-hidden="true"><span>Project</span><span></span><span>Est. cost</span><span>Tokens</span></div><div class="bars"><span class="row-label"><a href="https://github.com/EinsteinToolkit/AsterX" rel="noopener">AsterX</a></span><div class="bar-slot"><div class="rail" style="width:100.0%" role="img" aria-label="Estimated cost: Claude Code $4,702 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $4,702 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:4702.0000"></i></div></div><b>$4,702</b><b class="muted-num" title="11,230,608,652 tokens · 1,928 sessions">11.2B</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/aweSOM" rel="noopener">aweSOM</a></span><div class="bar-slot"><div class="rail" style="width:42.5%" role="img" aria-label="Estimated cost: Claude Code $1,996 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $1,996 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:1996.0000"></i></div></div><b>$1,996</b><b class="muted-num" title="3,488,318,336 tokens · 494 sessions">3.5B</b></div><div class="bars"><span class="row-label">project D</span><div class="bar-slot"><div class="rail" style="width:27.1%" role="img" aria-label="Estimated cost: Claude Code $1,273 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $1,273 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:1273.0000"></i></div></div><b>$1,273</b><b class="muted-num" title="1,992,462,428 tokens · 486 sessions">2.0B</b></div><div class="bars"><span class="row-label">project B</span><div class="bar-slot"><div class="rail" style="width:20.0%" role="img" aria-label="Estimated cost: Claude Code $942 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $942 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:942.0000"></i></div></div><b>$942</b><b class="muted-num" title="1,559,916,098 tokens · 725 sessions">1.6B</b></div><div class="bars"><span class="row-label">project K</span><div class="bar-slot"><div class="rail" style="width:11.3%" role="img" aria-label="Estimated cost: Claude Code $530 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $530 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:530.0000"></i></div></div><b>$530</b><b class="muted-num" title="1,389,169,025 tokens · 491 sessions">1.4B</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/t3code" rel="noopener">t3code</a></span><div class="bar-slot"><div class="rail" style="width:9.5%" role="img" aria-label="Estimated cost: Claude Code $446 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $446 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:446.0000"></i></div></div><b>$446</b><b class="muted-num" title="1,047,892,324 tokens · 211 sessions">1.0B</b></div><div class="bars"><span class="row-label"><a href="https://github.com/tvh0021/design" rel="noopener">design</a></span><div class="bar-slot"><div class="rail" style="width:8.5%" role="img" aria-label="Estimated cost: Claude Code $400 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $400 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:400.0000"></i></div></div><b>$400</b><b class="muted-num" title="584,719,464 tokens · 198 sessions">585M</b></div><div class="bars"><span class="row-label">project F</span><div class="bar-slot"><div class="rail" style="width:6.0%" role="img" aria-label="Estimated cost: Claude Code $284 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $284 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:284.0000"></i></div></div><b>$284</b><b class="muted-num" title="244,292,623 tokens · 91 sessions">244M</b></div><div class="bars"><span class="row-label">project I</span><div class="bar-slot"><div class="rail" style="width:5.5%" role="img" aria-label="Estimated cost: Claude Code $259 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $259 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:259.0000"></i></div></div><b>$259</b><b class="muted-num" title="397,236,991 tokens · 103 sessions">397M</b></div><div class="bars"><span class="row-label">project O</span><div class="bar-slot"><div class="rail" style="width:4.2%" role="img" aria-label="Estimated cost: Claude Code $197 · Share of requests: Claude Code 100%" title="Estimated cost: Claude Code $197 · Share of requests: Claude Code 100%"><i data-tool="claude-code" style="flex:197.0000"></i></div></div><b>$197</b><b class="muted-num" title="369,447,250 tokens · 94 sessions">369M</b></div></div><p class="note">The 10 costliest of 67 projects with activity in this window. Token counts include cached tokens. Linked projects are public on GitHub. Other project names are pseudonyms shared across this export. Hover a bar for each tool's cost and its share of requests.</p></section>
+<section id="limits" aria-labelledby="limits-title"><h2 id="limits-title">How often a window ran out</h2><p class="note">Closed plan windows only, by how full each got before it reset. A bar needs at least five windows; windows that were never opened and model pools are left out.</p><figure class="chart-fig limits"><div class="bar-list"><h3 class="bar-group">5-hour windows</h3><div class="bars"><span class="row-label"><span class="tool" data-tool="claude-code">Claude Code</span></span><div class="bar-slot"><div class="rail" role="img" aria-label="Claude Code, 5-hour windows: 173 of 282 windows Under 25% · 75 of 282 windows 25–75% · 20 of 282 windows 75–99% · 14 of 282 windows Ran out" title="173 of 282 windows Under 25% · 75 of 282 windows 25–75% · 20 of 282 windows 75–99% · 14 of 282 windows Ran out"><i style="--tone:var(--h1);flex:173" title="Claude Code: 173 of 282 windows Under 25%"></i><i style="--tone:var(--h2);flex:75" title="Claude Code: 75 of 282 windows 25–75%"></i><i style="--tone:var(--h3);flex:20" title="Claude Code: 20 of 282 windows 75–99%"></i><i style="--tone:var(--h5);flex:14" title="Claude Code: 14 of 282 windows Ran out"></i></div></div><b>14 of 282</b><small>ran out</small></div><h3 class="bar-group">Weekly windows</h3><div class="bars"><span class="row-label"><span class="tool" data-tool="claude-code">Claude Code</span></span><div class="bar-slot"><div class="rail" role="img" aria-label="Claude Code, Weekly windows: 0 of 9 windows Under 25% · 1 of 9 windows 25–75% · 2 of 9 windows 75–99% · 6 of 9 windows Ran out" title="0 of 9 windows Under 25% · 1 of 9 windows 25–75% · 2 of 9 windows 75–99% · 6 of 9 windows Ran out"><i style="--tone:var(--h2);flex:1" title="Claude Code: 1 of 9 windows 25–75%"></i><i style="--tone:var(--h3);flex:2" title="Claude Code: 2 of 9 windows 75–99%"></i><i style="--tone:var(--h5);flex:6" title="Claude Code: 6 of 9 windows Ran out"></i></div></div><b>6 of 9</b><small>ran out</small></div><div class="bars bars-axis" aria-hidden="true"><span class="axis-name">Share of closed windows</span><span class="bar-slot axis"><i>0%</i><i>25%</i><i>50%</i><i>75%</i><i>100%</i></span><span></span><span></span></div></div><div class="tools"><span><i class="dot" style="--tone:var(--h1)"></i>Under 25%</span><span><i class="dot" style="--tone:var(--h2)"></i>25–75%</span><span><i class="dot" style="--tone:var(--h3)"></i>75–99%</span><span><i class="dot" style="--tone:var(--h5)"></i>Ran out</span></div></figure></section>
 </main>
 <footer>
-<p>De-identified export. Generated Wed 16 Dec 2026, 09:20. Window: all time. Costs are estimates at API list prices, rounded to the nearest dollar.</p>
+<p>De-identified export with nothing finer than weekly totals, in whole weeks to 20 Dec 2026. Window: all time. Costs are estimates at API list prices, rounded to the nearest dollar.</p>
 </footer>
 <script>
-// Readout and keyboard movement for the activity map. The page is complete
-// without this script: every cell carries its figures in aria-label and title.
+// Enhancements only. Every figure, table and link on the page works without
+// this script: it keeps your place when you switch window or tool, sorts the
+// task-mix table by a column, and remembers a light or dark choice.
 (function () {
   "use strict";
-  var map = document.getElementById("map");
-  var out = document.getElementById("readout");
-  if (!map || !out) return;
-  var idle = out.getAttribute("data-idle") || "";
+  var root = document.documentElement;
 
-  function cellOf(el) {
-    while (el && el !== map) {
-      if (el.tagName === "TD" && el.hasAttribute("data-readout")) return el;
-      el = el.parentNode;
+  // Theme button. Without a stored choice, public pages open dark and the
+  // local dashboard follows the system setting.
+  var themeBtn = document.querySelector("[data-theme-toggle]");
+  function theme() {
+    var pinned = root.getAttribute("data-theme");
+    if (pinned) return pinned;
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+  if (themeBtn) {
+    var labelTheme = function () {
+      themeBtn.textContent = theme() === "dark" ? "Light theme" : "Dark theme";
+    };
+    themeBtn.hidden = false;
+    labelTheme();
+    themeBtn.addEventListener("click", function () {
+      var next = theme() === "dark" ? "light" : "dark";
+      root.setAttribute("data-theme", next);
+      try {
+        localStorage.setItem("usage-theme", next);
+      } catch (e) {}
+      labelTheme();
+    });
+  }
+
+  // Window and tool links load another document. Remember which section was
+  // in view and how far down the viewport it sat, then put the same section
+  // of the next page in the same place. Pages differ in height, so the
+  // section is the anchor, not the pixel offset.
+  var KEY = "usage-scroll";
+  try {
+    var saved = JSON.parse(sessionStorage.getItem(KEY) || "null");
+    sessionStorage.removeItem(KEY);
+    if (saved && Date.now() - saved.at < 15000) {
+      var target = document.getElementById(saved.id);
+      if (target) {
+        if ("scrollRestoration" in history) history.scrollRestoration = "manual";
+        var top = target.getBoundingClientRect().top + window.scrollY - saved.offset;
+        window.scrollTo({ left: 0, top: Math.max(0, top), behavior: "instant" });
+      }
     }
-    return null;
-  }
-  function isCell(el) {
-    return el && el.tagName === "TD" && el.hasAttribute("data-readout");
-  }
-  function show(e) {
-    var c = cellOf(e.target);
-    if (c) out.textContent = c.getAttribute("data-readout");
-  }
-  function clear() {
-    out.textContent = idle;
-  }
-  map.addEventListener("pointerover", show);
-  map.addEventListener("focusin", show);
-  map.addEventListener("click", show);
-  map.addEventListener("mouseleave", clear);
-  map.addEventListener("focusout", function (e) {
-    if (!e.relatedTarget || !map.contains(e.relatedTarget)) clear();
+  } catch (e) {}
+  document.addEventListener("click", function (e) {
+    var link = e.target.closest ? e.target.closest(".controls a") : null;
+    if (!link || window.scrollY < 8) return;
+    var sections = document.querySelectorAll("main > section[id]");
+    var anchor = null;
+    var line = window.innerHeight * 0.4;
+    for (var i = 0; i < sections.length; i++) {
+      if (sections[i].getBoundingClientRect().top <= line) anchor = sections[i];
+    }
+    if (!anchor) return;
+    try {
+      sessionStorage.setItem(
+        KEY,
+        JSON.stringify({
+          id: anchor.id,
+          offset: anchor.getBoundingClientRect().top,
+          at: Date.now(),
+        })
+      );
+    } catch (e2) {}
   });
 
-  // Arrow keys move between heatmap cells; Home and End jump within the row.
-  map.addEventListener("keydown", function (e) {
-    var c = cellOf(e.target);
-    if (!c) return;
-    var row = c.parentNode;
-    var col = c.cellIndex;
-    var next = null;
-    switch (e.key) {
-      case "ArrowLeft":
-        next = row.cells[col - 1];
-        break;
-      case "ArrowRight":
-        next = row.cells[col + 1];
-        break;
-      case "ArrowUp":
-        next = row.previousElementSibling && row.previousElementSibling.cells[col];
-        break;
-      case "ArrowDown":
-        next = row.nextElementSibling && row.nextElementSibling.cells[col];
-        break;
-      case "Home":
-        next = row.cells[1];
-        break;
-      case "End":
-        next = row.cells[row.cells.length - 2];
-        break;
-      default:
-        return;
-    }
-    if (isCell(next)) {
-      e.preventDefault();
-      next.focus();
-    }
-  });
+  // Task mix: sort the models by any column. Resting the pointer on a header,
+  // focusing it, or pressing it sorts by that column, largest first. The
+  // table is already sorted by requests, so it reads correctly untouched.
+  var table = document.querySelector("table.mix");
+  if (table && table.tBodies.length) {
+    var body = table.tBodies[0];
+    var heads = table.querySelectorAll("th[data-sort]");
+    var status = document.createElement("p");
+    status.className = "sr";
+    status.setAttribute("aria-live", "polite");
+    table.parentNode.parentNode.insertBefore(status, table.parentNode.nextSibling);
+    var value = function (row, col) {
+      return parseFloat(row.cells[col].getAttribute("data-v")) || 0;
+    };
+    var sortBy = function (th) {
+      if (th.getAttribute("aria-sort")) return;
+      var col = th.cellIndex;
+      var rows = Array.prototype.slice.call(body.rows);
+      rows.sort(function (a, b) {
+        return value(b, col) - value(a, col) || value(b, 1) - value(a, 1);
+      });
+      rows.forEach(function (row) {
+        body.appendChild(row);
+        for (var c = 1; c < row.cells.length; c++) {
+          row.cells[c].classList.toggle("sorted", c === col && col !== 1);
+        }
+      });
+      for (var h = 0; h < heads.length; h++) heads[h].removeAttribute("aria-sort");
+      th.setAttribute("aria-sort", "descending");
+      status.textContent = "Models sorted by " + th.getAttribute("data-name") + ".";
+    };
+    Array.prototype.forEach.call(heads, function (th) {
+      var label = th.querySelector(".sort");
+      var name = label.textContent;
+      th.setAttribute("data-name", name);
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "sort";
+      button.textContent = name;
+      button.title = "Sort models by " + name;
+      label.parentNode.replaceChild(button, label);
+      var dwell = null;
+      button.addEventListener("click", function () {
+        sortBy(th);
+      });
+      button.addEventListener("focus", function () {
+        sortBy(th);
+      });
+      // A short dwell, so crossing the header row on the way to a cell does
+      // not reshuffle the table.
+      th.addEventListener("pointerenter", function (e) {
+        if (e.pointerType !== "mouse") return;
+        dwell = setTimeout(function () {
+          sortBy(th);
+        }, 220);
+      });
+      th.addEventListener("pointerleave", function () {
+        clearTimeout(dwell);
+      });
+    });
+  }
 })();
 </script>
 </body>
