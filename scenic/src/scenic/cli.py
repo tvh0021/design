@@ -483,7 +483,7 @@ def main(argv: list[str] | None = None) -> int:
                      help="answer an A-to-B search with the routes built after S seconds (default 30; 0 = build all)")
     pub.add_argument("--queue", type=int, metavar="N", help="searches that may wait for the one running (default 2)")
     pub.add_argument("--max-route-km", type=float, metavar="KM",
-                     help="longest straight line from A to B (default 400; 0 = no cap)")
+                     help="longest straight line from A to B (default and 0: only the 6-hour limit counts)")
     pub.add_argument("--max-loop-minutes", type=int, metavar="MIN", help="longest loop (default 240)")
     pub.add_argument("--worker-max-rss", type=int, metavar="MB",
                      help="replace the search process when it holds more than this (default 900)")

@@ -142,7 +142,7 @@ has none of what follows.
   `#mode=loop&start=…` opens the planner directly.
 - **Is it up?** One `GET /api/health` per page load, 4 s at most. While the
   router says `loading`, the page looks up to three more times, 5 s apart. A
-  line under the tabs says "Live planning for New York State runs on a small
+  line under the tabs says "Live planning for the Northeast runs on a small
   home server: one search at a time." (the area is the router's map) or "Live planning is offline. These drives are
   ready-made." When it is offline, the page looks again only when the visitor
   asks, and after one failed try at most once a minute.

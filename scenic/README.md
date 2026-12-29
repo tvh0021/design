@@ -1,8 +1,8 @@
 # Maps for Wanderers
 
-Maps for Wanderers plans scenic drives across New York State. Pick a start and
-an end, or a start point and a time budget, and it searches a statewide
-OpenStreetMap road graph scored from elevation, land cover, water views, and
+Maps for Wanderers plans scenic drives across New York State or, with the
+12-area map, from Washington, DC to Maine. Pick a start and an end, or a start
+point and a time budget, and it searches an OpenStreetMap road graph scored from elevation, land cover, water views, and
 mapped landmarks, then builds an editable Google Maps link for the drive you
 pick.
 
