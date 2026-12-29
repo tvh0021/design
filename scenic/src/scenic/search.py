@@ -55,10 +55,10 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
 
 from .graph import haversine_m
 from .route import MIN_COST, RoadGraph, Route, road_name, spans
+from .trees import charged, dijkstra, side_by_side
 
 if TYPE_CHECKING:
     from .history import HistoryBias
@@ -227,20 +227,10 @@ class Roads(ArcSet):
         return self.part[in_rows(self.first, arc)[0]]
 
 
-def charged(m: csr_matrix, pot: np.ndarray) -> csr_matrix:
-    """`m` for A*: every arc also pays for how much `pot`, a lower bound of
-    the cost still to go, grows along it. Shortest paths stay the same, and
-    distances become the detour from the way `pot` points."""
-    c = pot[m.indices]
-    c -= np.repeat(pot, np.diff(m.indptr))
-    c += m.data
-    return csr_matrix((np.maximum(c, 0.0, out=c), m.indices, m.indptr), shape=m.shape)
-
-
-def downhill(m: csr_matrix) -> np.ndarray:
+def downhill(m: csr_matrix, pot: np.ndarray) -> np.ndarray:
     """The next node on the way `pot` of `charged` points, from every node:
     along an arc that costs nothing on top."""
-    at = np.flatnonzero(m.data < MIN_COST / 2)
+    at = np.flatnonzero(charged(m, pot).data < MIN_COST / 2)
     onward = np.full(m.shape[0], -1, np.int32)
     onward[np.searchsorted(m.indptr, at, side="right") - 1] = m.indices[at]
     return onward
@@ -266,7 +256,7 @@ def carry_on(dist: np.ndarray, m: csr_matrix, back: csr_matrix, nodes: np.ndarra
     # row n leads to where the tree stops
     rest = csr_matrix((np.append(m.data[at], start), np.append(row[m.indices[at]], head),
                        np.cumsum(np.concatenate([[0], count, [len(head)]]))), shape=(n + 1, n + 1))
-    out[beyond] = dijkstra(rest, directed=True, indices=n, limit=limit)[:-1]
+    out[beyond] = dijkstra(rest, n, limit)[:-1]
     return out
 
 
@@ -298,7 +288,7 @@ class CostGraph:
         self._trees: dict = {}  # (root, reverse) -> (potential, limit, distance, next node towards the root)
         self._goal: tuple | None = None  # (node, distance to it, next node) for every node
         self._far: tuple | None = None  # (node, distance from it, node before)
-        self._aim: tuple | None = None  # the matrices of `aim`, forward and reverse
+        self._cap: float | None = None  # the `cap` of `aim`
 
     @property
     def rev(self) -> csr_matrix:
@@ -313,15 +303,15 @@ class CostGraph:
         potential the distance is the detour from the way that points."""
         k, m, pot = (int(root), bool(reverse)), self.rev if reverse else self.fwd, None
         hit = self._trees.pop(k, None)
-        if self._aim is None:
+        if self._cap is None:
             radius = min(radius, limit)
         else:
             limit = max(min(limit, self._cap - self._far[1][root] - self._goal[1][root]), 0.0)
             if limit < 0.4 * radius:  # the ellipse around the way ahead is smaller than the circle around the root
-                m, pot = self._aim[reverse], (self._far if reverse else self._goal)[1]
+                pot = (self._far if reverse else self._goal)[1]
         if hit is None or hit[1] < (radius if hit[0] is None else limit):
             look = radius if pot is None else limit
-            hit = (pot, look, *dijkstra(m, directed=True, indices=k[0], return_predecessors=True, limit=look))
+            hit = (pot, look, *dijkstra(m, k[0], look, True, pot))
         while len(self._trees) >= self.MAX_TREES:
             self._trees.pop(next(iter(self._trees)))
         self._trees[k] = hit
@@ -355,8 +345,7 @@ class CostGraph:
     def lead_to(self, dst: int, limit: float = np.inf) -> None:
         """Grow the one tree that leads to `dst` from everywhere within
         `limit`; `path` then reads every path to `dst` off it."""
-        self._goal = (int(dst), *dijkstra(self.rev, directed=True, indices=int(dst), return_predecessors=True,
-                                          limit=limit))
+        self._goal = (int(dst), *dijkstra(self.rev, dst, limit, True))
         self._rev = None  # rarely needed again
 
     def aim(self, src: int, dst: int, cap: float = np.inf, far=None, to=None) -> None:
@@ -370,9 +359,9 @@ class CostGraph:
             if self._goal is None:
                 self.lead_to(dst)
             far, to = self.dist(src), self._goal[1]
-        self._aim, self._cap = (charged(self.fwd, to), charged(self.rev, far)), float(cap)
-        self._goal = int(dst), to, downhill(self._aim[0])
-        self._far = int(src), far, downhill(self._aim[1])
+        self._cap = float(cap)
+        self._goal = int(dst), to, downhill(self.fwd, to)
+        self._far = int(src), far, downhill(self.rev, far)
         self._trees.clear()
 
     def _join(self, src: int, dst: int, limit: float) -> tuple[bool, tuple] | None:
@@ -384,7 +373,7 @@ class CostGraph:
             if hit is not None:
                 return (reverse, hit) if np.isfinite(hit[1][end]) else None
         reverse, looks = False, (limit,)
-        if self._aim is not None:
+        if self._cap is not None:
             far, to = self._far[1], self._goal[1]
             ahead, back = limit + to[dst] - to[src], limit + far[src] - far[dst]
             reverse, looks = bool(back < ahead), (300.0, 1200.0, 4800.0, min(ahead, back))
@@ -1173,18 +1162,17 @@ def find_region(g: RoadGraph, src: int, dst: int, cap: float, max_s: float) -> t
     # Every such node is within `reach` of A or within the rest of the bound of B. Two circles
     # that size meet on the fastest route. `reach` is a guess at half the bound.
     reach = min(max(cap / 2 * crow_m / REACH_MS, 450.0), bound(np.inf) / 2)
-    dA = dijkstra(m, directed=True, indices=src, limit=reach)
+    dA, dB = g.times(src, dst, reach)
     if np.isfinite(dA[dst]):  # B is that near: no need to look so far
         reach = min(reach, bound(float(dA[dst])) / 2 + 1e-3)  # with room for rounding
-        dA[dA > reach] = np.inf
-    need, rest = reach, -1.0
-    while rest < max(need, 0.0):
-        rest = max(need, 0.0)
-        dB = dijkstra(back, directed=True, indices=dst, limit=rest)
+        dA[dA > reach] = dB[dB > reach] = np.inf
+    t0, rest = float((dA + dB).min()), reach
+    while rest < bound(t0) - reach:
+        rest = bound(t0) - reach
+        dB = dijkstra(back, dst, rest)
         t0 = float((dA + dB).min())
-        need = bound(t0) - reach
     if not t0 < max_s:
-        t0 = float(dijkstra(m, directed=True, indices=src)[dst])
+        t0 = float(dijkstra(m, src, ends=[dst])[dst])
         if not np.isfinite(t0):
             return None
         if t0 >= max_s:  # or else one long road joins the circles
@@ -1298,27 +1286,23 @@ def search(
             """The most the cheapest route can cost: no more than any built so far."""
             return min(path_cost(sr.edges, lam, used) for sr in kept.routes)
 
-        for lam in guides:
+        def lead(lam: float) -> None:
             G = GV if lam == lam_v and used is None else aset.graph(flat + lam * rise)
             known = np.inf if G is GV else best_cost(lam)
             if G._goal is None:
                 G.lead_to(b_, known)
             ahead[lam], paths[lam] = np.minimum(G._goal[1], known), G.arcs_on(a_, b_)
+
+        aset.rev  # all of them need it
+        side_by_side(lead, guides)
         for lam in lams:
             if lam not in paths:
                 G = aset.graph(flat + lam * rise)
                 lo, hi = max(k for k in ahead if k <= lam), min(k for k in ahead if k >= lam)
                 w = (lam - lo) / max(hi - lo, 1e-9)
                 pot = (1 - w) * ahead[lo] + w * ahead[hi]
-                m = charged(G.fwd, pot)
-                known = best_cost(lam) - pot[a_]  # the best one is mostly found well before
-                for limit in (known / 9, known / 3, known):
-                    d, pred = dijkstra(m, directed=True, indices=a_, return_predecessors=True, limit=limit)
-                    if np.isfinite(d[b_]):
-                        break
-                q = walk(pred, b_, a_)[::-1]
+                q = walk(dijkstra(G.fwd, a_, best_cost(lam) - pot[a_], True, pot, [b_])[1], b_, a_)[::-1]
                 paths[lam] = G.arcs_between(q[:-1], q[1:])
-                del m, d, pred
             G = None  # make room for the next one
             yield lam, g.route_of(src, paths[lam])
 

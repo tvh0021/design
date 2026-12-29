@@ -13,11 +13,11 @@ from pathlib import Path
 
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from . import data_dir
 from .graph import EARTH_RADIUS_M, edges_fingerprint, haversine_m, read_edge_delays
+from .trees import dijkstra, side_by_side
 
 MIN_COST = 1e-6  # csgraph needs strictly positive weights on stored entries
 
@@ -241,6 +241,10 @@ class RoadGraph:
             self._rev_cache = (m, m.T.tocsr())
         return self._rev_cache[1]
 
+    def times(self, a: int, b: int, limit: float) -> list[np.ndarray]:
+        """Travel time from node `a` to every node, and from every node to `b`; infinite past `limit`."""
+        return side_by_side(dijkstra, (self._matrix(self.time_s)[0], self.rev_time_matrix()), (a, b), (limit, limit))
+
     def route(self, src: int, dst: int, edge_cost: np.ndarray | None = None) -> Route | None:
         """Cheapest path from node `src` to node `dst` under `edge_cost`
         (default: travel time in seconds). None if unreachable."""
@@ -250,7 +254,7 @@ class RoadGraph:
         if np.any(cost < 0) or not np.all(np.isfinite(cost)):
             raise ValueError("edge_cost must be finite and non-negative")
         m, sel, indptr = self._matrix(cost)
-        dist, pred = dijkstra(m, directed=True, indices=src, return_predecessors=True)
+        dist, pred = dijkstra(m, src, paths=True, ends=[dst])
         if not np.isfinite(dist[dst]):
             return None
         path = [dst]

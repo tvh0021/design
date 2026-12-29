@@ -182,6 +182,10 @@ Notes from the test run:
   the two `apt` lines were skipped there.
 - All five wheels installed without compiling. pip also pulled in `certifi`,
   which pyproj requires.
+- The last `pip install` also compiles `_trees.c`, the part of the search that
+  grows shortest-path trees, with `gcc` (already there on the test Pi).
+  Without a C compiler the install still works and the routes are the same,
+  but searches take longer.
 - The last `pip install` builds the `scenic` wheel on the Pi and leaves a
   `build/` folder in `/opt/wanderers/src/scenic`. The virtual environment
   has no setuptools of its own, so pip needs the network for this step
