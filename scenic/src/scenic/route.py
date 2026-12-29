@@ -32,7 +32,9 @@ def road_name(label: str | None) -> str:
 def spans(start: np.ndarray, count: np.ndarray) -> np.ndarray:
     """The integers start[k] ... start[k] + count[k] - 1 for every k, in one array."""
     end = np.cumsum(count)
-    return np.repeat(start - (end - count), count) + np.arange(end[-1] if len(end) else 0)
+    out = np.arange(end[-1] if len(end) else 0, dtype=np.int32)
+    out += np.repeat((start - (end - count)).astype(np.int32), count)
+    return out
 
 
 def load_delay_time(path: Path, edges) -> np.ndarray:

@@ -565,9 +565,7 @@ class App:
         instead of on the first request."""
         with self.lock:
             try:
-                from ..loop import _rev_time_matrix
-
-                _rev_time_matrix(self.ctx.g)
+                self.ctx.g.rev_time_matrix()
             except Exception:
                 pass
             try:

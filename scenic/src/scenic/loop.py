@@ -268,10 +268,6 @@ def longest_loop_s(budget_s: float, cfg: dict) -> float:
     return min(float(cfg["max_time_frac"]) * budget_s, 60.0 * float(cfg["max_drive_minutes"]))
 
 
-def _rev_time_matrix(g: RoadGraph) -> csr_matrix:
-    return g.rev_time_matrix()
-
-
 # --------------------------------------------------------------------------
 # Reach and anchor resolution (sections 4.2, 4.5.3, 5)
 
@@ -286,32 +282,29 @@ class Reach:
     dH: np.ndarray
     dR: np.ndarray
     region: np.ndarray
-    arcs: np.ndarray
-    fa: np.ndarray
-    ra: np.ndarray
-    _wide: tuple[np.ndarray, np.ndarray] | None = None
+    arcs: int  # how many arcs the region has
 
-    def wide_dists(self, g: RoadGraph, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
-        if self._wide is None:
-            lim = longest_loop_s(60.0 * float(cfg["max_minutes"]), cfg)
-            m, _, _ = g._matrix(g.time_s)
-            mt = _rev_time_matrix(g)
-            dH_w = dijkstra(m, directed=True, indices=self.node, limit=lim)
-            dR_w = dijkstra(mt, directed=True, indices=self.node, limit=lim)
-            self._wide = (dH_w, dR_w)
-        return self._wide
+    def round_trips(self, g: RoadGraph, cfg: dict, of) -> np.ndarray:
+        """`of(times from the start, times back to it)`: with the times this
+        loop allows, or if that reaches nothing those of the longest loop, or
+        else of the whole map."""
+        rts = of(self.dH, self.dR)
+        for lim in (longest_loop_s(60.0 * float(cfg["max_minutes"]), cfg), np.inf):
+            if np.any(np.isfinite(rts)):
+                break
+            rts = of(*(dijkstra(m, directed=True, indices=self.node, limit=lim)
+                       for m in (g._matrix(g.time_s)[0], g.rev_time_matrix())))
+        return rts
 
 
 def compute_reach(g: RoadGraph, start: tuple[float, float], budget_s: float, cfg: dict) -> Reach:
     node, snap_m = g.snap(float(start[0]), float(start[1]))
     lim = longest_loop_s(budget_s, cfg)
     m, _, _ = g._matrix(g.time_s)
-    mt = _rev_time_matrix(g)
+    mt = g.rev_time_matrix()
     dH = dijkstra(m, directed=True, indices=node, limit=lim)
     dR = dijkstra(mt, directed=True, indices=node, limit=lim)
     region = (dH + dR) <= lim * (1.0 + 1e-9) + 1e-6
-    arcs = np.flatnonzero(region[g.arc_tail] & region[g.arc_head])
-    fa, ra = edge_arcs(g)
     return Reach(
         node=node,
         snap_m=snap_m,
@@ -321,31 +314,37 @@ def compute_reach(g: RoadGraph, start: tuple[float, float], budget_s: float, cfg
         dH=dH,
         dR=dR,
         region=region,
-        arcs=arcs,
-        fa=fa,
-        ra=ra,
+        arcs=int(np.count_nonzero(region[g.arc_tail] & region[g.arc_head])),
     )
 
 
-def _moment_rts(g: RoadGraph, mom, m_ids: np.ndarray, dH: np.ndarray, dR: np.ndarray,
-                fa: np.ndarray, ra: np.ndarray) -> np.ndarray:
-    out = np.full(len(m_ids), np.inf, dtype=np.float64)
-    t_arc = g.time_s[g.arc_edge]
-    for idx, mid in enumerate(m_ids):
-        e = int(mom.edge[int(mid)])
-        best = np.inf
-        for a in (int(fa[e]), int(ra[e])):
-            if a >= 0:
-                rt = float(dH[g.arc_tail[a]] + t_arc[a] + dR[g.arc_head[a]])
-                if rt < best:
-                    best = rt
-        out[idx] = best
-    return out
+def _moment_rts(g: RoadGraph, mom, m_ids: np.ndarray, dH: np.ndarray, dR: np.ndarray) -> np.ndarray:
+    """Time to every moment and back, driving its edge in the better direction."""
+    best = np.full(len(m_ids), np.inf)
+    for arcs in edge_arcs(g, mom.edge[m_ids]):
+        rt = dH[g.arc_tail[arcs]] + g.time_s[g.arc_edge[arcs]] + dR[g.arc_head[arcs]]
+        best = np.where((arcs >= 0) & (rt < best), rt, best)
+    return best
 
 
 def _needed_minutes(rt_s: float, cfg: dict) -> int:
     raw = 5 * int(math.ceil(rt_s / float(cfg["target_max_rt_frac"]) / 300.0))
     return max(int(cfg["min_minutes"]), min(int(cfg["max_minutes"]), raw))
+
+
+def _check_reach(rt_s: float, budget_s: float, cfg: dict) -> None:
+    """LoopError when a round trip of `rt_s` is too long for this loop."""
+    known = np.isfinite(rt_s)
+    if known and rt_s <= float(cfg["anchor_reach_frac"]) * budget_s:
+        return
+    rt_m = int(math.ceil(rt_s / 60.0)) if known else int(cfg["max_minutes"]) + 1
+    need_m = _needed_minutes(rt_s, cfg) if known else int(cfg["max_minutes"])
+    raise LoopError(
+        "anchor_out_of_reach",
+        f"That place is about {rt_m} min there and back on the fastest roads. Choose {need_m} min or more.",
+        round_trip_min=rt_m,
+        needed_min=need_m,
+    )
 
 
 def resolve_anchor(ctx: Context, reach: Reach, steer: Steer, cfg: dict | None = None) -> Anchor:
@@ -381,27 +380,10 @@ def resolve_anchor(ctx: Context, reach: Reach, steer: Steer, cfg: dict | None = 
                 f"No scenic feature named '{steer.feature}' in the data. Pick one from the list or drop a pin.",
             )
         m_ids = np.asarray(matched, dtype=np.int64)
-        rts = _moment_rts(g, mom, m_ids, reach.dH, reach.dR, reach.fa, reach.ra)
-        if not np.any(np.isfinite(rts)):
-            dH_w, dR_w = reach.wide_dists(g, cfg)
-            rts = _moment_rts(g, mom, m_ids, dH_w, dR_w, reach.fa, reach.ra)
-        if not np.any(np.isfinite(rts)):
-            m_full, _, _ = g._matrix(g.time_s)
-            mt_full = _rev_time_matrix(g)
-            dH_u = dijkstra(m_full, directed=True, indices=reach.node)
-            dR_u = dijkstra(mt_full, directed=True, indices=reach.node)
-            rts = _moment_rts(g, mom, m_ids, dH_u, dR_u, reach.fa, reach.ra)
+        rts = reach.round_trips(g, cfg, lambda dH, dR: _moment_rts(g, mom, m_ids, dH, dR))
         best_idx = int(np.argmin(rts))
         rt_min = float(rts[best_idx])
-        if not np.isfinite(rt_min) or rt_min > float(cfg["anchor_reach_frac"]) * B:
-            rt_m = int(math.ceil(rt_min / 60.0)) if np.isfinite(rt_min) else int(cfg["max_minutes"]) + 1
-            need_m = _needed_minutes(rt_min, cfg) if np.isfinite(rt_min) else int(cfg["max_minutes"])
-            raise LoopError(
-                "anchor_out_of_reach",
-                f"That place is about {rt_m} min there and back on the fastest roads. Choose {need_m} min or more.",
-                round_trip_min=rt_m,
-                needed_min=need_m,
-            )
+        _check_reach(rt_min, B, cfg)
         best_mid = int(m_ids[best_idx])
         return Anchor(
             kind="feature",
@@ -417,26 +399,8 @@ def resolve_anchor(ctx: Context, reach: Reach, steer: Steer, cfg: dict | None = 
     req_lat, req_lon = float(steer.point[0]), float(steer.point[1])
     snapped, snap_m = g.snap(req_lat, req_lon)
     if snap_m <= float(cfg["anchor_snap_m"]):
-        rt_min = float(reach.dH[snapped] + reach.dR[snapped])
-        if not np.isfinite(rt_min):
-            dH_w, dR_w = reach.wide_dists(g, cfg)
-            rt_min = float(dH_w[snapped] + dR_w[snapped])
-        if not np.isfinite(rt_min):
-            m_full, _, _ = g._matrix(g.time_s)
-            mt_full = _rev_time_matrix(g)
-            rt_min = float(
-                dijkstra(m_full, directed=True, indices=reach.node)[snapped]
-                + dijkstra(mt_full, directed=True, indices=reach.node)[snapped]
-            )
-        if not np.isfinite(rt_min) or rt_min > float(cfg["anchor_reach_frac"]) * B:
-            rt_m = int(math.ceil(rt_min / 60.0)) if np.isfinite(rt_min) else int(cfg["max_minutes"]) + 1
-            need_m = _needed_minutes(rt_min, cfg) if np.isfinite(rt_min) else int(cfg["max_minutes"])
-            raise LoopError(
-                "anchor_out_of_reach",
-                f"That place is about {rt_m} min there and back on the fastest roads. Choose {need_m} min or more.",
-                round_trip_min=rt_m,
-                needed_min=need_m,
-            )
+        rt_min = float(reach.round_trips(g, cfg, lambda dH, dR: dH[snapped] + dR[snapped]))
+        _check_reach(rt_min, B, cfg)
         pt = (float(g.node_lat[snapped]), float(g.node_lon[snapped]))
         return Anchor(
             kind="point",
@@ -471,26 +435,9 @@ def resolve_anchor(ctx: Context, reach: Reach, steer: Steer, cfg: dict | None = 
             else:
                 m_ids = np.asarray([near_id], dtype=np.int64)
                 shore_name = str(mom.label[near_id]) if mom.label[near_id] else None
-            rts = _moment_rts(g, mom, m_ids, reach.dH, reach.dR, reach.fa, reach.ra)
-            if not np.any(np.isfinite(rts)):
-                dH_w, dR_w = reach.wide_dists(g, cfg)
-                rts = _moment_rts(g, mom, m_ids, dH_w, dR_w, reach.fa, reach.ra)
-            if not np.any(np.isfinite(rts)):
-                m_full, _, _ = g._matrix(g.time_s)
-                mt_full = _rev_time_matrix(g)
-                dH_u = dijkstra(m_full, directed=True, indices=reach.node)
-                dR_u = dijkstra(mt_full, directed=True, indices=reach.node)
-                rts = _moment_rts(g, mom, m_ids, dH_u, dR_u, reach.fa, reach.ra)
+            rts = reach.round_trips(g, cfg, lambda dH, dR: _moment_rts(g, mom, m_ids, dH, dR))
             rt_min = float(np.min(rts))
-            if not np.isfinite(rt_min) or rt_min > float(cfg["anchor_reach_frac"]) * B:
-                rt_m = int(math.ceil(rt_min / 60.0)) if np.isfinite(rt_min) else int(cfg["max_minutes"]) + 1
-                need_m = _needed_minutes(rt_min, cfg) if np.isfinite(rt_min) else int(cfg["max_minutes"])
-                raise LoopError(
-                    "anchor_out_of_reach",
-                    f"That place is about {rt_m} min there and back on the fastest roads. Choose {need_m} min or more.",
-                    round_trip_min=rt_m,
-                    needed_min=need_m,
-                )
+            _check_reach(rt_min, B, cfg)
             in_reach = m_ids[rts <= float(cfg["target_max_rt_frac"]) * B]
             if len(in_reach) == 0:
                 in_reach = m_ids[rts <= float(cfg["anchor_reach_frac"]) * B]
@@ -546,11 +493,10 @@ def features_in_reach(
 
     wide_lim = longest_loop_s(60.0 * float(max_m), cfg)
     m_mat, _, _ = g._matrix(g.time_s)
-    mt_mat = _rev_time_matrix(g)
+    mt_mat = g.rev_time_matrix()
     dH = dijkstra(m_mat, directed=True, indices=H, limit=wide_lim)
     dR = dijkstra(mt_mat, directed=True, indices=H, limit=wide_lim)
-    fa, ra = edge_arcs(g)
-    rts = _moment_rts(g, mom, mom.id, dH, dR, fa, ra)
+    rts = _moment_rts(g, mom, mom.id, dH, dR)
 
     feat_arr = mom.feature if mom.feature is not None else np.full(len(mom.id), None, dtype=object)
     body_arr = mom.body if mom.body is not None else feat_arr
@@ -697,9 +643,7 @@ def _build_candidates(
         else None
     )
     region = reach.region
-    fa, ra = reach.fa, reach.ra
     dH, dR = reach.dH, reach.dR
-    t_arc_all = g.time_s[g.arc_edge]
 
     reg_edges = np.flatnonzero(region[g.u] & region[g.v])
     mlon, mlat = _edge_midpoints_lonlat(g, reg_edges)
@@ -721,13 +665,13 @@ def _build_candidates(
     if len(mom.id):
         mom_edge_mask[mom.edge] = True
         mom_edge_mask |= mom.of_edge >= 0
+        fa, ra = edge_arcs(g, mom.edge)
         for k in range(len(mom.id)):
-            e = int(mom.edge[k])
             val = float(mom.m[k]) ** 2
             if q_mom is not None:
                 val *= float(q_mom[k])
             mid = int(mom.id[k])
-            for a in (int(fa[e]), int(ra[e])):
+            for a in (int(fa[k]), int(ra[k])):
                 if a >= 0 and region[g.arc_tail[a]] and region[g.arc_head[a]]:
                     raw_rows.append((int(g.arc_tail[a]), int(g.arc_head[a]), a, mid, val))
 
@@ -749,6 +693,7 @@ def _build_candidates(
             cells: dict[tuple[int, int], list[int]] = {}
             for pos_i, cell_key in enumerate(zip(cx.tolist(), cy.tolist())):
                 cells.setdefault(cell_key, []).append(int(q_idx[pos_i]))
+            fa, ra = edge_arcs(g, reg_edges)
             seed_val_max = float(cfg["seed_value"])
             seed_full = float(cfg["seed_full_m"])
             for members in cells.values():
@@ -764,7 +709,7 @@ def _build_candidates(
                 e = int(reg_edges[best_local])
                 val = seed_val_max * min(1.0, tot_ls / max(seed_full, 1e-9))
                 key = -1 - e
-                for a in (int(fa[e]), int(ra[e])):
+                for a in (int(fa[best_local]), int(ra[best_local])):
                     if a >= 0 and region[g.arc_tail[a]] and region[g.arc_head[a]]:
                         raw_rows.append((int(g.arc_tail[a]), int(g.arc_head[a]), a, key, val))
 
@@ -778,7 +723,7 @@ def _build_candidates(
 
     vias: list[_Via] = []
     for i, (tail, head, arc, key, val) in enumerate(raw_rows):
-        ta = float(t_arc_all[arc])
+        ta = float(g.time_s[g.arc_edge[arc]])
         t_out = float(dH[tail] + ta)
         t_back = float(dR[head])
         rt = t_out + t_back
@@ -956,8 +901,6 @@ class _LoopBuilder:
 
     def arcs_on(self, G: CostGraph, path: np.ndarray) -> np.ndarray:
         """Arc of every step of a node path."""
-        if len(path) < 2:
-            return np.zeros(0, dtype=np.int64)
         r = self.rows[path]
         return G.arcs_between(r[:-1], r[1:])
 
@@ -1167,7 +1110,8 @@ def _through_town(builder: _LoopBuilder, route: Route, mid: int) -> list[Route]:
     a, b = np.unravel_index(int(np.argmax(np.hypot(x[:, None] - x, y[:, None] - y))), (len(ends), len(ends)))
     cum = np.concatenate([[0.0], np.cumsum(g.time_s[route.edges])])
     nodes = np.asarray(route.nodes, dtype=np.int64)
-    arcs = np.where(route.reversed, builder.reach.ra[route.edges], builder.reach.fa[route.edges])
+    forward, back = edge_arcs(g, route.edges)
+    arcs = np.where(route.reversed, back, forward)
     out = []
     for s1, s2 in ((int(ends[a]), int(ends[b])), (int(ends[b]), int(ends[a]))):
         # stay on the main street unless it has a gap
@@ -1636,7 +1580,7 @@ def _run_loop_pass(
 
     # 4.4-4.6 Build loops under work cap
     t0 = time.monotonic()
-    n_arcs = max(len(reach.arcs), 1)
+    n_arcs = max(reach.arcs, 1)
     c_lo, c_hi = int(cfg["dijkstra_count_range"][0]), int(cfg["dijkstra_count_range"][1])
     max_dijkstras = int(np.clip(math.floor(float(cfg["dijkstra_work_arcs"]) / n_arcs), c_lo, c_hi))
 
@@ -2046,7 +1990,7 @@ def loops(
         kept=kept_count,
         built=built_count,
         dijkstras=dijkstra_count,
-        region_arcs=int(len(reach.arcs)),
+        region_arcs=reach.arcs,
         seconds=secs,
         note=note,
         history=dict(active_history.diagnostics) if active_history is not None else None,
