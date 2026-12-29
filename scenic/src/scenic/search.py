@@ -49,6 +49,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -308,7 +309,7 @@ def edge_arcs(g: RoadGraph) -> tuple[np.ndarray, np.ndarray]:
 # Context (loaded once per process)
 
 
-@dataclass
+@dataclass(eq=False)  # compared by identity: a key of the caches below
 class Moments:
     id: np.ndarray
     m: np.ndarray
@@ -362,6 +363,38 @@ class Moments:
         z = np.zeros(0)
         return cls(np.zeros(0, np.int64), z, z, z, z, z, np.zeros(0, np.int64), np.zeros(0, object),
                    np.zeros(0, object), np.full(n_edges, -1, np.int32), np.zeros(0, object), np.zeros(0, object))
+
+
+@lru_cache(maxsize=2)
+def _street_lengths(mom: Moments, g: RoadGraph) -> dict[int, float]:
+    """Length of the main street of every town."""
+    at = np.flatnonzero(mom.town_of_edge >= 0)
+    at = at[np.argsort(mom.town_of_edge[at], kind="stable")]
+    ids, first = np.unique(mom.town_of_edge[at], return_index=True)
+    return {int(i): g.length_m[e].sum() for i, e in zip(ids, np.split(at, first[1:]))}
+
+
+@lru_cache(maxsize=2)
+def _moment_cells(mom: Moments, radius: float) -> tuple[np.ndarray, float, float, float]:
+    """A coarse grid (cells, west edge, south edge, cell size), false where no
+    moment but a town center can be within `radius`: 2 MB for a dozen states."""
+    size, x, y = 10 * radius, mom.x[~mom.is_town], mom.y[~mom.is_town]
+    if not len(x):
+        return np.zeros((1, 1), bool), 0.0, 0.0, size
+    west, south = x.min() - 2 * radius, y.min() - 2 * radius
+    sides = np.array([-1.001, 1.001]) * radius
+    i, j = (((v[:, None] + sides - v0) / size).astype(int) for v, v0 in ((x, west), (y, south)))
+    cells = np.zeros((i.max() + 2, j.max() + 2), bool)  # the last row and column stay false: outside
+    cells[i[:, [0, 0, 1, 1]], j[:, [0, 1, 0, 1]]] = True
+    return cells, west, south, size
+
+
+def _near_moments(px: np.ndarray, py: np.ndarray, mom: Moments, radius: float) -> np.ndarray:
+    """Which points may be within `radius` of a moment, town centers aside."""
+    cells, west, south, size = _moment_cells(mom, radius)
+    i, j = (np.clip(np.floor((v - v0) / size), -1, k - 1).astype(int)
+            for v, v0, k in ((px, west, cells.shape[0]), (py, south, cells.shape[1])))
+    return np.flatnonzero(cells[i, j])
 
 
 REASONS = ("water", "hills", "views", "countryside")  # the four signals of the raw score: W, H, V, L
@@ -460,13 +493,21 @@ def _to5070(lon, lat):
     return np.asarray(x), np.asarray(y)
 
 
+def _projected(route: Route) -> tuple[np.ndarray, np.ndarray]:
+    """The points of the route in EPSG:5070 (kept with it: several checks need them)."""
+    if "_xy" not in vars(route):
+        geo = np.asarray(route.geometry, dtype=np.float64).reshape(-1, 2)
+        route._xy = _to5070(geo[:, 0], geo[:, 1])
+    return route._xy
+
+
 def _densify(x, y, step: float, free: np.ndarray | None = None):
     """Points every <= step along the polyline, with distance along it
     (segments marked in `free` add none)."""
     seg = np.hypot(np.diff(x), np.diff(y))
     k = np.maximum(1, np.ceil(seg / step).astype(np.int64))
     i = np.repeat(np.arange(len(seg)), k)
-    f = np.concatenate([np.arange(kk) / kk for kk in k]) if len(k) else np.zeros(0)
+    f = spans(np.zeros(len(k), int), k) / k[i]
     px = np.concatenate([x[i] + f * (x[i + 1] - x[i]), x[-1:]])
     py = np.concatenate([y[i] + f * (y[i + 1] - y[i]), y[-1:]])
     if free is not None:
@@ -480,8 +521,10 @@ def ramp_segments(g: RoadGraph, route: Route) -> np.ndarray | None:
     """Which segments of the route's geometry are interchange ramps."""
     if g.edges_table is None or "highway" not in g.edges_table.column_names:
         return None
-    ramp = np.array([str(h).endswith("_link") for h in
-                     g.edges_table.column("highway").take(route.edges).to_pylist()], dtype=bool)
+    import pyarrow.compute as pc
+
+    kind = g.edges_table.column("highway").take(route.edges).cast("string").fill_null("")
+    ramp = pc.ends_with(kind, "_link").to_numpy()
     if g.geom_off is None:
         return ramp
     return np.repeat(ramp, g.geom_off[route.edges + 1] - g.geom_off[route.edges] - 1)
@@ -503,10 +546,9 @@ def has_spur(route: Route, radius_m: float = 150.0, min_distance_m: float = 1500
 
     if len(np.unique(route.nodes)) < len(route.nodes) or len(np.unique(route.edges)) < len(route.edges):
         return True
-    geo = np.asarray(route.geometry, dtype=np.float64)
-    if len(geo) < 2:
+    x, y = _projected(route)
+    if len(x) < 2:
         return False
-    x, y = _to5070(geo[:, 0], geo[:, 1])
     px, py, along = _densify(x, y, radius_m / 2, ramps)
     if along[-1] <= min_distance_m:
         return False
@@ -514,24 +556,32 @@ def has_spur(route: Route, radius_m: float = 150.0, min_distance_m: float = 1500
     segments = np.stack([points[:-1], points[1:]], axis=1)
     # Each segment is <= radius/2 long. Midpoints within 1.5 * radius
     # include every pair of segments whose actual separation is <= radius.
-    pairs = cKDTree(segments.mean(axis=1)).query_pairs(radius_m * 1.5, output_type="ndarray")
-    if not len(pairs):
+    # Stretches of 8 segments (all within 2 * radius of the middle of their
+    # ends) show first which segments can have such a partner far along.
+    first = np.arange(0, len(segments), 8)
+    last = np.minimum(first + 8, len(segments))
+    i, j = cKDTree((points[first] + points[last]) / 2).query_pairs(radius_m * 5.5, output_type="ndarray").T
+    some = np.zeros(len(first), bool)
+    far = along[last[j]] - along[first[i]] > min_distance_m
+    some[i[far]] = some[j[far]] = True
+    some = np.flatnonzero(np.repeat(some, last - first))
+    if not len(some):
         return False
-    i, j = pairs.T
+    i, j = some[cKDTree(segments[some].mean(axis=1)).query_pairs(radius_m * 1.5, output_type="ndarray")].T
     possible = along[j + 1] - along[i] > min_distance_m
     i, j = i[possible], j[possible]
     if not len(i):
         return False
-    lines = shapely.linestrings(segments)
-    near = shapely.distance(lines[i], lines[j]) <= radius_m
-    i, j = i[near], j[near]
+    one, two = shapely.linestrings(segments[i]), shapely.linestrings(segments[j])
+    near = shapely.distance(one, two) <= radius_m
+    i, j, one, two = i[near], j[near], one[near], two[near]
     if not len(i):
         return False
     # Minimize spatial distance over the segment pair subject to the
     # required separation along the route. Interior optima are the usual
     # closest points; on the constraint boundary both positions move the
     # same distance along their respective segments.
-    closest = shapely.get_coordinates(shapely.shortest_line(lines[i], lines[j])).reshape(-1, 2, 2)
+    closest = shapely.get_coordinates(shapely.shortest_line(one, two)).reshape(-1, 2, 2)
     li, lj = along[i + 1] - along[i], along[j + 1] - along[j]
     si = along[i] + (li > 0) * np.linalg.norm(closest[:, 0] - points[i], axis=1)
     sj = along[j] + (lj > 0) * np.linalg.norm(closest[:, 1] - points[j], axis=1)
@@ -573,6 +623,9 @@ def passed_moments(route: Route, g: RoadGraph, mom: Moments, cfg: dict) -> tuple
     does not count."""
     from scipy.spatial import cKDTree
 
+    memo = vars(route).get("_passed")  # asked for again when the route is scored
+    if memo is not None and memo[0] is mom and memo[1] is cfg:
+        return memo[2]
     radius = cfg["moment_radius_m"]
     pos: dict[int, float] = {}
     e = route.edges
@@ -587,23 +640,25 @@ def passed_moments(route: Route, g: RoadGraph, mom: Moments, cfg: dict) -> tuple
         on = mom.town_of_edge[e]
         for mid in np.unique(on[on >= 0]):
             driven = g.length_m[np.unique(e[on == mid])].sum()
-            if driven >= cfg.get("town_drive_frac", 0.4) * g.length_m[mom.town_of_edge == mid].sum():
+            if driven >= cfg.get("town_drive_frac", 0.4) * _street_lengths(mom, g)[int(mid)]:
                 k = int(np.flatnonzero(on == mid)[0])
                 pos[int(mid)] = start[k] + 0.5 * g.length_m[e[k]]
-    geo =np.asarray(route.geometry, dtype=np.float64)
-    if len(geo) >= 2:
-        x, y = _to5070(geo[:, 0], geo[:, 1])
-        sel = np.flatnonzero(~mom.is_town & (mom.x >= x.min() - radius) & (mom.x <= x.max() + radius)
-                             & (mom.y >= y.min() - radius) & (mom.y <= y.max() + radius))
+    x, y = _projected(route)
+    if len(x) >= 2:
+        px, py, s = _densify(x, y, radius / 4)
+        near = _near_moments(px, py, mom, radius)
+        px, py, s = px[near], py[near], s[near]
+        sel = np.flatnonzero(~mom.is_town & (mom.x >= px.min() - radius) & (mom.x <= px.max() + radius)
+                             & (mom.y >= py.min() - radius) & (mom.y <= py.max() + radius)) if len(near) else near
         if len(sel):
-            px, py, s = _densify(x, y, radius / 4)
             d, i = cKDTree(np.column_stack([px, py])).query(np.column_stack([mom.x[sel], mom.y[sel]]),
                                                             distance_upper_bound=radius)
             for j in np.flatnonzero(np.isfinite(d)):
                 mid = int(mom.id[sel[j]])
                 pos[mid] = min(pos.get(mid, np.inf), s[i[j]])
     ids = np.asarray(sorted(pos, key=lambda k: pos[k]), dtype=np.int64)
-    return ids, np.asarray([pos[k] for k in ids])
+    route._passed = mom, cfg, (ids, np.asarray([pos[k] for k in ids]))
+    return route._passed[2]
 
 
 def edge_point_ends(g: RoadGraph, edges: np.ndarray) -> np.ndarray:
@@ -1248,7 +1303,7 @@ def search(
             gaps = [(p[1], q[0], T.cost(p[1], q[0])) for p, q in zip(anchors, anchors[1:])]
             # Look at small detours first: when the best of them beats what the best
             # moment would earn just past them, there is no need to look further.
-            reach, j = 600.0, None
+            reach, j = 150.0, None
             while True:
                 best_delta = np.full(len(all_arcs), np.inf)
                 best_gap = np.zeros(len(all_arcs), np.int64)
@@ -1266,9 +1321,10 @@ def search(
                 if len(f):
                     rk = worth[f] / np.maximum(best_delta[f] / 60, cfg["via_min_extra_min"])
                     j = f[int(np.argmax(rk))]
-                if reach >= cap_s - cur_T or (len(f) and rk.max() > worth.max() / (reach / 60)):
+                enough = 60 * worth.max() / rk.max() if len(f) else np.inf
+                if reach >= cap_s - cur_T or reach > enough:
                     break
-                reach *= 4
+                reach = min(4 * reach, 1.001 * enough)
             if j is None:
                 break
             seq = seq[:best_gap[j]] + [tuple(int(v) for v in all_arcs[j])] + seq[best_gap[j]:]
