@@ -172,9 +172,10 @@ class CostGraph:
         cost, self.arc = aset.cheapest(np.maximum(np.asarray(arc_cost, dtype=np.float64), MIN_COST))
         self.fwd = csr_matrix((cost, aset.indices, aset.indptr), shape=(self.n, self.n))
         self._rev: csr_matrix | None = None
-        self._trees: dict = {}  # (root, reverse) -> (limit, distance, next node towards the root)
-        self._goal: tuple | None = None
-        self._aim: tuple | None = None
+        self._trees: dict = {}  # (root, reverse) -> (potential, limit, distance, next node towards the root)
+        self._goal: tuple | None = None  # (node, distance to it, next node) for every node
+        self._far: tuple | None = None  # (node, distance from it, node before)
+        self._aim: tuple | None = None  # the matrices of `aim`, forward and reverse
 
     @property
     def rev(self) -> csr_matrix:
@@ -183,48 +184,56 @@ class CostGraph:
             self._rev = csr_matrix((self.fwd.data[r.data], r.indices, r.indptr), shape=(self.n, self.n))
         return self._rev
 
-    def _grow(self, root: int, reverse: bool, limit: float) -> tuple[np.ndarray, np.ndarray]:
-        """(distance, next node towards the root) for a root that has no full
-        tree. After `aim` this is the detour, and so is `limit`."""
-        k = (int(root), bool(reverse))
+    def _grow(self, root: int, reverse: bool, limit: float, radius: float = np.inf) -> tuple:
+        """(potential, distance, next node towards the root) of a tree that
+        holds every node within `limit` and `radius`, as in `dist`. With a
+        potential the distance is the detour from the way that points."""
+        k, pot = (int(root), bool(reverse)), None
         if self._aim is not None:
-            limit = min(limit, self._aim[3] - self._aim[1][0][root] - self._goal[1][root])
+            limit = min(limit, self._cap - self._far[1][root] - self._goal[1][root])
+            pot = (self._far if reverse else self._goal)[1]
+            # the ellipse around the way ahead, or the circle around the root: whichever is smaller
+            if (pot[root] + limit) * np.sqrt(limit * (2 * pot[root] + limit)) > 4 * radius**2:
+                pot, limit = None, radius
         hit = self._trees.pop(k, None)
-        if hit is None or hit[0] < limit:
-            m = self._aim[2][reverse] if self._aim is not None else self.rev if reverse else self.fwd
-            hit = (limit, *dijkstra(m, directed=True, indices=k[0], return_predecessors=True, limit=limit))
+        if hit is None or (hit[0] is not pot or hit[1] < limit):
+            m = self._aim[reverse] if pot is not None else self.rev if reverse else self.fwd
+            hit = (pot, limit, *dijkstra(m, directed=True, indices=k[0], return_predecessors=True, limit=limit))
         while len(self._trees) >= self.MAX_TREES:
             self._trees.pop(next(iter(self._trees)))
         self._trees[k] = hit
-        return hit[1:]
+        return hit[0], *hit[2:]
 
-    def dist(self, root: int, at=slice(None), reverse: bool = False, limit: float = np.inf) -> np.ndarray:
+    def _known(self, root: int, reverse: bool, end: int) -> tuple | None:
+        """A tree at hand from `root` (to it with `reverse`) that holds `end`, as in `_grow`."""
+        whole = self._goal if reverse else self._far
+        if whole is not None and root == whole[0]:
+            return None, *whole[1:]
+        hit = self._trees.get((int(root), bool(reverse)))
+        return (hit[0], *hit[2:]) if hit is not None and np.isfinite(hit[2][end]) else None
+
+    def dist(self, root: int, at=slice(None), reverse: bool = False, limit: float = np.inf,
+             radius: float = np.inf) -> np.ndarray:
         """Distances from `root` (to it with `reverse`) for the nodes `at`.
-        Nodes further than `limit` may be missing (infinite distance). After
-        `aim`, `limit` is the detour, not the distance."""
-        if reverse and self._goal is not None and root == self._goal[0]:
-            return self._goal[1][at]
-        if self._aim is None:
-            return self._grow(root, reverse, limit)[0][at]
-        start, far = self._aim[:2]
-        if not reverse and root == start:
-            return far[0][at]
-        pot = far[0] if reverse else self._goal[1]
-        return self._grow(root, reverse, limit)[0][at] + (pot[root] - pot[at])
+        Nodes further than `limit` or `radius` may be missing (infinite
+        distance). After `aim`, `limit` is the detour, not the distance."""
+        whole = self._goal if reverse else self._far
+        if whole is not None and root == whole[0]:
+            return whole[1][at]
+        pot, d, _ = self._grow(root, reverse, limit, radius)
+        return d[at] if pot is None else d[at] + (pot[root] - pot[at])
 
     def tree(self, root: int, reverse: bool = False, limit: float = np.inf) -> tuple[np.ndarray, np.ndarray | None]:
         """(dist, pred) from `root` (reverse: distances to `root`, pred is
         None), with `limit` as in `dist`."""
         d = self.dist(root, reverse=reverse, limit=limit)
-        if reverse:
-            return d, None
-        whole = self._aim is not None and root == self._aim[0]
-        return d, self._aim[1][1] if whole else self._grow(root, reverse, limit)[1]
+        return d, None if reverse else (self._known(root, False, root) or self._grow(root, False, limit))[2]
 
     def lead_to(self, dst: int) -> None:
         """Grow the one tree that leads to `dst` from everywhere; `path` then
         reads every path to `dst` off it."""
         self._goal = (int(dst), *dijkstra(self.rev, directed=True, indices=int(dst), return_predecessors=True))
+        self._rev = None  # rarely needed again
 
     def aim(self, src: int, dst: int, cap: float = np.inf) -> None:
         """From here on, trees cover only what a path src -> dst through their
@@ -234,42 +243,39 @@ class CostGraph:
         the distance found is the detour on the way to `dst`."""
         if self._goal is None:
             self.lead_to(dst)
-        far = self.tree(src)
-        self._aim = (int(src), far, (charged(self.fwd, self._goal[1]), charged(self.rev, far[0])), float(cap))
+        self._far, self._cap = (int(src), *self.tree(src)), float(cap)
+        self._aim = charged(self.fwd, self._goal[1]), charged(self.rev, self._far[1])
         self._trees.clear()
-        self._rev = None
 
-    def _join(self, src: int, dst: int, limit: float) -> tuple[bool, np.ndarray, np.ndarray] | None:
-        """(reverse, dist, next) of a tree holding both ends: one at hand, or
-        a new one on the side with the smaller detour. It grows step by step,
-        as most paths need far less than `limit`, the most they can cost."""
+    def _join(self, src: int, dst: int, limit: float) -> tuple[bool, tuple] | None:
+        """(reverse, tree) for a tree holding both ends: one at hand, or a new
+        one, after `aim` on the side with the smaller detour. That grows step
+        by step, as most paths need far less than `limit`, the most they can cost."""
         for reverse, root, end in ((False, src, dst), (True, dst, src)):
-            hit = self._trees.get((int(root), reverse))
-            if hit is not None and np.isfinite(hit[1][end]):
-                return reverse, *hit[1:]
+            hit = self._known(root, reverse, end)
+            if hit is not None:
+                return (reverse, hit) if np.isfinite(hit[1][end]) else None
         reverse, looks = False, (limit,)
         if self._aim is not None:
-            far, to = self._aim[1][0], self._goal[1]
+            far, to = self._far[1], self._goal[1]
             ahead, back = limit + to[dst] - to[src], limit + far[src] - far[dst]
-            reverse = bool(back < ahead)
-            looks = (300.0, 1200.0, 4800.0, min(ahead, back))
+            reverse, looks = bool(back < ahead), (300.0, 1200.0, 4800.0, min(ahead, back))
         for look in looks:
-            d, onward = self._grow(dst if reverse else src, reverse, min(look, looks[-1]))
-            if np.isfinite(d[src if reverse else dst]):
-                return reverse, d, onward
+            hit = self._grow(dst if reverse else src, reverse, min(look, looks[-1]))
+            if np.isfinite(hit[1][src if reverse else dst]):
+                return reverse, hit
             if look >= looks[-1]:
                 break
         return None
 
     def cost(self, src: int, dst: int) -> float:
         """Cost of the cheapest path, infinite when `aim` rules it out."""
-        if self._goal is not None and dst == self._goal[0]:
-            return float(self._goal[1][src])
-        if self._aim is None or src == self._aim[0]:
-            return float(self.dist(src, dst))
         hit = self._join(src, dst, np.inf)
-        pot, a, b = (self._aim[1][0], dst, src) if hit and hit[0] else (self._goal[1], src, dst)
-        return float(hit[1][b] + pot[a] - pot[b]) if hit else np.inf
+        if hit is None:
+            return np.inf
+        root, end = (dst, src) if hit[0] else (src, dst)
+        pot, d, _ = hit[1]
+        return float(d[end] if pot is None else d[end] + (pot[root] - pot[end]))
 
     def arcs_between(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
         at = self.aset.entries(a, b)
@@ -279,19 +285,11 @@ class CostGraph:
 
     def path(self, src: int, dst: int, limit: float = np.inf) -> np.ndarray | None:
         """Node path src -> dst; None when there is none within `limit`."""
-        if self._goal is not None and dst == self._goal[0]:
-            _, d, onward = self._goal
-            return walk(onward, src, dst) if np.isfinite(d[src]) else None
-        if self._aim is not None and src == self._aim[0]:
-            (d, back), reverse = self._aim[1], False
-        else:
-            hit = self._join(src, dst, limit)
-            if hit is None:
-                return None
-            reverse, d, back = hit
-        if reverse:
-            return walk(back, src, dst)
-        return walk(back, dst, src)[::-1] if np.isfinite(d[dst]) else None
+        hit = self._join(src, dst, limit)
+        if hit is None:
+            return None
+        reverse, (_, _, onward) = hit
+        return walk(onward, src, dst) if reverse else walk(onward, dst, src)[::-1]
 
 
 def edge_arcs(g: RoadGraph) -> tuple[np.ndarray, np.ndarray]:
@@ -1113,8 +1111,8 @@ def search(
     t0 = float(dA[dst])
     cap_s = min(cap * t0, max_s)
     bound = cap_s * (1 + 1e-9) + 1e-6
-    # A node further than `reach` from A has to be within `rest` of B; one further than both is out.
-    rest = max(bound - reach, 0.0)
+    # Any route under the cap has a node halfway: one further than `reach` from A has to be within `rest` of B.
+    rest = max(bound - reach, bound / 2)
     dB = dijkstra(g.rev_time_matrix(), directed=True, indices=dst, limit=rest)
     near = np.isfinite(dA) | np.isfinite(dB)
     np.minimum(dA, reach, out=dA)  # from here on never more than the true times
@@ -1125,11 +1123,12 @@ def search(
     aset = ArcSet(g, nodes)
     T = aset.graph(g.time_s[aset.edge])
     low, (a_, b_) = dA[nodes], aset.row[[src, dst]].tolist()
-    back = dijkstra(charged(T.rev, low), directed=True, indices=b_, limit=bound - low[b_])
-    keep = np.flatnonzero(np.isfinite(back))
+    to_dst, onward = dijkstra(T.rev, directed=True, indices=b_, limit=bound, return_predecessors=True)
+    keep = np.flatnonzero(low + to_dst <= bound)
     secs["r2"] = time.monotonic() - t_start
-    nodes = nodes[keep[np.argsort((low[keep] * (65535 / bound)).astype(np.uint16), kind="stable")]]
-    del dA, dB, near, low, back, keep, T
+    keep = keep[np.argsort((low[keep] * (65535 / bound)).astype(np.uint16), kind="stable")]
+    to_dst, onward, nodes = to_dst[keep], nodes[np.maximum(onward[keep], 0)], nodes[keep]
+    del dA, dB, near, low, keep, T
     aset = ArcSet(g, nodes)
     a_, b_ = aset.row[[src, dst]].tolist()
     time_e, dull_e = g.time_s[aset.edge], 1 - S[aset.edge]
@@ -1153,24 +1152,41 @@ def search(
             cost = cost * (1 + cfg["reuse_penalty"] * used[edges])
         return float(cost.sum()) * (1 + 1e-9) + 1e-6
 
-    def best_route(lam: float, used: np.ndarray | None = None) -> Route:
-        """Cheapest route at `lam`. Costs grow linearly with lambda, so between two lambdas of `to_b` the
-        blend of the costs to B never exceeds the true one, and it steers the search (A*). No route built
-        so far is cheaper than the best one, so the search can stop at the cost of the cheapest."""
-        G = GV if lam == lam_v and used is None else scenic_graph(lam, used)
-        lo = max(k for k in to_b if k <= lam)
-        hi = min((k for k in to_b if k >= lam), default=lo)
-        w = (lam - lo) / (hi - lo) if hi > lo else 0.0
-        pot = to_b[lo] if hi == lo else (1 - w) * to_b[lo] + w * to_b[hi]
-        known = min(path_cost(sr.edges, lam, used) for sr in kept.routes)
-        _, pred = dijkstra(charged(G.fwd, pot), directed=True, indices=a_, return_predecessors=True,
-                           limit=known - pot[a_])
-        q = walk(pred, b_, a_)[::-1]
-        return g.make_route(nodes[q], G.arcs_between(q[:-1], q[1:]))
+    to_b: dict[float, np.ndarray] = {}  # cost to B from every node, at a few lambdas
+
+    def best_routes(lams, guides, used: np.ndarray | None = None):
+        """Cheapest route at each of `lams`, in order. A tree to B from everywhere gives the ones at `guides`.
+        Costs grow linearly with lambda, so between two lambdas of `to_b` the blend of the costs to B never
+        exceeds the true one, and it steers the search for the others (A*)."""
+        paths = {}
+        for lam in guides:
+            G = GV if lam == lam_v and used is None else scenic_graph(lam, used)
+            if G._goal is None:
+                G.lead_to(b_)
+            to_b[lam], q = G._goal[1], G.path(a_, b_)
+            paths[lam] = q, G.arcs_between(q[:-1], q[1:])
+        for lam in lams:
+            if lam not in paths:
+                G = scenic_graph(lam, used)
+                lo, hi = max(k for k in to_b if k <= lam), min(k for k in to_b if k >= lam)
+                w = (lam - lo) / max(hi - lo, 1e-9)
+                pot = (1 - w) * to_b[lo] + w * to_b[hi]
+                m = charged(G.fwd, pot)
+                # no route built so far is cheaper than the best one, and that is mostly found well before
+                known = min(path_cost(sr.edges, lam, used) for sr in kept.routes) - pot[a_]
+                for limit in (known / 9, known / 3, known):
+                    d, pred = dijkstra(m, directed=True, indices=a_, return_predecessors=True, limit=limit)
+                    if np.isfinite(d[b_]):
+                        break
+                q = walk(pred, b_, a_)[::-1]
+                paths[lam] = q, G.arcs_between(q[:-1], q[1:])
+            yield lam, g.make_route(nodes[paths[lam][0]], paths[lam][1])
 
     t1 = time.monotonic()
     T = aset.graph(time_e)
+    T._goal = b_, to_dst, aset.row[onward]
     T.aim(a_, b_, bound + 1e-3)
+    dA_r, dB_r = T.dist(a_), T.dist(b_, reverse=True)
     p = T.path(a_, b_)
     fast = g.make_route(nodes[p], T.arcs_between(p[:-1], p[1:]), cost=t0)
     tt = g.time_s[fast.edges]
@@ -1178,33 +1194,30 @@ def search(
     kept = _Kept(min(cap * fast.time_s, max_s), cfg, g)
     kept.add(fast, "fastest")
 
-    # 2. lambda sweep, steered by the trees to B at lambda 0, via_lambda (also for step 4) and the largest one
+    # 2. lambda sweep
     lam_v = float(cfg["via_lambda"])
     GV = T if (lam_v == 0.0 and not hist_active) else scenic_graph(lam_v)
-    if GV is not T:
-        GV.lead_to(b_)
-    to_b = {0.0: T.dist(b_, reverse=True), lam_v: GV.dist(b_, reverse=True)}
-    top = float(max(*cfg["lambdas"], *cfg["alt_lambdas"], lam_v))
-    if top not in to_b:
-        to_b[top] = dijkstra(scenic_graph(top).rev, directed=True, indices=b_)
-    for lam in cfg["lambdas"]:
+    to_b[0.0] = dB_r
+    for lam, route in best_routes(cfg["lambdas"], {lam_v, max(*cfg["lambdas"], *cfg["alt_lambdas"], lam_v)}):
         if late():
             truncated = True
             break
-        kept.add(best_route(lam), f"lambda {lam:g}")
+        kept.add(route, f"lambda {lam:g}")
     secs["sweep"] = time.monotonic() - t1
 
-    # 3. alternatives: penalise edges already used
+    # 3. alternatives: penalise edges already used. Costs only rise from round to round, so the
+    # trees of the first one still never exceed the costs in the next.
     t1 = time.monotonic()
     for r in range(int(cfg["alt_rounds"])):
         used = np.zeros(g.n_edges, bool)
         for sr in kept.routes:
             used[sr.route.edges] = True
-        for lam in cfg["alt_lambdas"]:
+        guides = {min(cfg["alt_lambdas"]), max(cfg["alt_lambdas"])} if r == 0 else ()
+        for lam, route in best_routes(cfg["alt_lambdas"], guides, used):
             if late():
                 truncated = True
                 break
-            kept.add(best_route(lam, used), f"alt lambda {lam:g} #{r + 1}")
+            kept.add(route, f"alt lambda {lam:g} #{r + 1}")
     secs["alternatives"] = time.monotonic() - t1
 
     # 4. via moments
@@ -1215,7 +1228,6 @@ def search(
     if mom.body is not None:
         feat[:] = [f"town {b}" if t and b is not None else b for b, t in zip(mom.body, mom.is_town)]
     fast_feats = {feat[i] for i in on_fast} - {None}
-    dA_r, dB_r = T.dist(a_), T.dist(b_, reverse=True)
     m_by_id = mom.m ** float(cfg.get("moment_power", 1.0))
     if q_mom is not None:
         m_by_id = m_by_id * q_mom
@@ -1309,8 +1321,9 @@ def search(
                 best_gap = np.zeros(len(all_arcs), np.int64)
                 for gi, (p_out, q_in, leg) in enumerate(gaps):
                     look = min(reach, cap_s - cur_T) + leg + 1e-3
-                    dP = T.dist(p_out, all_arcs[:, 0], limit=look + dB_r[q_in] - dB_r[p_out])
-                    dQ = T.dist(q_in, all_arcs[:, 1], reverse=True, limit=look + dA_r[p_out] - dA_r[q_in])
+                    dP = T.dist(p_out, all_arcs[:, 0], limit=look + dB_r[q_in] - dB_r[p_out], radius=look)
+                    dQ = T.dist(q_in, all_arcs[:, 1], reverse=True, limit=look + dA_r[p_out] - dA_r[q_in],
+                                radius=look)
                     # to the microsecond: a moment driven out and back costs the same in either
                     # direction, and rounding noise must not choose between them
                     d = np.round(dP + t_all + dQ - leg, 6)
