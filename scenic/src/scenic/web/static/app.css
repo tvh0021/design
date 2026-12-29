@@ -195,24 +195,35 @@ button { font: 500 .875rem/1.2 var(--body); color: inherit; }
 
 /* ---- the drive profile ------------------------------------------------------------------- */
 #ribbon { position: relative; border-top: 1px solid var(--rule); padding: 0 var(--pad) 10px; }
-.ribbon-head { position: relative; height: 40px; display: flex; align-items: center; }
-.ribbon-key { flex: 1; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 24px; color: var(--mist); font-size: .8125rem; white-space: nowrap; }
+.ribbon-head { height: 40px; display: flex; align-items: center; gap: 20px; }
+.ribbon-key { position: relative; flex: 1; align-self: stretch; min-width: 0; display: flex; align-items: center; justify-content: space-between; gap: 24px; color: var(--mist); font-size: .8125rem; white-space: nowrap; }
 .ramp-key { display: flex; align-items: center; gap: 10px; }
 .ramp { width: 120px; height: 8px;
         background: linear-gradient(90deg, var(--s0) 20%, var(--s1) 20% 40%, var(--s2) 40% 60%, var(--s3) 60% 80%, var(--s4) 80%); }
 .stop-key { display: flex; gap: 18px; }
 .stop-key li { display: flex; align-items: center; gap: 6px; }
 .stop-key .glyph { color: var(--ink); }
-.ribbon-tip { position: absolute; left: 0; top: 50%; max-width: 100%; transform: translateY(-50%); color: var(--soft); white-space: nowrap;
+.ribbon-tip { position: absolute; visibility: visible; left: 0; top: 50%; max-width: 100%; transform: translateY(-50%); color: var(--soft); white-space: nowrap;
               overflow: hidden; text-overflow: ellipsis; pointer-events: none; }
 .ribbon-tip strong { color: var(--ink); font-variant-numeric: tabular-nums; margin-right: .5em; }
 .scrubbing .ribbon-key { visibility: hidden; }
+.strip-toggle { flex: none; align-self: stretch; padding: 0; border: 0; background: none; color: var(--mist); font-size: .8125rem; white-space: pre; cursor: pointer; }
+.phone-only { display: none; }
+.strip-toggle:hover { color: var(--cyan); }
+.strip-toggle::after { content: ""; display: inline-block; width: 7px; height: 7px; margin: 0 3px 3px 10px; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); }
+/* put away: only the line above stays; the profile keeps its width, so its dot and text still follow the road */
+.strip-shut #ribbon { padding-bottom: 0; }
+.strip-shut .profile { height: 0; overflow: hidden; visibility: hidden; }
+.strip-shut .strip-toggle::after { margin-bottom: -1px; transform: rotate(225deg); }
 /* a narrow ribbon (a small window beside the panel) keeps the whole key by saying less */
-@media (min-width: 901px) and (max-width: 1180px) {
+@media (min-width: 901px) and (max-width: 1270px) {
   .wide-only { display: none; }
-  .ribbon-key { gap: 14px; }
-  .ramp { width: 72px; }
-  .stop-key { gap: 12px; }
+  .ribbon-head, .ribbon-key { gap: 14px; }
+  .ramp { width: 60px; }
+  .stop-key { gap: 10px; }
+}
+@media (min-width: 901px) and (max-width: 1020px) {
+  .stop-key { display: none; }
 }
 .profile { position: relative; cursor: ew-resize; touch-action: none; user-select: none; -webkit-user-select: none; }
 .profile svg.plot { display: block; width: 100%; }
@@ -285,6 +296,7 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
    sheet with two fixed heights, so a drag means one thing on the map and another on the sheet ---- */
 @media (max-width: 900px) {
   :root { --nav: 48px; --pad: 16px; --sheet: min(292px, 46dvh); --over: 0px; }
+  body.strip-shut { --sheet: calc(min(292px, 46dvh) - 114px); }   /* lower by the profile's height (renderRibbon) */
   /* The open sheet stops short of what stands across the top of the map and of the map's credit
      lines, so neither covers the other: --over is the room those take, measured in app.js. */
   body.sheet-tall { --sheet: max(min(292px, 46dvh), min(660px, 76dvh, 100dvh - var(--nav) - var(--over))); }
@@ -306,6 +318,8 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
   .sheet-toggle::before { content: ""; position: absolute; top: 5px; left: 50%; width: 36px; height: 3px; margin-left: -18px; background: var(--line); }
   #ribbon { order: 1; flex: none; border-top: 0; padding-bottom: 6px; }
   .ribbon-head { height: 38px; }
+  .strip-toggle { position: absolute; top: -34px; right: var(--pad); height: 34px; padding-top: 8px; font-size: .75rem; }   /* in the handle's row: the text below needs the width */
+  .phone-only { display: inline; }
   .ramp-key span:first-child, .ramp-key span:last-child { font-size: .75rem; }
   .ramp { width: 64px; }
   .ribbon-key { gap: 10px; }
@@ -326,6 +340,7 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
   /* Loading a ready-made drive: the sheet keeps its shape while the file arrives. The ribbon and
      the route list hold their room, and the notice sits over the map, not in the list. */
   html[data-mode="demo"] #ribbon[hidden] { display: block; visibility: hidden; height: 158px; }
+  html[data-mode="demo"] .strip-shut #ribbon[hidden] { height: 38px; }
   html[data-mode="demo"] #results[hidden] { display: block; visibility: hidden; height: 60dvh; }
   html[data-mode="demo"] #busy { position: fixed; z-index: 1045; left: 50%; bottom: calc(var(--sheet) + 12px); transform: translateX(-50%); margin: 0;
                                  padding: 8px 14px; border: 1px solid var(--line); background: var(--glass); font-size: .8125rem; white-space: nowrap; }
@@ -379,6 +394,9 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
   .ramp { width: 44px; }
   .ramp-key { gap: 7px; }
 }
+@media (max-width: 340px) {
+  .phone-only { display: none; }
+}
 /* a phone on its side is too short to stack a sheet under the map, so the sheet stands beside it,
    always open, and the map keeps its full height (SHORT in app.js) */
 @media (max-width: 900px) and (max-height: 480px) {
@@ -386,7 +404,9 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
   #sheet { inset: var(--nav) auto 0 0; width: var(--side); height: auto; border-top: 0; border-right: 1px solid var(--line); transition: none; }
   .sheet-toggle { display: none; }
   .wide-only { display: none; }
-  #ribbon { padding-top: 6px; }
+  #ribbon, .strip-shut #ribbon { padding-block: 6px; }
+  .strip-toggle { display: none; }   /* putting the strip away would give the map nothing here */
+  .strip-shut .profile { height: auto; visibility: visible; }
   #map { inset: var(--nav) 0 0 var(--side); }
   #map .leaflet-bottom { bottom: 0; }
   .tabs { left: calc(var(--side) + var(--pad)); }

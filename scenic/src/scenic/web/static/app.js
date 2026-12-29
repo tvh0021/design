@@ -31,6 +31,7 @@
   const COORD_RE = /^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/;
   const HOME_KEY = "scenic.home"; // {lat, lon, label}; generic so a loop mode can start from it too
   const UNITS_KEY = "scenic.units"; // "mi" | "km"
+  const STRIP_KEY = "scenic.strip"; // "open" | "shut"
   const KM_PER_MI = 1.609344;
   const SNAP_NOTE_M = 500;
   const STATIC = document.documentElement.dataset.mode === "demo"; // built by `scenic demo build`
@@ -1036,7 +1037,7 @@
       if (DEMO && !$(id).hidden) for (const c of $(id).querySelectorAll("*")) top = Math.max(top, c.getBoundingClientRect().bottom);
     }
     if (LIVE && !$("plan-bar").hidden) top = Math.max(top, $("plan-bar").getBoundingClientRect().bottom);
-    const low = SHORT.matches ? 0 : Math.min(292, 0.46 * window.innerHeight); // --sheet in app.css
+    const low = SHORT.matches ? 0 : Math.min(292, 0.46 * window.innerHeight) - (document.body.classList.contains("strip-shut") ? 114 : 0); // --sheet in app.css
     const box = $("map").getBoundingClientRect();
     let above = Math.max(0, top - box.top) + 22, below = low + (SHORT.matches ? 30 : 58);
     // never more room set aside than the map has: the fit would then go to street level
@@ -1061,11 +1062,13 @@
 
   // Bring a route into view unless all of it already is.
   function showWhole(r) {
-    if (!r.line.length) return;
+    if (!isWhole(r)) fitTo(routeBounds(r), true);
+  }
+  function isWhole(r) {
+    if (!r.line.length) return true;
     const b = routeBounds(r), pad = fitPadding(), size = map.getSize();
     const nw = map.latLngToContainerPoint(b.getNorthWest()), se = map.latLngToContainerPoint(b.getSouthEast());
-    const inside = nw.x >= 8 && nw.y >= pad.paddingTopLeft[1] - 24 && se.x <= size.x - 8 && se.y <= size.y - pad.paddingBottomRight[1] + 24;
-    if (!inside) fitTo(b, true);
+    return nw.x >= 8 && nw.y >= pad.paddingTopLeft[1] - 24 && se.x <= size.x - 8 && se.y <= size.y - pad.paddingBottomRight[1] + 24;
   }
 
   function renderMap(fit) {
@@ -1311,7 +1314,7 @@
     host.appendChild(svg);
     host.setAttribute("aria-valuemin", "0");
     host.setAttribute("aria-valuemax", String(Math.round(ax.total)));
-    plot = { x, at: (px) => Math.min(ax.total, Math.max(0, (px / W) * ax.total)), cursor, W };
+    plot = { x, at: (px) => Math.min(ax.total, Math.max(0, (px / W) * ax.total)), cursor };
     setCursor(state.at, state.atFrom);
   }
 
@@ -1378,7 +1381,7 @@
     const what = runText(r, runAt(r, index)), stop = nearestStop(r, at), tip = $("ribbon-tip");
     tip.replaceChildren(el("strong", null, axisText(r, at)), document.createTextNode(what)); // OSM names: DOM text only
     if (PHONE.matches && stop) tip.appendChild(document.createTextNode(`. ${stopText(r, stop, at)}`));
-    tip.style.left = PHONE.matches ? "0" : `${Math.max(0, Math.min(plot.W - tip.offsetWidth, px - tip.offsetWidth / 2)).toFixed(0)}px`;
+    tip.style.left = PHONE.matches ? "0" : `${Math.max(0, Math.min($("ribbon-key").clientWidth - tip.offsetWidth, px - tip.offsetWidth / 2)).toFixed(0)}px`;
     here.setLatLng(latlng);
     if (!map.hasLayer(here)) here.addTo(map);
     here.unbindTooltip();
@@ -2557,6 +2560,21 @@
     setSheet(!document.body.classList.contains("sheet-tall"));
   });
   if (!STATIC) setSheet(true); // the planner starts with its form
+
+  // The scenery strip put away to its top line, or back; the choice is remembered.
+  function setStrip(shut) {
+    document.body.classList.toggle("strip-shut", shut);
+    $("strip-toggle").setAttribute("aria-expanded", String(!shut));
+    $("strip-label").textContent = shut ? "Show" : "Hide";
+  }
+  setStrip(store.get(STRIP_KEY) === "shut");
+  $("strip-toggle").addEventListener("click", () => {
+    const r = selectedRoute(), shut = !document.body.classList.contains("strip-shut"), whole = isWhole(r);
+    store.set(STRIP_KEY, shut ? "shut" : "open");
+    setStrip(shut);
+    map.invalidateSize({ pan: false });
+    if (whole) showWhole(r); // a drive that was in view stays in view
+  });
 
   let ribbonWidth = 0;
   new ResizeObserver(() => {

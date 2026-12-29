@@ -64,6 +64,10 @@ the page shows a loading banner, and builds the waypoint index just after that.
   or focus it and use the arrow keys: a dot moves along the road and the line
   above the ribbon gives the minute, the step, the reason and the nearest
   stop. Pointing at the road moves the ribbon's cursor the same way.
+  **Hide** at its top folds it down to that line at the bottom of the screen
+  and gives the map the room (on a phone the sheet gets lower); **Show**
+  brings it back. The browser remembers the choice (`scenic.strip`). A phone
+  on its side has no such button, as the map would gain nothing.
 - **Why a stretch is scenic.** The band under the ribbon and its text name
   the signal that adds most to the raw score over each run, for example "Top
   fifth, mostly water: Keuka Lake". It says "mostly" because the score is a
