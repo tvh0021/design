@@ -962,8 +962,10 @@ def test_page_head_has_a_local_icon_a_description_and_a_scripts_off_note():
 def test_demo_html_still_finds_its_markers():
     from scenic.web.demo import demo_html
 
-    out = demo_html((web.STATIC_DIR / "index.html").read_text(), area="the Northeast")
+    out = demo_html((web.STATIC_DIR / "index.html").read_text(),
+                    region={"name": "the Northeast", "states": {"NY": "New York", "DC": "District of Columbia", "CT": "Connecticut"}})
     assert "across the Northeast</title>" in out and "New York State" not in out
+    assert '<span id="states">Connecticut, New York, and Washington, DC</span>' in out
     assert out.count('<html lang="en" data-mode="demo">') == 1
     assert out.count('http-equiv="Content-Security-Policy"') == 1
     assert out.index('<meta charset="utf-8">') < out.index("Content-Security-Policy") < out.index("<title>")

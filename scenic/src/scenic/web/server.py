@@ -107,6 +107,13 @@ def load_region(graph_dir: Path | None = None) -> dict:
     return {k: r[k] for k in ("name", "bbox", "states", "s_breaks", "s_grid")}
 
 
+def states_text(region: dict) -> str:
+    """The states on the map, for the foot of the page."""
+    states = region.get("states", {"NY": "New York"})
+    names = sorted(name for code, name in states.items() if code != "DC") + ["Washington, DC"] * ("DC" in states)
+    return ", ".join(names[:-1]) + (", and " if len(names) > 1 else "") + names[-1]
+
+
 def _nominatim_fetch(query: str, bbox=NY_BBOX) -> list:
     """One Nominatim search. Sends the query, the map's box and the project's
     User-Agent; nothing that identifies a person."""
@@ -593,7 +600,8 @@ class App:
     def health(self) -> dict:
         from ..loop import DIRECTIONS
 
-        out = {"status": self.status, "region": self.region["name"], "bbox": list(self.region["bbox"]),
+        out = {"status": self.status, "region": self.region["name"], "states": states_text(self.region),
+               "bbox": list(self.region["bbox"]),
                "max_snap_m": MAX_SNAP_M}
         if self.status == "ready":
             lc = self.loop_cfg

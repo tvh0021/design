@@ -504,9 +504,7 @@ against a build without the option: a `<meta name="wanderers-live">` tag, and
 the address in the page's `connect-src`. Look at it, then commit and push
 `site/` as for any other rebuild (`docs/PUBLISH.md`).
 
-Check on the public page: under the tabs it says "Live planning for the
-Northeast runs on a small home server: one search at a time." (or "for New
-York State", with that map), and **Plan my own** opens the planner. If it says
+Check on the public page: **Plan my own** opens the planner. If the page says
 "Live planning is offline", open the health address of step 7. If that
 works, compare the page's origin with `--allow-origin`: the server must allow
 `https://tvh0021.github.io` exactly (the default).
