@@ -388,8 +388,7 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
   .plan-bar { position: fixed; z-index: 1040; top: calc(var(--nav) + 56px); left: var(--pad); right: var(--pad); display: flex; align-items: center;
               justify-content: space-between; gap: 12px; min-height: 54px; padding: 6px 7px 6px 14px; border: 1px solid var(--line); background: var(--glass);
               font-size: .875rem; line-height: 1.35; }
-  .plan-bar .btn { flex: none; color: var(--ink); }
-  .plan-bar .btn:disabled { color: var(--off); }
+  .plan-bar .btn { flex: none; }
 }
 /* the narrowest phones: the site's links and the ribbon's key must not widen the page */
 @media (max-width: 420px) {

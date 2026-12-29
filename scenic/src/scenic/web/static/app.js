@@ -2417,6 +2417,7 @@
     if ($("plan-say").textContent !== text) $("plan-say").textContent = text;
     const b = $("plan-go");
     b.textContent = state.busy ? "Cancel" : find.textContent;
+    b.classList.toggle("bright", !state.busy);
     b.hidden = !state.busy && find.disabled && !cooling();
     b.disabled = !state.busy && find.disabled;
   }
