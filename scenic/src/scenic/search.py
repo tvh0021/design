@@ -311,17 +311,17 @@ class CostGraph:
         """(potential, distance, next node towards the root) of a tree that
         holds every node within `limit` and `radius`, as in `dist`. With a
         potential the distance is the detour from the way that points."""
-        k, pot = (int(root), bool(reverse)), None
-        if self._aim is not None:
-            limit = min(limit, self._cap - self._far[1][root] - self._goal[1][root])
-            pot = (self._far if reverse else self._goal)[1]
-            # the ellipse around the way ahead, or the circle around the root: whichever is smaller
-            if (pot[root] + limit) * np.sqrt(limit * (2 * pot[root] + limit)) > 4 * radius**2:
-                pot, limit = None, radius
+        k, m, pot = (int(root), bool(reverse)), self.rev if reverse else self.fwd, None
         hit = self._trees.pop(k, None)
-        if hit is None or (hit[0] is not pot or hit[1] < limit):
-            m = self._aim[reverse] if pot is not None else self.rev if reverse else self.fwd
-            hit = (pot, limit, *dijkstra(m, directed=True, indices=k[0], return_predecessors=True, limit=limit))
+        if self._aim is None:
+            radius = min(radius, limit)
+        else:
+            limit = max(min(limit, self._cap - self._far[1][root] - self._goal[1][root]), 0.0)
+            if limit < 0.4 * radius:  # the ellipse around the way ahead is smaller than the circle around the root
+                m, pot = self._aim[reverse], (self._far if reverse else self._goal)[1]
+        if hit is None or hit[1] < (radius if hit[0] is None else limit):
+            look = radius if pot is None else limit
+            hit = (pot, look, *dijkstra(m, directed=True, indices=k[0], return_predecessors=True, limit=look))
         while len(self._trees) >= self.MAX_TREES:
             self._trees.pop(next(iter(self._trees)))
         self._trees[k] = hit
@@ -1195,6 +1195,8 @@ def find_region(g: RoadGraph, src: int, dst: int, cap: float, max_s: float) -> t
     del low, high, keep, along
     from_a = carry_on(dA, m, back, nodes, bound(t0))
     del dA
+    keep = np.flatnonzero(from_a + np.minimum(dB[nodes], rest) <= bound(t0))
+    nodes, from_a = nodes[keep], from_a[keep]
     to_b = carry_on(dB, back, m, nodes, bound(t0))
     t0 = float(from_a[nodes == dst][0])
     keep = np.flatnonzero(from_a + to_b <= bound(t0))
@@ -1427,32 +1429,48 @@ def search(
             t_all = g.time_s[g.arc_edge[all_arcs[:, 2]]]
             worth = m_by_id[all_arcs[:, 3]]
             anchors = [(None, a_)] + [(v[0], v[1]) for v in seq] + [(b_, None)]
-            gaps = [(p[1], q[0], T.cost(p[1], q[0])) for p, q in zip(anchors, anchors[1:])]
-            # Look at small detours first: when the best of them beats what the best
-            # moment would earn just past them, there is no need to look further.
-            reach, j = 150.0, None
+            tail, head = all_arcs[:, 0], all_arcs[:, 1]
+            # The times from A and to B bound every time from below: to a moment from the end of
+            # the leg before the gap, and from it to the start of the leg after.
+            gaps = [(p, q, T.cost(p, q), np.maximum(np.maximum(dA_r[tail] - dA_r[p], dB_r[p] - dB_r[tail]), 0),
+                     np.maximum(np.maximum(dA_r[q] - dA_r[head], dB_r[head] - dB_r[q]), 0))
+                    for (_, p), (q, _) in zip(anchors, anchors[1:])]
+            least = np.min([to + t_all + on - leg for _, _, leg, to, on in gaps], axis=0) - 1e-3
+            # Look at small detours first: once the best of them beats what every other
+            # moment could earn past them, there is no need to look further.
+            reach, j, room = 150.0, None, cap_s - cur_T
             while True:
                 best_delta = np.full(len(all_arcs), np.inf)
                 best_gap = np.zeros(len(all_arcs), np.int64)
-                for gi, (p_out, q_in, leg) in enumerate(gaps):
-                    look = min(reach, cap_s - cur_T) + leg + 1e-3
-                    dP = T.dist(p_out, all_arcs[:, 0], limit=look + dB_r[q_in] - dB_r[p_out], radius=look)
-                    dQ = T.dist(q_in, all_arcs[:, 1], reverse=True, limit=look + dA_r[p_out] - dA_r[q_in],
-                                radius=look)
+                for gi, (p, q, leg, to, on) in enumerate(gaps):
+                    look = min(reach, room) + leg + 1e-3 - t_all
+                    k = np.flatnonzero(to + on <= look)
+                    if not len(k):
+                        continue
+                    most = look[k] - on[k]  # the time a moment may be away from p
+                    dP = T.dist(p, tail[k], limit=np.max(most + dB_r[tail[k]]) - dB_r[p], radius=most.max())
+                    k, dP = k[dP <= most], dP[dP <= most]
+                    if not len(k):
+                        continue
+                    most = look[k] - dP
+                    dQ = T.dist(q, head[k], reverse=True, limit=np.max(most + dA_r[head[k]]) - dA_r[q],
+                                radius=most.max())
                     # to the microsecond: a moment driven out and back costs the same in either
                     # direction, and rounding noise must not choose between them
-                    d = np.round(dP + t_all + dQ - leg, 6)
-                    better = d < best_delta
-                    best_delta[better] = d[better]
-                    best_gap[better] = gi
+                    d = np.round(dP + t_all[k] + dQ - leg, 6)
+                    better = d < best_delta[k]
+                    best_delta[k[better]] = d[better]
+                    best_gap[k[better]] = gi
                 f = np.flatnonzero((best_delta <= reach) & (cur_T + best_delta <= cap_s))
+                enough = np.full(len(all_arcs), np.inf)
                 if len(f):
                     rk = worth[f] / np.maximum(best_delta[f] / 60, cfg["via_min_extra_min"])
                     j = f[int(np.argmax(rk))]
-                enough = 60 * worth.max() / rk.max() if len(f) else np.inf
-                if reach >= cap_s - cur_T or reach > enough:
+                    enough = 60 * worth / rk.max()
+                more = (best_delta > reach) & (enough >= reach) & (least <= np.minimum(enough, room))
+                if reach >= room or not more.any():
                     break
-                reach = min(4 * reach, 1.001 * enough)
+                reach = min(4 * reach, 1.001 * enough[more].max())
             if j is None:
                 break
             seq = seq[:best_gap[j]] + [tuple(int(v) for v in all_arcs[j])] + seq[best_gap[j]:]
