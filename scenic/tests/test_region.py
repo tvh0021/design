@@ -100,8 +100,10 @@ def test_shops_in_two_extracts_count_once():
 def test_place_search_by_state():
     from scenic.places import PlaceIndex
 
-    p = PlaceIndex([["Springfield", 42.1, -72.6, "city", "MA"], ["Springfield", 43.3, -72.5, "town", "VT"]],
+    p = PlaceIndex([["Springfield", 42.1, -72.6, "city", "MA"], ["Springfield", 43.3, -72.5, "town", "VT"],
+                    ["Lake Vermont", 42.2, -72.7, "town", "MA"], ["Lakewood", 43.4, -72.6, "town", "VT"]],
                    {"MA": "Massachusetts", "VT": "Vermont"})
+    assert p.search("Lake Vermont")[0]["name"] == "Lake Vermont, MA"
     assert [r["name"] for r in p.search("springfield")] == ["Springfield, MA", "Springfield, VT"]
     for q in ("Springfield, VT", "springfield vermont", "Springfield, VT, USA"):
         assert [r["name"] for r in p.search(q)] == ["Springfield, VT"], q

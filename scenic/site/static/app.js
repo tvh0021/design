@@ -2346,6 +2346,10 @@
       return;
     }
     renderAll(!!state.search);
+    if (plan && !fromLink && !(state.a || state.b || state.h || state.search)) { // the ready-made drives reach further than the planner
+      const [s, w, n, e] = state.health.bbox, b = L.latLngBounds([[s, w], [n, e]]);
+      if (!b.contains(map.getBounds())) fitTo(b, false);
+    }
     hashDone = !fromLink;
     if (!fromLink) writeHash();
   }

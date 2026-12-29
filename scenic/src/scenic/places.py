@@ -75,8 +75,9 @@ class PlaceIndex:
         starting with it, or contains it; larger kinds first within each.
         A state after the name is dropped if it finds nothing ("Rochester, NY")."""
         if self._state is not None:
-            m = self._state.match(fold(q))
-            return (m and self._search(m[1], limit, self._tails[m[2]])) or self._search(fold(q), limit)
+            key = fold(q)
+            m = None if any(p[0] == key for p in self.places) else self._state.match(key)  # West New York is in NJ
+            return (m and self._search(m[1], limit, self._tails[m[2]])) or self._search(key, limit)
         return self._search(fold(q), limit) or self._search(fold(_STATE_TAIL.sub("", q)), limit)
 
     def _search(self, key: str, limit: int, state: str | None = None) -> list[dict]:
