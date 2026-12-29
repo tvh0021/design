@@ -49,8 +49,8 @@ tunnel (0.2 to 0.5 s more):
 | Drives of 1.5 to 3 hours | 0.4 to 2.7 s | 1.4 to 4.1 s |
 | Drives of 3.5 to 6 hours | 1.3 to 1.5 s (one drive) | 1.0 to 6.5 s |
 | 2-hour loops | 1.2 to 2.7 s | 1.0 to 6.3 s (New York City the slowest) |
-| 3- and 4-hour loops | 2.7 to 2.9 s (3 hours) | 8.7 s and 11.7 s |
-| A Google Maps link | 2.8 and 3.5 s | 0.4 to 7.8 s; 11 to 13 s for the most winding drives between big cities |
+| 3- and 4-hour loops | 2.7 to 2.9 s (3 hours) | 7.7 to 8.7 s and 11 to 18 s |
+| A Google Maps link | 2.8 and 3.5 s | mostly 2 to 7 s; up to 13 s for drives between big cities, 19 s for 4-hour loops there |
 | A drive of over 6 hours, refused | 0.2 s | 0.2 to 0.9 s |
 | A repeated search (answered from the cache) | under 0.01 s | under 0.01 s |
 
@@ -65,7 +65,7 @@ Memory of the whole service, as systemd counts it for the limits in step 6
 |---|---|---|
 | Its own (`anon`), after a start | not recorded | 302 |
 | Its own, between searches | 161 | 319 to 366 |
-| Its own, at most during a search | not recorded | 819 |
+| Its own, at most during a search | not recorded | 929 |
 | With the mapped files it has touched | up to 563 | up to 1,200 (`MemoryHigh`) |
 
 The runtime files are mapped, not loaded. The kernel counts the parts in use
