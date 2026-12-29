@@ -1403,6 +1403,7 @@ def search(
     t1 = time.monotonic()
     if GV is not T:
         GV.aim(a_, b_)
+        GV.MAX_TREES = 2  # each leg is driven once or twice
 
     def leg_cost(a: int, b: int) -> float:
         """How far to look for the scenic way a -> b: up to the cost of the fastest one."""
