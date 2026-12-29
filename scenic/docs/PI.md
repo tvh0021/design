@@ -99,7 +99,8 @@ df -h /
 ```
 Note the "available" memory with the Pi's other jobs running. This service
 is capped at 1.5 GB in step 6; if less than about 2 GB is available, lower
-the caps there. Check that 1.5 GB of disk is free.
+the caps there. Check that 1.5 GB of disk is free, or 3.5 GB for the 12-area
+map as well.
 
 ```
 cat /sys/fs/cgroup/cgroup.controllers
@@ -481,7 +482,9 @@ curl -s http://127.0.0.1:8765/api/health
 ```
 Run the `sed` only once. `grep` must then show `data-northeast` in the
 `SCENIC_DATA` line and, if place search is on, after `--places` in the
-`ExecStart` line. The health answer must say `"region":"the Northeast"`.
+`ExecStart` line. The health answer names the area only once the map is
+loaded, after about 5 s: ask again until it says `"status":"ready"`. It must
+then say `"region":"the Northeast"`.
 
 To go back to New York's map, copy `~/wanderers.service.ny` over the unit and
 run the last three lines again. The page follows either way: it names the area
@@ -532,9 +535,10 @@ vcgencmd measure_temp
 vcgencmd get_throttled
 ```
 `memory.events` counts how often the service hit `high` or `max` and how
-often the kernel killed one of its processes (`oom_kill`). All zero is the
-normal state. `get_throttled` prints `0x0` when the Pi has not throttled
-since it started.
+often the kernel killed one of its processes (`oom_kill`). `max` and
+`oom_kill` should stay zero. `high` stays zero with New York's map and goes up
+now and then with the 12-area map. `get_throttled` prints `0x0` when the Pi has
+not throttled since it started.
 
 ## Tuning
 
