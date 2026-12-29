@@ -29,6 +29,12 @@ def road_name(label: str | None) -> str:
     return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}" if parts else ""
 
 
+def spans(start: np.ndarray, count: np.ndarray) -> np.ndarray:
+    """The integers start[k] ... start[k] + count[k] - 1 for every k, in one array."""
+    end = np.cumsum(count)
+    return np.repeat(start - (end - count), count) + np.arange(end[-1] if len(end) else 0)
+
+
 def load_delay_time(path: Path, edges) -> np.ndarray:
     """time_s from edge_delays.parquet, which must have been built for
     `edges` (the edges.parquet table): same rows in the same order, checked
@@ -77,6 +83,8 @@ _CLASS_WORDS = {
 class RoadGraph:
     """Directed road graph: every edge gives an arc u -> v, and two-way edges
     also v -> u. Parallel arcs between the same pair keep the cheapest."""
+
+    _twins = None  # see twin_arcs
 
     def __init__(self, node_lon, node_lat, u, v, oneway, time_s, length_m,
                  lcc=None, geom_off=None, geom_lon=None, geom_lat=None, edges_table=None):
@@ -203,6 +211,15 @@ class RoadGraph:
             self._cache = out
         return out
 
+    def twin_arcs(self) -> np.ndarray:
+        """Cached list of the few arcs that have a faster one between the same two nodes."""
+        _, fastest, _ = self._matrix(self.time_s)
+        if self._twins is None or self._twins[0] is not fastest:
+            slower = np.ones(len(self.arc_edge), bool)
+            slower[fastest] = False
+            self._twins = (fastest, np.flatnonzero(slower))
+        return self._twins[1]
+
     def rev_time_matrix(self) -> csr_matrix:
         """Cached transpose CSR of the travel-time matrix."""
         m, _, _ = self._matrix(self.time_s)
@@ -269,15 +286,13 @@ class RoadGraph:
     def _geometry(self, path, edges, rev) -> list[tuple[float, float]]:
         if self.geom_off is None:
             return [(float(self.node_lon[n]), float(self.node_lat[n])) for n in path]
-        pts: list[tuple[float, float]] = []
-        for e, r in zip(edges, rev):
-            lo, hi = self.geom_off[e], self.geom_off[e + 1]
-            xs, ys = self.geom_lon[lo:hi], self.geom_lat[lo:hi]
-            if r:
-                xs, ys = xs[::-1], ys[::-1]
-            seg = list(zip(xs.tolist(), ys.tolist()))
-            pts.extend(seg[1:] if pts else seg)
-        return pts
+        rev, first = np.asarray(rev, dtype=bool), self.geom_off[edges]
+        count = self.geom_off[np.add(edges, 1)] - first
+        start, step = np.where(rev, first + count - 1, first), np.where(rev, -1, 1)
+        start[1:] += step[1:]  # edges share the point where they meet
+        count[1:] -= 1
+        at = np.repeat(start, count) + np.repeat(step, count) * spans(np.zeros(len(count), int), count)
+        return list(zip(self.geom_lon[at].tolist(), self.geom_lat[at].tolist()))
 
     def road_summary(self, route: Route, top: int = 8) -> list[tuple[str, float]]:
         """Roads the route uses most, by km (label = ref, else name, else class)."""

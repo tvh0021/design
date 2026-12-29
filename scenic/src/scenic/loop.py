@@ -916,7 +916,7 @@ class _LoopBuilder:
         self.nodes = np.flatnonzero(reach.region)
         self.rows = np.zeros(self.g.n_nodes, dtype=np.int32)  # node id -> row of the graphs (region only)
         self.rows[self.nodes] = np.arange(len(self.nodes), dtype=np.int32)
-        aset = ArcSet(self.g, reach.arcs, self.nodes)
+        aset = ArcSet(self.g, self.nodes)
         time_e = self.g.time_s[aset.edge]
         self.lambdas = [float(lam) for lam in cfg["lambdas"]]
         self.graphs: dict[float, CostGraph] = {}
@@ -991,9 +991,8 @@ class _LoopBuilder:
             if np.any(mask):
                 data[mask] *= 1.0 + pen
         if ban is not None:
-            k_ban = int(self.rows[ban[0]]) * G.n + int(self.rows[ban[1]])
-            idx = int(np.searchsorted(G.key, k_ban))
-            if idx < len(G.key) and int(G.key[idx]) == k_ban:
+            idx = int(G.aset.entries(self.rows[[ban[0]]], self.rows[[ban[1]]])[0])
+            if idx >= 0:
                 data[idx] = float(self.cfg["uturn_ban_cost"])
         return self._tree(csr_matrix((data, G.fwd.indices, G.fwd.indptr), shape=(G.n, G.n)), source, limit)
 
