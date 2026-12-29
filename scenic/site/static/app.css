@@ -64,7 +64,7 @@ strong { font-weight: 600; }
 #ribbon { grid-area: ribbon; min-width: 0; }
 
 .page-head h1 { font: 400 2.75rem/1 var(--display); letter-spacing: -.014em; }
-.kind { margin-top: 8px; color: var(--mist); }
+.kind { margin-top: 8px; color: var(--mist); text-wrap: balance; }
 
 /* ---- controls: one ruled instrument with a cyan index under the chosen setting ------ */
 button { font: 500 .875rem/1.2 var(--body); color: inherit; }
@@ -80,15 +80,19 @@ button { font: 500 .875rem/1.2 var(--body); color: inherit; }
 .segmented button:disabled { color: var(--off); cursor: default; }
 .seg-full { display: flex; }
 .seg-full button { flex: 1; padding-inline: .3em; }
-.tabs { margin-top: 20px; align-self: flex-start; }
 
 .btn, .chip { min-height: 36px; padding: 0 1em; border: 1px solid var(--line); border-radius: 0; background: none; cursor: pointer;
               color: var(--soft); }
 :is(.btn, .chip):hover:not(:disabled) { border-color: var(--cyan); color: var(--ink); }
 .btn:disabled { color: var(--off); border-color: var(--rule); cursor: default; }
+/* what to press first in each view: the way to the examples or the planner, and Find */
+.bright { border-color: var(--cyan); background: var(--cyan); color: var(--ground); font-weight: 600; }
+.bright:hover:not(:disabled) { background: #8dd3e8; color: var(--ground); }
+.bright:disabled { border-color: transparent; background: rgba(88, 185, 214, .24); color: var(--soft); }
+#find, #find-loop { min-height: 42px; padding: 0 1.3em; font-size: .9375rem; }
 .chip { min-height: 32px; padding: 0 .8em; font-size: .8125rem; }
 .chip[aria-pressed="true"] { color: var(--ink); background: rgba(41, 64, 82, .7); border-color: var(--line); box-shadow: inset 0 -2px var(--cyan); }
-/* the one main action: corner brackets, like the frame lines in a finder */
+/* the way out to Google Maps: corner brackets, like the frame lines in a finder */
 .primary { --b: linear-gradient(var(--ink), var(--ink)); display: inline-flex; align-items: center; gap: .6em; min-height: 42px;
   padding: 0 1.3em; border: 0; color: var(--ink); font-weight: 500; font-size: .9375rem; text-decoration: none; cursor: pointer;
   background: var(--b) 0 0/11px 1px, var(--b) 0 0/1px 11px, var(--b) 100% 0/11px 1px, var(--b) 100% 0/1px 11px,
@@ -105,7 +109,9 @@ button { font: 500 .875rem/1.2 var(--body); color: inherit; }
 .points { margin-top: 20px; }
 .place, .field { margin-bottom: 14px; }
 .labelrow { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 6px; font-weight: 500; }
-.home { display: inline-flex; gap: 14px; }
+.home { display: inline-flex; gap: 14px; margin-left: auto; }
+html[data-mode] .home { display: none; }   /* a home point is for the planner on one's own machine */
+.labelrow:has(> .chip) { align-items: center; }
 .row { display: flex; gap: 8px; }
 .row input, .custom-min input { min-height: 36px; padding: 0 10px; border: 1px solid var(--line); border-radius: 0; background: var(--lifted);
                                 color: var(--ink); font: 400 .9375rem/1.2 var(--body); }
@@ -169,6 +175,7 @@ button { font: 500 .875rem/1.2 var(--body); color: inherit; }
 .choice .track { position: relative; height: 10px; }
 .choice .strip { display: block; height: 100%; }
 .choice .mark { position: absolute; inset: -5px auto -5px; width: 1px; background: var(--line); }   /* where the fastest drive has arrived */
+.choice .hm { align-self: start; color: var(--mist); font-weight: 400; font-size: .8125rem; line-height: 1.4; font-variant-numeric: tabular-nums; }
 .choice .adds { grid-column: 2; color: var(--soft); font-weight: 400; font-size: .8125rem; line-height: 1.4; }
 .choice.poor .strip { opacity: .42; }
 .choice.poor :is(.t, .adds) { color: var(--mist); }
@@ -276,12 +283,10 @@ button { font: 500 .875rem/1.2 var(--body); color: inherit; }
 
 /* ---- static demo (<html data-mode="demo">): nothing to type, drag or search ---------------- */
 html[data-mode="demo"] :is(#panel-ab, #loading, #empty-ab, #empty-loop, #live-foot),
-html[data-mode="demo"] #panel-loop :is(#form-h, .custom-min, #form-x, #hint-loop, .actions) { display: none; }
+html[data-mode="demo"] #panel-loop :is(#form-h, #end-h, .custom-min, #form-x, #hint-loop, .actions) { display: none; }
 
 /* ---- the live router behind a static page (built with --live-url; docs/WEB.md, "The planner on the public page") ---- */
-.tab-row { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; margin-top: 20px; }
-.tab-row .tabs { margin-top: 0; }
-#plan-toggle { min-width: 7.6em; }
+#plan-toggle { align-self: flex-start; flex: none; min-width: 7.6em; margin-top: 20px; }
 .live-line { flex: none; margin: 10px 0 0; min-height: 2.9em; }
 #live-line:empty { min-height: 0; margin: 0; }
 .with-cancel { display: flex; align-items: center; gap: 10px; }
@@ -332,6 +337,7 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
   .foot { order: 6; margin-top: 0; padding-top: 14px; }
   .routes { margin-top: 0; border-top: 1px solid var(--rule); }
   .choice { min-height: 44px; padding-block: 6px; }
+  .choice .hm { display: none; }
   body:not(.sheet-tall) .choice[aria-checked="false"] .adds { display: none; }
   .stop { min-height: 44px; align-items: center; }
   .segmented button, .btn, .chip { min-height: 40px; }
@@ -346,8 +352,8 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
                                  padding: 8px 14px; border: 1px solid var(--line); background: var(--glass); font-size: .8125rem; white-space: nowrap; }
 
   /* across the top of the map */
-  .tabs { position: fixed; top: calc(var(--nav) + 8px); left: var(--pad); margin: 0; }
-  html[data-mode="demo"] :is(#presets, #panel-loop) { position: fixed; top: calc(var(--nav) + 56px); left: 0; right: 0; margin: 0; }
+  html[data-mode="demo"] :is(#presets, #panel-loop) { position: fixed; top: calc(var(--nav) + 8px); left: 0; right: 0; margin: 0; }
+  html[data-mode="demo"] #panel-loop { top: calc(var(--nav) + 72px); }
   .preset-list { display: flex; gap: 8px; margin: 0; padding: 0 var(--pad); border: 0; overflow-x: auto; scroll-snap-type: x proximity; scroll-padding: var(--pad); scrollbar-width: none; }
   .preset { flex: none; border: 1px solid var(--line); background: var(--glass); scroll-snap-align: start; }
   .preset-btn { min-height: 44px; padding: 6px 14px 8px; }
@@ -370,9 +376,11 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
   html[data-mode="demo"] #anchor-note { display: none; }
   html:not([data-mode="demo"]) .points { margin-top: 12px; }
 
-  /* with the live router: the way into the planner beside the tabs, and its next step over the map */
-  .tab-row { display: contents; }
-  #plan-toggle { position: fixed; top: calc(var(--nav) + 8px); right: var(--pad); min-width: 0; padding-inline: .7em; background: var(--glass); }
+  /* with the live router: the way into the planner beside the drives, and its next step over the map */
+  #plan-toggle { position: fixed; top: calc(var(--nav) + 8px); left: var(--pad); min-width: 0; margin: 0; padding-inline: .7em; }
+  html[data-mode="demo"] #plan-toggle { width: 78px; height: 56px; padding-inline: 4px; font-size: .8125rem; }
+  html[data-mode="demo"] #plan-toggle ~ #presets { left: calc(var(--pad) + 86px); }
+  #plan-toggle ~ #presets .preset-list { padding-left: 0; scroll-padding-left: 0; }
   .live-line { order: 3; min-height: 0; margin-top: 18px; }
   .live-line.asked, html[data-mode="planner"] .live-line { order: 0; margin: 4px 0 8px; }
   html[data-mode="planner"] :is(#error, #offer) { order: -1; margin-top: 4px; }
@@ -409,8 +417,9 @@ html[data-mode="planner"] .starter-row { display: none; }   /* those drives are 
   .strip-shut .profile { height: auto; visibility: visible; }
   #map { inset: var(--nav) 0 0 var(--side); }
   #map .leaflet-bottom { bottom: 0; }
-  .tabs { left: calc(var(--side) + var(--pad)); }
+  #plan-toggle { left: calc(var(--side) + var(--pad)); }
   html[data-mode="demo"] :is(#presets, #panel-loop) { left: var(--side); }
+  html[data-mode="demo"] #plan-toggle ~ #presets { left: calc(var(--side) + var(--pad) + 86px); }
   .plan-bar { left: calc(var(--side) + var(--pad)); }
   html[data-mode="demo"] #busy { left: calc(var(--side) + (100vw - var(--side)) / 2); bottom: 12px; }
   body:not(.sheet-tall) .choice[aria-checked="false"] .adds { display: revert; }

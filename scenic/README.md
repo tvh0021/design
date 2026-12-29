@@ -111,12 +111,12 @@ new drives on a small server of your own (`scenic serve --public`,
 
 ## Using the browser planner
 
-The left panel holds two planning tabs, route choices, scenic stops, Google
+The left panel holds the start and end, route choices, scenic stops, Google
 Maps links, and the miles or kilometers switch. A ribbon under the map shows
 the chosen drive's scenery from start to end. `docs/WEB.md` documents the
 HTTP API and security model.
 
-### A to B tab
+### A drive from A to B
 
 1. **Set Start `A` and End `B`.** Click the map once for `A` and again for `B`,
    drag either marker to adjust, paste `lat, lon` coordinates, or type a New
@@ -130,14 +130,14 @@ HTTP API and security model.
    compares the **fastest** route with the most scenic route within `+15%`,
    `+30%`, and `+50%` of the fastest travel time. When two budgets pick the
    same path, it appears once. **Swap** reverses `A` and `B`, and
-   **Clear** resets the tab.
+   **Clear** resets the form.
 
-### Drive-around tab
+### A loop back to the start
 
-Switch to **Drive-around** to find up to three circular drives that start and
-finish at pin `S` without retracing their own roads, documented in
-`docs/LOOP_SPEC.md`. When `A` is already set, opening **Drive-around** copies
-`A` into `S` the first time.
+Press **Same as Start** beside **End** to find up to three circular drives that
+start and finish at pin `S` without retracing their own roads, documented in
+`docs/LOOP_SPEC.md`. The start you have set stays; **Different end** goes back
+to a drive from `A` to `B`.
 
 1. **Pick a duration.** Choose `1 h`, `2 h`, `3 h`, or enter a custom budget
    from `30` to `360` minutes.
@@ -151,13 +151,13 @@ finish at pin `S` without retracing their own roads, documented in
      Clicking open water snaps `P` to the nearest mapped lake or river shore.
 3. **Run Find loops.** The starter buttons **Auburn**, **Ithaca**, and
    **Lake Placid** (**Bar Harbor**, **Brattleboro**, and **Port Jervis** on the
-   12-area map) run a 2-hour sample loop in one click. Switching between
-   **A to B** and **Drive-around** preserves each tab's pins and results.
+   12-area map) run a 2-hour sample loop in one click.
 
 ### Reading results and opening Google Maps
 
 - **Route choices.** Each line gives the extra minutes over the fastest route
-  (or a loop's whole time), a scenery strip drawn to drive time, and the named
+  (or a loop's whole time), on a wide screen also in hours (`3h20m`) from an
+  hour up, a scenery strip drawn to drive time, and the named
   lakes, gorges, and landmarks the route adds. Options that add almost no
   scenic road are dimmed and say so. Click a line or a route on the map, or
   use `Up` and `Down` in the list.
@@ -306,7 +306,7 @@ steers into an 8-point compass cone, `--feature` anchors the trip on a named
 lake, river or scenic feature, and `--anchor` passes a coordinate pin (a pin on
 open water snaps to the nearest mapped shore). Settings live under `[loop]` in
 `config/score.toml`, and `scenic serve` exposes the same controls on its
-Drive-around tab (`docs/WEB.md`).
+loop form (`docs/WEB.md`).
 
 ```
 scenic calibrate [--features] [--fit]

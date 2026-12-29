@@ -81,8 +81,8 @@ with a router is described in `docs/WEB.md`, "The planner on the public page".
 
 `<html data-mode="demo">` switches `app.js` to demo mode:
 
-- The `A to B` tab lists the eight point-to-point presets ("Pick a drive"), and
-  the `Drive-around` tab shows Brattleboro as the fixed start and finish (`S`) with
+- The list holds the eight point-to-point presets and, last, "A loop from
+  Brattleboro", which shows Brattleboro as the fixed start and finish (`S`) with
   `1 h`, `2 h`, and `3 h` budgets, `Any way`, `A direction` (8-way compass
   rose), and `Past a place` (clickable chips for nearby features).
 - Choosing a preset or loop loads its `data/*.json` file and shows everything
@@ -93,7 +93,7 @@ with a router is described in `docs/WEB.md`, "The planner on the public page".
   dragged), no custom minute input, no Find/Swap/Clear/home buttons, and no
   health polling. `api()` throws unless the build names a live router. The only
   fetches are `data/*.json`.
-- The URL hash keeps the view in both tabs:
+- The URL hash keeps the view, for drives and loops:
   `#preset=finger-lakes&route=%2B30%25&layer=satellite` or
   `#mode=loop&min=180&steer=anchor&feature=Lake%20Sunapee`.
 - The units switch, route selection, ribbon, and base layers work
@@ -153,9 +153,8 @@ service, not from this project. The page shows the tiles unchanged.
 
 The demo is static files. Nothing about visitors is stored by this project.
 The page keeps two things in the visitor's own browser (localStorage): the
-mi/km choice (`scenic.units`) and, for a visitor who presses "Set as home", that
-point's coordinates and label (`scenic.home`). The home point leaves the browser
-only as an end of a drive the visitor plans with it. GitHub Pages serves the
+mi/km choice (`scenic.units`) and whether the scenery strip is folded
+(`scenic.strip`). GitHub Pages serves the
 files under GitHub's own terms and logs. The map tiles come straight from OpenStreetMap
 and the USGS, which see the visitor's IP address, user agent and the site's
 origin, as with any web map. The page footer says so in one sentence.

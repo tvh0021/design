@@ -26,9 +26,12 @@ the page shows a loading banner, and builds the waypoint index just after that.
   to adjust. You can also type a place name and press Search (or Enter), then
   pick a result with the mouse or with the Up/Down arrow keys and Enter
   (Escape closes the list). Typing `43.1566, -77.6088` sets a point directly.
-  Before the first search on a tab, starter chips load sample New York drives
+  Before the first search, starter chips load sample New York drives
   or 2-hour loops in one click. Clear starts over and Swap reverses the trip.
-- **Home.** "Set as home" next to A, B or S saves that point in the browser
+- **Same as Start.** The button beside End turns the form into the one for
+  loops (below); **Different end** turns it back. Both have one start: moving
+  it in one form moves it in the other.
+- **Home** (`scenic serve` only, not on the public page). "Set as home" next to A, B or S saves that point in the browser
   (localStorage key `scenic.home`, `{lat, lon, label}`). "From home" puts it
   in A or in the loop start S.
 - **Units.** The Miles / Kilometers switch (end of the panel) sets every distance on
@@ -102,9 +105,8 @@ the page shows a loading banner, and builds the waypoint index just after that.
   (`docs/PUBLISH.md` gives their terms). The USGS layers have tiles to zoom
   16 and are enlarged beyond it. The attribution always credits OpenStreetMap
   for the routes, whatever the base layer.
-- **Drive-around (`docs/LOOP_SPEC.md`).** Switch to the Drive-around tab (or
-  press Left/Right arrow keys on the tab bar) to plan loops starting and
-  ending at `S` (copied from `A` on first open if `A` is already set). Pick a
+- **Loops (`docs/LOOP_SPEC.md`).** Press **Same as Start** beside End to plan
+  loops starting and ending at `S`, the start already set. Pick a
   budget (`1 h`, `2 h`, `3 h`, or a custom 30 to 360 minutes; press Enter in
   the custom box to run) and choose "Which way":
   - **Any way** spreads up to three loops across compass directions.
@@ -115,19 +117,19 @@ the page shows a loading banner, and builds the waypoint index just after that.
     the nearest mapped lake or river shore).
   Loop rows give each loop's whole time, its name and the places it passes, and
   the detail line notes shared out-and-back stems of 1 km or more. With "Past
-  a place", the `P` pin sits where the chosen loop meets the place. Switching between A to B and Drive-around keeps each tab's
-  pins and last search in memory. On the static demo, Drive-around shows
-  precomputed loops when `[loop]` is configured in `config/demo_routes.toml`
-  and hides the tab otherwise.
+  a place", the `P` pin sits where the chosen loop meets the place. **Same as Start** and
+  **Different end** keep the last search of both kinds while the start stays
+  where it was. On the static demo, the last entry of the list shows
+  precomputed loops when `[loop]` is configured in `config/demo_routes.toml`.
 
 The page URL keeps the trip, for example
 `#from=43.15660,-77.60880&to=43.04810,-76.14740&route=%2B50%25&layer=satellite`
-in A-to-B mode or `#mode=loop&start=43.15660,-77.60880&min=120&steer=compass&dir=NE&route=Northeast%20loop`
-(or `steer=anchor&feature=Lake%20Ontario` / `steer=anchor&anchor=lat,lon`) in
-Drive-around mode (`layer` is `satellite` or `streets`, and absent for
+for a drive to another place or `#mode=loop&start=43.15660,-77.60880&min=120&steer=compass&dir=NE&route=Northeast%20loop`
+(or `steer=anchor&feature=Lake%20Ontario` / `steer=anchor&anchor=lat,lon`) for
+a loop (`layer` is `satellite` or `streets`, and absent for
 terrain). Opening such a link runs the search as soon as the data is loaded.
 
-A search answer that arrives after the active tab's pins or controls have
+A search answer that arrives after the form's pins or controls have
 changed (a drag, Swap, Clear, budget or steer edit, or a newer search) is
 dropped, and so is a waypoint answer for a search that has since been
 replaced.
@@ -140,13 +142,13 @@ the live router (`scenic serve --public`, `docs/PI.md`). `scenic serve` itself
 has none of what follows.
 
 - **Two views.** The page opens on the ready-made drives and never waits for
-  the router. **Plan my own**, beside the tabs, opens the planner; **Ready-made
-  drives** goes back. Each view keeps its own pins and results. Ready-made
+  the router. **Plan my own**, under the heading, opens the planner; **Explore
+  examples** goes back. Each view keeps its own pins and results, and whether it shows a loop. Ready-made
   drives always come from `data/*.json`. A link with `#from=…&to=…` or
   `#mode=loop&start=…` opens the planner directly.
 - **Is it up?** One `GET /api/health` per page load, 4 s at most. While the
   router says `loading`, the page looks up to three more times, 5 s apart. A
-  line under the tabs says "Live planning is offline. These drives are
+  line under that button says "Live planning is offline. These drives are
   ready-made." when it is, and is empty otherwise. The page then looks again only when the visitor
   asks, and after one failed try at most once a minute.
 - **Searching.** Each search starts with one more look at `/api/health`: it
@@ -372,7 +374,8 @@ and the same night palette. The page has no email address.
 - **A plain map in a quiet frame.** The base map is shown as its provider
   draws it, with no filter and no work on its pixels. The night palette
   belongs to the panel, the ribbon and the controls on the map. Cyan marks
-  only what can be operated, or what is chosen.
+  only what can be operated, or what is chosen. A solid cyan button is what
+  to press next: **Explore examples** or **Plan my own**, and **Find**.
 - **On the map**: the chosen route in the scenery ramp over a dark casing, the
   other routes as thin slate lines with their time, the pins and the stop
   glyphs. The casing gives the ramp the same dark ground on every base map
@@ -414,7 +417,7 @@ and the same night palette. The page has no email address.
   map; on a wide screen the notice appears only if the file takes longer
   than a quarter of a second.
 - **When a file fails**, the controls go back to what is on the page: a
-  failed loop choice restores the previous choice (or the A to B drive if no
+  failed loop choice restores the previous choice (or the drive before it if no
   loop was showing), and the message heads the sheet, scrolled into view. A
   map background that will not load is said in the map's credit line; the
   route, ribbon and stops do not need it.

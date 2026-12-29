@@ -36,17 +36,13 @@
     <p class="kind">Scenic drives across New York State</p>
   </header>
 
-  <div class="segmented tabs" id="mode-tabs" role="tablist" aria-label="Kind of drive">
-    <button type="button" role="tab" class="tab" aria-selected="true" aria-controls="panel-ab" id="tab-ab">A to B</button><button type="button" role="tab" class="tab" aria-selected="false" aria-controls="panel-loop" id="tab-loop">Drive-around</button>
-  </div>
-
-  <section id="presets" role="tabpanel" aria-labelledby="tab-ab" hidden>
+  <section id="presets" hidden>
     <ul id="preset-list" class="preset-list" aria-label="Drives"></ul>
   </section>
 
   <div id="loading" class="banner info" role="status" aria-live="polite"><span class="spinner"></span> <span id="loading-text">Loading the road graph and scenery scores (~1 s). You can already pick points on the map.</span></div>
 
-  <section class="points" id="panel-ab" role="tabpanel" aria-labelledby="tab-ab">
+  <section class="points" id="panel-ab" aria-label="Start and end">
     <form id="form-a" class="place" autocomplete="off">
       <div class="labelrow">
         <label for="q-a"><span class="pin pin-a">A</span> Start</label>
@@ -67,6 +63,7 @@
         <span class="home">
           <button type="button" class="link" id="home-set-b" disabled>Set as home</button>
         </span>
+        <button type="button" class="chip" id="same-start">Same as Start</button>
       </div>
       <div class="row">
         <input id="q-b" name="q" type="text" placeholder="Click the map, or type a place">
@@ -76,7 +73,7 @@
     </form>
     <p class="hint" id="hint">Click the map to set the start, then the end. Drag the markers to adjust.</p>
     <div class="actions">
-      <button id="find" class="primary" disabled title="Shortcut: Cmd/Ctrl + Enter">Find routes</button>
+      <button id="find" type="button" class="btn bright" disabled title="Shortcut: Cmd/Ctrl + Enter">Find routes</button>
       <button id="swap" type="button" class="btn" title="Swap start and end">Swap</button>
       <button id="clear" type="button" class="btn">Clear</button>
     </div>
@@ -94,14 +91,14 @@
     </div>
   </section>
 
-  <section class="points loop" id="panel-loop" role="tabpanel" aria-labelledby="tab-loop" hidden>
+  <section class="points loop" id="panel-loop" aria-label="Loop" hidden>
     <div id="demo-loop-origin" class="demo-origin" hidden>
       <span class="pin pin-h">S</span>
       <span>Start and finish: <strong id="demo-loop-name"></strong></span>
     </div>
     <form id="form-h" class="place" autocomplete="off">
       <div class="labelrow">
-        <label for="q-h"><span class="pin pin-h">S</span> Start and finish</label>
+        <label for="q-h"><span class="pin pin-h">S</span> Start</label>
         <span class="home">
           <button type="button" class="link" id="home-h" disabled title="Set a home point first">From home</button>
           <button type="button" class="link" id="home-set-h" disabled>Set as home</button>
@@ -113,6 +110,10 @@
       </div>
       <ul class="results" id="res-h" hidden></ul>
     </form>
+    <div id="end-h" class="place labelrow">
+      <span><span class="pin pin-h">S</span> End: same as Start</span>
+      <button type="button" class="chip" id="end-other">Different end</button>
+    </div>
 
     <div id="budget" class="field">
       <div class="labelrow"><label for="min-custom">How long</label></div>
@@ -157,9 +158,9 @@
       </div>
     </div>
 
-    <p class="hint" id="hint-loop">Click the map to set the start, or use From home.</p>
+    <p class="hint" id="hint-loop">Click the map to set the start.</p>
     <div class="actions">
-      <button id="find-loop" class="primary" type="button" disabled title="Shortcut: Cmd/Ctrl + Enter">Find loops</button>
+      <button id="find-loop" class="btn bright" type="button" disabled title="Shortcut: Cmd/Ctrl + Enter">Find loops</button>
       <button id="clear-loop" type="button" class="btn">Clear</button>
     </div>
     <div class="starter" id="empty-loop">
