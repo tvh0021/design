@@ -21,9 +21,10 @@ int grow_tree(const int32_t *first, const int32_t *head, const double *cost, con
               int32_t root, const int32_t *ends, int32_t left, double limit, double *dist, int32_t *pred) {
     long room = 1 << 12, size = 0;
     uint32_t born = 0;
-    const int32_t n_ends = left;
+    char *end = left ? calloc(n, 1) : NULL;
     Entry *heap = malloc(room * sizeof(Entry));
-    if (!heap) return -1;
+    if (!heap || (left && !end)) { free(heap); free(end); return -1; }
+    for (int32_t k = left; k--; end[ends[k]] = 1) left -= end[ends[k]]; /* counts each end once */
     for (int32_t i = 0; i < n; i++) dist[i] = INFINITY;
     if (pred) for (int32_t i = 0; i < n; i++) pred[i] = -9999;
     dist[root] = 0;
@@ -39,12 +40,11 @@ int grow_tree(const int32_t *first, const int32_t *head, const double *cost, con
         }
         heap[i] = last;
         uint64_t bits = top >> 64;
-        int32_t node = (int32_t)top, was = left;
+        int32_t node = (int32_t)top;
         double key;
         memcpy(&key, &bits, 8);
         if (key > dist[node]) continue; /* a shorter way came later */
-        for (int32_t k = 0; k < n_ends; k++) left -= ends[k] == node;
-        if (was && !left) break;
+        if (end && end[node] && !--left) break;
         for (int32_t a = first[node]; a < first[node + 1]; a++) {
             double step = cost[a];
             if (pot) step = fmax(pot[head[a]] - pot[node] + step, 0);
@@ -54,7 +54,7 @@ int grow_tree(const int32_t *first, const int32_t *head, const double *cost, con
             if (pred) pred[head[a]] = node;
             if (size == room) {
                 Entry *more = realloc(heap, (room *= 2) * sizeof(Entry));
-                if (!more) { free(heap); return -1; }
+                if (!more) { free(heap); free(end); return -1; }
                 heap = more;
             }
             Entry new = entry(d, ++born, head[a]);
@@ -64,5 +64,6 @@ int grow_tree(const int32_t *first, const int32_t *head, const double *cost, con
         }
     }
     free(heap);
+    free(end);
     return 0;
 }

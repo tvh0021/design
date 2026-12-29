@@ -366,7 +366,7 @@ def test_a_dead_worker_is_replaced_and_a_failed_restart_is_reported():
     assert r.status == 503 and SECRET not in r.body.decode()
     assert call(app, "GET", "/api/health").json == {
         "status": "error", "public": True, "busy": False, "waiting": 0, "queue": 2, "search_timeout_s": 60.0,
-        "search_budget_s": 30.0, "max_route_km": 400.0, "geocoder": "off"}
+        "search_budget_s": 30.0, "max_route_km": None, "geocoder": "off"}
 
 
 def test_worker_is_replaced_when_it_holds_too_much_memory_or_has_run_long():

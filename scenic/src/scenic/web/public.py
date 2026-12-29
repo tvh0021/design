@@ -72,7 +72,7 @@ class PublicConfig:
     max_body: int = 2048
     max_query: int = 80  # characters in a place name
     max_loop_minutes: int = 240
-    max_route_km: float | None = 400.0  # straight line between A and B; None = no cap
+    max_route_km: float | None = None  # straight line between A and B; None = only the time limit (6 hours) counts
     search_timeout_s: float = 60.0  # hard limit: the worker is killed
     search_budget_s: float | None = 30.0  # soft limit for A-to-B: answer with the routes built so far ("partial")
     queue_len: int = 2
@@ -214,10 +214,12 @@ class WorkerDied(Exception):
 
 
 def _rss_mb() -> float:
-    """Resident memory of this process (Linux: current; elsewhere: the peak)."""
+    """Memory of this process's own (Linux). The mapped runtime files are left
+    out: the system can drop them at any time. Elsewhere: the peak, with them."""
     try:
         with open("/proc/self/statm") as f:
-            return int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE") / 2**20
+            resident, mapped = map(int, f.read().split()[1:3])
+            return (resident - mapped) * os.sysconf("SC_PAGE_SIZE") / 2**20
     except (OSError, ValueError, IndexError):
         import resource
 

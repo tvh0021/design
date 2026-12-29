@@ -272,6 +272,7 @@ html[data-mode="demo"] #panel-loop :is(#form-h, .custom-min, #form-x, #hint-loop
 .tab-row .tabs { margin-top: 0; }
 #plan-toggle { min-width: 7.6em; }
 .live-line { flex: none; margin: 10px 0 0; min-height: 2.9em; }
+#live-line:empty { min-height: 0; margin: 0; }
 .with-cancel { display: flex; align-items: center; gap: 10px; }
 .with-cancel > .spinner { flex: none; }
 .with-cancel > .btn { flex: none; margin-left: auto; }

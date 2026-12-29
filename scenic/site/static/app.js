@@ -542,6 +542,7 @@
     showArea.done = h.region;
     document.title = `Maps for Wanderers: scenic drives across ${h.region}`;
     document.querySelector(".page-head .kind").textContent = `Scenic drives across ${h.region}`;
+    $("states").textContent = h.states;
     for (const c of document.querySelectorAll(".starter .chip")) c.hidden = !c.hidden; // the examples beyond New York
     const placed = state.a || state.b || state.h || state.search || location.hash.length > 1;
     if (!placed) map.fitBounds([[h.bbox[0], h.bbox[1]], [h.bbox[2], h.bbox[3]]], { animate: false });
@@ -2054,8 +2055,8 @@
     const line = $("live-line"), b = $("plan-toggle");
     b.textContent = !DEMO ? "Ready-made drives" : live.asked && live.status === "checking" ? "Checking…" : "Plan my own";
     b.setAttribute("aria-busy", String(DEMO && live.asked && live.status === "checking"));
-    line.textContent = live.status === "live" ? `Live planning for ${area()} runs on a small home server: one search at a time.`
-      : live.status === "checking" ? (DEMO ? "These drives are ready-made." : "Checking whether live planning is up…")
+    line.textContent = live.status === "live" ? "" // only trouble is worth a line
+      : live.status === "checking" ? (DEMO ? "" : "Checking whether live planning is up…")
       : DEMO ? "Live planning is offline. These drives are ready-made." : "Live planning is offline.";
     if (DEMO && live.asked && live.status === "offline" && live.again > Date.now()) {
       line.textContent += " You can check again in a minute.";

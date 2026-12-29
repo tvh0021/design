@@ -46,7 +46,7 @@ from scipy.spatial import cKDTree
 
 from .graph import EARTH_RADIUS_M
 from .route import MIN_COST, road_name
-from .trees import dijkstra
+from .trees import dijkstra, side_by_side
 
 LEG_FOLLOW = 0.98        # a leg follows if this share of it (by length) is on the target
 LEG_SLACK_M = 100.0      # ... or it misses at most this much (keeps short legs from failing on one turn)
@@ -389,9 +389,8 @@ class _Index:
         return p0 + f * (p1 - p0), float(lon), float(lat), brg
 
     def _segments_near(self, p: np.ndarray, r: float):
-        """(edge ids, distance, bearing, along-edge distance of the foot) within r of p."""
-        if not len(self.cell_keys):
-            return np.zeros(0, np.int32), np.zeros(0), np.zeros(0), np.zeros(0)
+        """The road segments within r of p: (edge ids, distance, direction as (x, y), number on the edge,
+        metres along the segment to the nearest point)."""
         px, py = float(p[0]), float(p[1])
         gx0 = int(math.floor((px - r) / self.CELL_M))
         gx1 = int(math.floor((px + r) / self.CELL_M))
@@ -404,47 +403,33 @@ class _Index:
                 pos = int(np.searchsorted(self.cell_keys, qk))
                 if pos < len(self.cell_keys) and int(self.cell_keys[pos]) == qk:
                     cand.append(self.cell_edges[self.cell_off[pos]:self.cell_off[pos + 1]])
-        if not cand:
-            return np.zeros(0, np.int32), np.zeros(0), np.zeros(0), np.zeros(0)
-        es = np.unique(np.concatenate(cand))
+        es = np.unique(np.concatenate(cand or [self.cell_edges[:0]]))
         es = es[(self.xmin[es] - r <= px) & (px <= self.xmax[es] + r)
                 & (self.ymin[es] - r <= py) & (py <= self.ymax[es] + r)]
-        if not len(es):
-            return np.zeros(0, np.int32), np.zeros(0), np.zeros(0), np.zeros(0)
-        out_e, out_d, out_b, out_a = [], [], [], []
-        for oe in es.tolist():
-            pts, cum = self._edge_xy_cum(oe)
-            if len(pts) < 2:
-                continue
-            a, b = pts[:-1], pts[1:]
-            ab = b - a
-            L2 = np.maximum((ab ** 2).sum(1), 1e-12)
-            t = np.clip(((p - a) * ab).sum(1) / L2, 0.0, 1.0)
-            foot = a + ab * t[:, None]
-            d = np.hypot(*(p - foot).T)
-            hit = d <= r
-            if not np.any(hit):
-                continue
-            ab_h = ab[hit]
-            out_e.append(np.full(int(hit.sum()), oe, dtype=np.int32))
-            out_d.append(d[hit])
-            out_b.append(np.degrees(np.arctan2(ab_h[:, 0], ab_h[:, 1])))
-            out_a.append(cum[:-1][hit] + t[hit] * np.sqrt(L2[hit]))
-        if not out_e:
-            return np.zeros(0, np.int32), np.zeros(0), np.zeros(0), np.zeros(0)
-        return np.concatenate(out_e), np.concatenate(out_d), np.concatenate(out_b), np.concatenate(out_a)
+        lo = self.off[es].astype(np.int64)
+        cnt = self.off[es + 1] - lo
+        at = np.arange(cnt.sum()) - np.repeat(np.cumsum(cnt) - cnt, cnt)  # each point's place on its edge
+        k = np.repeat(lo, cnt) + at
+        pts = self.xy(self.plon[k], self.plat[k])
+        a = np.flatnonzero(at[1:])  # the points that start a segment
+        ab = pts[a + 1] - pts[a]
+        L2 = np.maximum((ab ** 2).sum(1), 1e-12)
+        t = np.clip(((p - pts[a]) * ab).sum(1) / L2, 0.0, 1.0)
+        d = np.hypot(*(p - (pts[a] + ab * t[:, None])).T)
+        hit = np.flatnonzero(d <= r)
+        return np.repeat(es, cnt)[a[hit]], d[hit], ab[hit], at[a[hit]], t[hit] * np.sqrt(L2[hit])
 
     def snap(self, lat: float, lon: float, r: float = 200.0) -> tuple[int, float, float] | None:
         """Nearest edge to a point: (edge, distance from u in length_m units, metres off)."""
         p = self.xy([lon], [lat])[0]
         # The old sampled index reached up to half a sample step past r; keep that slack.
-        es, d, _, along = self._segments_near(p, r + INDEX_STEP_M / 2)
+        es, d, _, seg, along = self._segments_near(p, r + INDEX_STEP_M / 2)
         if not len(es):
             return None
         k = int(np.argmin(d))
         e = int(es[k])
         scale = self.g.length_m[e] / self.proj_len[e] if self.proj_len[e] > 0 else 0.0
-        return e, float(along[k] * scale), float(d[k])
+        return e, float((self._edge_xy_cum(e)[1][seg[k]] + along[k]) * scale), float(d[k])
 
     def clearance(self, p: np.ndarray) -> float:
         if self.junction_tree is None:
@@ -456,7 +441,8 @@ class _Index:
         """Nearest other drivable edge within PARALLEL_M of p, and the
         distance to edge e's other carriageway (inf if not that close). Edges in `skip`, edges of the
         same OSM way and the other carriageway don't count."""
-        es, d, sb, _ = self._segments_near(p, PARALLEL_M)
+        es, d, ab, _, _ = self._segments_near(p, PARALLEL_M)
+        sb = np.degrees(np.arctan2(ab[:, 0], ab[:, 1]))
         best, carriageway = math.inf, math.inf
         if not len(es):
             return best, carriageway
@@ -498,17 +484,24 @@ class _Target:
         self.length = g.length_m[self.edges].astype(np.float64)
         self.time = g.time_s[self.edges].astype(np.float64)
         self.rev = g.u[self.edges] != self.nodes[:-1]
-        # pieces are keyed by directed edge, (tail, head, edge index), so two
-        # parallel edges between the same junctions never count as one road
-        self.keys = list(zip(self.nodes[:-1].tolist(), self.nodes[1:].tolist(), self.edges.tolist()))
+        self.g_u = g.u
+        # Pieces are (directed edge, metres), so two parallel edges between the same junctions never count as one road.
+        # The target's directed edges are 0, 1, ..; `before` is the place where it drove the same one last.
+        code = 2 * self.edges + self.rev
+        self.codes, self.ids = np.unique(code, return_inverse=True)
+        order = np.argsort(code, kind="stable")
+        self.before = np.full(self.n, -1)
+        self.before[order[1:]] = np.where(np.diff(code[order]) == 0, order[:-1], -1)
+        self._driven = np.zeros(len(self.codes) + 1)  # for `overlap`; the last place takes all other roads
         self.cum_len = np.concatenate([[0.0], np.cumsum(self.length)])
         self.cum_time = np.concatenate([[0.0], np.cumsum(self.time)])
+        self.spots: dict[tuple[int, float], dict] = {}  # what `_Reducer.spot` and `assess` found, for the next pass
         self.set_scenic(np.zeros(self.n, bool))
 
     def set_scenic(self, mask: np.ndarray) -> None:
         """Mark the target edges the spacing rule applies to."""
         self.scenic = np.asarray(mask, dtype=bool)
-        self.scenic_edges = set(self.edges[self.scenic].tolist())
+        self.scenic_ids = np.isin(self.codes // 2, self.edges[self.scenic])
         self.cum_scen = np.concatenate([[0.0], np.cumsum(np.where(self.scenic, self.length, 0.0))])
 
     def scen_at(self, pos) -> float:
@@ -525,15 +518,34 @@ class _Target:
             return None
         return k, float(lim - self.cum_scen[k])  # edge k is scenic: cum_scen rises across it
 
-    def pieces(self, a: tuple[int, float], b: tuple[int, float]) -> list[tuple[tuple[int, int], float]]:
-        """Target pieces from position a to b; a position is (edge index, metres along it)."""
+    def directed(self, e, tail):
+        """The number of edge e driven from `tail`; from len(codes) on, those the target does not drive."""
+        code = 2 * np.asarray(e, dtype=np.int64) + (self.g_u[e] != tail)
+        i = np.minimum(np.searchsorted(self.codes, code), len(self.codes) - 1)
+        return np.where(self.codes[i] == code, i, len(self.codes) + code)
+
+    def edges_of(self, ids: np.ndarray) -> np.ndarray:
+        k = len(self.codes)
+        return np.where(ids < k, self.codes[np.minimum(ids, k - 1)], ids - k) // 2
+
+    def overlap(self, a: tuple[int, float], b: tuple[int, float], ids: np.ndarray, m: np.ndarray) -> tuple[float, float, float, float]:
+        """(shared, target, path metres, scenic target metres the path skips) of the target from position a to b
+        and a path that drives m[i] metres of directed edge ids[i], each once."""
+        pm = sum(m.tolist())
         (ja, sa), (jb, sb) = a, b
-        if ja == jb:
-            return [(self.keys[ja], sb - sa)] if sb > sa else []
-        out = [(self.keys[ja], self.length[ja] - sa)]
-        out.extend((self.keys[j], self.length[j]) for j in range(ja + 1, jb))
-        out.append((self.keys[jb], sb))
-        return out
+        if b <= a:
+            return 0.0, 0.0, pm, 0.0
+        tid, tm = self.ids[ja:jb + 1], self.length[ja:jb + 1].copy()
+        tm[-1] = sb
+        tm[0] -= sa
+        if self.before[ja:jb + 1].max() >= ja:
+            tid, tm = _merged(tid, tm)
+        at = np.minimum(ids, len(self.codes))
+        self._driven[at] = m
+        s = np.minimum(tm, self._driven[tid])
+        self._driven[at] = 0.0
+        skip = (tm - s)[self.scenic_ids[tid]].cumsum()
+        return float(s.cumsum()[-1]), float(tm.cumsum()[-1]), pm, float(skip[-1]) if len(skip) else 0.0
 
     def time_between(self, a, b) -> float:
         (ja, sa), (jb, sb) = a, b
@@ -673,7 +685,7 @@ class _Loc:
 @dataclass
 class _LegEval:
     cost: float
-    pieces: list  # (key, metres, edge or -1)
+    pieces: tuple  # (directed edges, metres)
     exit_back: bool
     entry_back: bool
     shared: float
@@ -692,16 +704,33 @@ class _LegEval:
         return self.shared / d if d > 0 else 1.0
 
 
+class _Row:
+    """The fastest ways from one node to the target's nodes. For each node on them (`hit`: sorted compact nodes): its
+    distance, the place in `hit` of the node before it, how many come before it, and the directed edge that leads
+    there. `whole`: the search went all the way to `reach`."""
+
+    def __init__(self, hit, dist, pred, depth, ids, metres, whole: bool, reach: float):
+        self.hit, self.dist, self.pred, self.depth, self.ids, self.metres = hit, dist, pred, depth, ids, metres
+        self.whole, self.reach = whole, reach
+        k = int(depth.max()) + 2
+        self.on, self.way_ids, self.way_m = [int(depth.argmin())], np.empty(k, np.int64), np.empty(k)
+
+    def to(self, y: int) -> int:
+        """Put the way to compact node y in `on` (places in `hit`), `way_ids` and `way_m` (its edges, from 1 on);
+        returns the number of edges. What it has in common with the way asked for before stays."""
+        i, on, new = int(self.hit.searchsorted(y)), self.on, []
+        k = n = self.depth.item(i)
+        while k >= len(on) or on[k] != i:
+            new.append(i)
+            i, k = self.pred.item(i), k - 1
+        on[k + 1:] = new[::-1]
+        self.way_ids[k + 1:n + 1], self.way_m[k + 1:n + 1] = self.ids[on[k + 1:]], self.metres[on[k + 1:]]
+        return n
+
+
 class _Reducer:
     """Leg checks under one per-edge cost: travel time, or travel time with
     the target's own edges made slower (see `time_margin`)."""
-
-    MAX_ROWS = 256
-    # Optional cap on the bytes one reducer's cached rows may hold (None: only
-    # MAX_ROWS applies). A dense row costs 12 bytes per corridor node, so on a
-    # statewide route 256 rows reach about 1 GB; `scenic serve --runtime` sets
-    # this. Evicted rows are recomputed on demand, so results do not change.
-    MAX_ROW_BYTES: int | None = None
 
     def __init__(self, g, target: _Target, leg_follow: float, leg_slack_m: float, cost=None,
                  matrix=None, max_gap_m: float = math.inf, potential=None):
@@ -741,9 +770,8 @@ class _Reducer:
         self.horizon_m = math.inf  # pruning only joins legs over at most this much scenic road
         tc = self.cost[target.edges].astype(np.float64)
         self.cum_cost = np.concatenate([[0.0], np.cumsum(tc)])
-        self.rows: dict[int, tuple[np.ndarray | None, np.ndarray, np.ndarray, float]] = {}
-        self._row_bytes = 0
-        self.dijkstras = 0
+        self.rows: dict[int, _Row] = {}
+        self.ends = self._to_c[target.nodes]  # what the rows lead to: the target's nodes, then others (locs_for)
         t = target
         self.origin = _Loc((0, 0.0), [(int(t.nodes[0]), 0.0, [], False)], [(int(t.nodes[0]), 0.0, [], False)])
         self.dest = _Loc((t.n - 1, float(t.length[-1])), [(int(t.nodes[-1]), 0.0, [], False)],
@@ -774,79 +802,47 @@ class _Reducer:
         x = max((c for _, c, _, _ in A.exits), default=0.0)
         return float(v.max()) + (1 + UTURN_MARGIN) * x + UTURN_MARGIN_S + ROW_SLACK_S
 
-    @staticmethod
-    def _sparse_pred(hit: np.ndarray, p: np.ndarray) -> np.ndarray:
-        ph = p[hit]
-        valid = ph >= 0
-        pos = hit.searchsorted(np.where(valid, ph, 0)).astype(np.int32)
-        ok = valid & (pos < len(hit))
-        if np.any(ok):
-            ok_idx = np.flatnonzero(ok)
-            ok[ok_idx] = hit[pos[ok_idx]] == ph[ok_idx]
-        return np.where(ok, pos, -1).astype(np.int32)
+    def grow(self, A: _Loc, B: _Loc) -> list[tuple]:
+        """The rows (as arguments for `row`) still to be made for legs from A to B: those that neither hold a way
+        to B's entries nor show that there is none within `reach`."""
+        reach, todo, to, far = None, [], [y for y, *_ in B.entries], max(B.pos, self.horizon(A))
+        for x, *_ in A.exits:
+            r = self.rows.get(x)
+            if self._to_c[x] >= 0 and any(y != x and (r is None or self._dist_at(r, y) == math.inf) for y in to):
+                reach = reach or self.reach(A, far)
+                if r is None or not r.whole or r.reach < reach:
+                    todo.append((self, x, max(reach, r.reach if r else 0.0), A.pos[0], far[0] + 2))
+        return todo
 
-    def row(self, node: int, reach: float | None = None):
-        """Cached (hit, distances, predecessors, reach) from node in compact
-        corridor coordinates; `hit` is None for dense rows or sorted int32
-        compact indices when fewer than 75% of corridor nodes are reached."""
-        ci = int(self._to_c[node])
-        if ci < 0:
-            return None
-        r = self.rows.get(ci)
-        if r is None or (reach is not None and r[3] < reach):
-            if reach is None:
-                reach = self.reach(self.origin, self.dest.pos)
-            if self._pot_c is None:
-                d, p = dijkstra(self.m_search, ci, reach, True)
-                fin = np.isfinite(d)
-                if int(fin.sum()) * 16 < len(d) * 12:
-                    hit = np.flatnonzero(fin).astype(np.int32)
-                    entry = (hit, d[hit], self._sparse_pred(hit, p), reach)
-                    del d, p
-                else:
-                    entry = (None, d, p, reach)
-            else:  # reduced distance d' = d + pi(n) - pi(node)
-                pn = float(self._pot_c[ci])
-                d, p = dijkstra(self.m_search, ci, max(reach - pn, ROW_SLACK_S), True)
-                fin = np.isfinite(d)
-                if int(fin.sum()) * 16 < len(d) * 12:
-                    hit = np.flatnonzero(fin).astype(np.int32)
-                    d_hit = d[hit] - self._pot_c[hit] + pn
-                    p_idx = self._sparse_pred(hit, p)
-                    del d, p
-                    entry = (hit, d_hit, p_idx, reach)
-                else:
-                    d -= self._pot_c
-                    d += pn
-                    entry = (None, d, p, reach)
-            if ci in self.rows:
-                self._row_bytes -= self._entry_bytes(self.rows.pop(ci))
-            elif len(self.rows) >= self.MAX_ROWS:
-                self._row_bytes -= self._entry_bytes(self.rows.pop(next(iter(self.rows))))
-            size = self._entry_bytes(entry)
-            if self.MAX_ROW_BYTES is not None:
-                while self.rows and self._row_bytes + size > self.MAX_ROW_BYTES:
-                    self._row_bytes -= self._entry_bytes(self.rows.pop(next(iter(self.rows))))
-            r = self.rows[ci] = entry
-            self._row_bytes += size
-            self.dijkstras += 1
-        else:
-            self.rows.pop(ci)
-            self.rows[ci] = r
-        return r
+    def row(self, x: int, reach: float, j: int, k: int) -> None:
+        """Keep the fastest ways from node x to the target's nodes. The search stops early once it has reached N[j:k]."""
+        ci, pot = int(self._to_c[x]), self._pot_c
+        pn = 0.0 if pot is None else float(pot[ci])  # with a potential: reduced distance d' = d + pi(n) - pi(x)
+        limit = max(reach - pn, ROW_SLACK_S)
+        ends = np.r_[self.ends[j:min(k, self.t.n + 1)], self.ends[self.t.n + 1:]]
+        ends = ends[ends >= 0]
+        d, p = dijkstra(self.m_search, ci, limit, True, ends=ends)
+        last = d[ends].max()
+        whole = not last < math.inf
+        depth = {ci: 0}
+        for i in self.ends[(self.ends >= 0) & (d[self.ends] <= (limit if whole else last))].tolist():
+            new = []
+            while i not in depth:
+                new.append(i)
+                i = p.item(i)
+            depth.update(zip(reversed(new), range(depth[i] + 1, depth[i] + 1 + len(new))))
+        hit = np.sort(np.fromiter(depth, np.int32, len(depth)))
+        dist = d[hit] if pot is None else d[hit] - pot[hit] + pn
+        p = np.where(hit == ci, ci, p[hit])
+        a, b = self._nodes_c[p].astype(np.int64), self._nodes_c[hit]
+        e = self.g.arc_edge[self.mat[1][np.minimum(np.searchsorted(self.keys, a * self.g.n_nodes + b), len(self.keys) - 1)]]
+        self.rows[x] = _Row(hit, dist, hit.searchsorted(p).astype(np.int32), np.fromiter(map(depth.get, hit.tolist()), np.int32, len(hit)),
+                            self.t.directed(e, a).astype(np.int32), self.g.length_m[e], whole, reach)
 
-    @staticmethod
-    def _entry_bytes(entry) -> int:
-        hit, d, p, _ = entry
-        return int(d.nbytes + p.nbytes + (hit.nbytes if hit is not None else 0))
-
-    @staticmethod
-    def _dist_at(r, yi: int) -> float:
-        hit, d, _, _ = r
-        if hit is None:
-            return float(d[yi])
-        idx = int(hit.searchsorted(yi))
-        return float(d[idx]) if idx < len(hit) and int(hit[idx]) == yi else math.inf
+    def _dist_at(self, r: _Row, y: int) -> float:
+        c = self._to_c[y]
+        i = int(r.hit.searchsorted(c))
+        return r.dist.item(i) if i < len(r.hit) and r.hit[i] == c else math.inf
 
     def node_loc(self, k: int) -> _Loc:
         """Target node N[k], k >= 1, as an arrival point."""
@@ -862,55 +858,31 @@ class _Reducer:
         fwd = not g.oneway[e] or g.u[e] == tail  # the arc tail -> head exists
         bwd = not g.oneway[e] or g.u[e] == head  # the arc head -> tail exists
         exits, entries = [], []
+        there, back = int(self.t.directed(e, tail)), int(self.t.directed(e, head))
         if fwd:
-            entries.append((tail, f * t, [((tail, head), s, e)], False))
-            exits.append((head, (1 - f) * t, [((tail, head), L - s, e)], False))
+            entries.append((tail, f * t, [(there, s)], False))
+            exits.append((head, (1 - f) * t, [(there, L - s)], False))
         if bwd:
-            entries.append((head, (1 - f) * t, [((head, tail), L - s, e)], True))
-            exits.append((tail, f * t, [((head, tail), s, e)], True))
+            entries.append((head, (1 - f) * t, [(back, L - s)], True))
+            exits.append((tail, f * t, [(back, s)], True))
         return _Loc(pos, exits, entries)
 
     def target_loc(self, j: int, s: float) -> _Loc:
         t = self.t
         return self.edge_loc(int(t.edges[j]), int(t.nodes[j]), int(t.nodes[j + 1]), s, (j, s))
 
-    def tree_pieces(self, row_entry, x: int, y: int) -> list | None:
-        if x == y:
-            return []
-        if row_entry is None:
-            return None
-        xi, yi = int(self._to_c[x]), int(self._to_c[y])
-        if xi < 0 or yi < 0:
-            return None
-        hit, _, pred, _ = row_entry
-        if hit is None:
-            path = [yi]
-            while path[-1] != xi:
-                p = int(pred[path[-1]])
-                if p < 0:
-                    return None
-                path.append(p)
-            path.reverse()
-            c_nodes = np.asarray(path, dtype=np.int32)
-        else:
-            n_h = len(hit)
-            xi_idx = int(hit.searchsorted(xi))
-            yi_idx = int(hit.searchsorted(yi))
-            if xi_idx >= n_h or int(hit[xi_idx]) != xi or yi_idx >= n_h or int(hit[yi_idx]) != yi:
-                return None
-            idx_path = [yi_idx]
-            while idx_path[-1] != xi_idx:
-                p = int(pred[idx_path[-1]])
-                if p < 0:
-                    return None
-                idx_path.append(p)
-            idx_path.reverse()
-            c_nodes = hit[np.asarray(idx_path, dtype=np.int32)]
-        nodes = self._nodes_c[c_nodes].astype(np.int64)
-        a, b = nodes[:-1], nodes[1:]
-        e = self.g.arc_edge[self.mat[1][np.searchsorted(self.keys, a * self.g.n_nodes + b)]]
-        L = self.g.length_m[e]
-        return list(zip(zip(a.tolist(), b.tolist()), L.tolist(), e.tolist()))
+    def drive(self, x: int | None, y: int, out: list = (), into: list = ()) -> tuple[np.ndarray, np.ndarray]:
+        """(directed edges, metres) of the fastest way from x to y, after the piece `out` and before `into`."""
+        if x is None or x == y:
+            ids, m = zip(*out, *into) if out or into else ((), ())
+            return np.array(ids, np.int64), np.array(m, np.float64)
+        r = self.rows[x]
+        k = r.to(self._to_c[y]) + 1
+        for i, piece in (0, out), (k, into):
+            if piece:
+                r.way_ids[i], r.way_m[i] = piece[0]
+        at = slice(0 if out else 1, k + len(into))
+        return r.way_ids[at].copy(), r.way_m[at].copy()
 
     def leg(self, A: _Loc, B: _Loc) -> _LegEval | None:
         """Fastest way from A to B over the four exit/entry combinations.
@@ -923,19 +895,13 @@ class _Reducer:
             t = self.t
             e, L = int(t.edges[ja]), float(t.length[ja])
             c = float(self.cost[e]) * (sb - sa) / L if L > 0 else 0.0
-            combos.append((c, False, None, [(t.keys[ja][:2], sb - sa, e)], False, None, [], False))
-        reach = self.reach(A, max(B.pos, self.horizon(A)))
+            combos.append((c, False, None, [(int(t.ids[ja]), sb - sa)], False, None, [], False))
+        grow_rows(self.grow(A, B))
         for xn, xc, xp, xb in A.exits:
-            r = self.row(xn, reach)
+            r = self.rows.get(xn)
             for yn, yc, yp, yb in B.entries:
-                if yn == xn:
-                    d = 0.0
-                elif r is None:
-                    d = math.inf
-                else:
-                    yi = int(self._to_c[yn])
-                    d = self._dist_at(r, yi) if yi >= 0 else math.inf
-                if math.isfinite(d):
+                d = 0.0 if yn == xn else math.inf if r is None else self._dist_at(r, yn)
+                if d < math.inf:
                     combos.append((xc + d + yc, xb or yb, xn, xp, xb, yn, yp, yb))
         if not combos:
             return None
@@ -948,12 +914,10 @@ class _Reducer:
         else:
             risk = True
         c, _, xn, xp, xb, yn, yp, yb = best
-        mid = [] if xn is None or xn == yn else self.tree_pieces(self.row(xn), xn, yn)
-        if mid is None:
-            return None
-        pieces = list(xp) + mid + list(yp)
-        tp = self.t.pieces(A.pos, B.pos) if B.pos >= A.pos else []
-        shared, tm, pm, skip = _overlap(tp, pieces, self.t.scenic_edges)
+        pieces = self.drive(xn, yn, xp, yp)
+        if xp and yp and xp[0][0] == yp[0][0]:  # all the way round to the edge it began on
+            pieces = _merged(*pieces)
+        shared, tm, pm, skip = self.t.overlap(A.pos, B.pos, *pieces)
         return _LegEval(c, pieces, xb, yb, shared, tm, pm, risk, skip)
 
     def doubles_back(self, combo) -> bool:
@@ -964,48 +928,15 @@ class _Reducer:
         _, _, xn, xp, xb, yn, yp, yb = combo
         if xn == yn:  # out to one junction and straight back (A and B on one edge)
             return True
-        r = self.row(xn)
-        if r is None:
-            return False
-        xi, yi = int(self._to_c[xn]), int(self._to_c[yn])
-        if xi < 0 or yi < 0:
-            return False
-        hit, _, pred, _ = r
-        if hit is None:
-            if xb:  # left A backwards to its tail xn; xp's key is (head, tail)
-                head_i = int(self._to_c[xp[0][0][0]])
-                y = yi
-                while y != xi and int(pred[y]) != xi:
-                    y = int(pred[y])
-                    if y < 0:
-                        return False
-                if head_i >= 0 and y != xi and y == head_i:
-                    return True
-            if yb:  # reached B from its head yn; yp's key is (head, tail)
-                tail_i = int(self._to_c[yp[0][0][1]])
-                if tail_i >= 0 and yi != xi and int(pred[yi]) == tail_i:
-                    return True
-            return False
-        n_h = len(hit)
-        xi_idx = int(hit.searchsorted(xi))
-        yi_idx = int(hit.searchsorted(yi))
-        if xi_idx >= n_h or int(hit[xi_idx]) != xi or yi_idx >= n_h or int(hit[yi_idx]) != yi:
-            return False
-        if xb:
-            head_i = int(self._to_c[xp[0][0][0]])
-            y_idx = yi_idx
-            while y_idx != xi_idx and int(pred[y_idx]) != xi_idx:
-                y_idx = int(pred[y_idx])
-                if y_idx < 0:
-                    return False
-            if head_i >= 0 and y_idx != xi_idx and int(hit[y_idx]) == head_i:
-                return True
-        if yb:
-            tail_i = int(self._to_c[yp[0][0][1]])
-            py_idx = int(pred[yi_idx])
-            if tail_i >= 0 and yi_idx != xi_idx and py_idx >= 0 and int(hit[py_idx]) == tail_i:
-                return True
-        return False
+        r = self.rows[xn]
+        r.to(self._to_c[yn])
+        # left A backwards to its tail xn and came to its head next, or reached B from its head yn after its tail
+        return bool(xb and r.hit[r.on[1]] == self._to_c[self.far_end(xp, xn)] or yb and r.hit[r.on[-2]] == self._to_c[self.far_end(yp, yn)])
+
+    def far_end(self, piece: list, x: int) -> int:
+        """The other end of the edge of a piece that has one end at x."""
+        e = int(self.t.edges_of(np.array(piece[0][0])))
+        return int(self.g.u[e]) + int(self.g.v[e]) - x
 
     def follows(self, ev: _LegEval | None) -> bool:
         if ev is None or ev.exit_back or ev.entry_back or ev.risk:
@@ -1068,10 +999,12 @@ class _Reducer:
 
     def spot(self, j: int, s: float) -> dict:
         t, ix = self.t, self.ix
-        e = int(t.edges[j])
-        a = float(t.length[j] - s) if t.rev[j] else s
-        p, lon, lat, brg = ix.point_on_edge(e, a)
-        return dict(j=j, s=s, e=e, p=p, lon=lon, lat=lat, brg=brg)
+        sp = t.spots.get((j, s))
+        if sp is None:
+            e = int(t.edges[j])
+            p, lon, lat, brg = ix.point_on_edge(e, float(t.length[j] - s) if t.rev[j] else s)
+            sp = t.spots[j, s] = dict(j=j, s=s, e=e, p=p, lon=lon, lat=lat, brg=brg, link=ix.is_link(e), clear=ix.clearance(p))
+        return sp
 
     def skip_edges(self, j: int, s: float) -> set[int]:
         t = self.t
@@ -1080,11 +1013,9 @@ class _Reducer:
         hi = int(np.searchsorted(t.cum_len, here + ADJACENT_M, side="left"))
         return set(t.edges[max(lo, 0):min(hi, t.n)].tolist())
 
-    def assess(self, sp: dict) -> dict:
-        ix = self.ix
-        sp["clear"] = ix.clearance(sp["p"])
-        sp["other"], sp["carriageway"] = ix.others_near(sp["p"], sp["e"], sp["brg"], self.skip_edges(sp["j"], sp["s"]))
-        return sp
+    def assess(self, sp: dict) -> None:
+        if "other" not in sp:
+            sp["other"], sp["carriageway"] = self.ix.others_near(sp["p"], sp["e"], sp["brg"], self.skip_edges(sp["j"], sp["s"]))
 
     def place(self, A: _Loc, jmin: int, jmax: int, smax: float = math.inf) -> tuple[Waypoint, _Loc]:
         """A waypoint on target edges jmax down to jmin, at most smax metres
@@ -1100,7 +1031,6 @@ class _Reducer:
 
         spots = []
         for j in range(jmax, jmin - 1, -1):
-            link = self.ix.is_link(int(self.t.edges[j]))
             cands = self.candidates(j)
             if j == A.pos[0] and A is not self.origin:
                 cands = [s for s in cands if s > A.pos[1]]
@@ -1108,17 +1038,14 @@ class _Reducer:
                 cands = [s for s in cands if s <= smax] or ([cands[-1]] if j == jmin and cands else [])
             for s in cands:
                 sp = self.spot(j, s)
-                sp["link"] = link
                 spots.append(sp)
-                sp["clear"] = self.ix.clearance(sp["p"])
-                if link or sp["clear"] < JUNCTION_CLEAR_M:
+                if sp["link"] or sp["clear"] < JUNCTION_CLEAR_M:
                     continue
                 self.assess(sp)
                 if sp["other"] > PARALLEL_M and sp["carriageway"] >= CARRIAGEWAY_M and leg_ok(sp):
                     return self.make(sp, 1)
         for sp in spots:
-            if "other" not in sp:
-                self.assess(sp)
+            self.assess(sp)
         # Spots are farthest first. Fall back in steps, so a spot a little
         # short of the clearance far along beats a clear one back at the anchor.
         def bucket(x, steps):
@@ -1183,6 +1110,8 @@ class _Reducer:
         locs = [self.origin] + [self.target_loc(w.index, w.offset_m) for w in wps] + [self.dest]
         plocs = locs if plain is self else [plain.origin] + [plain.target_loc(w.index, w.offset_m) for w in wps] + [plain.dest]
         m = len(locs)
+        todo = [a for r, at in ((self, locs), (plain, plocs)) for A, B in zip(at, at[1:]) for a in r.grow(A, B)]
+        grow_rows(list({(id(a[0]), a[1]): a for a in todo}.values()))
         cost = np.full((m, m), np.inf)
         for i in range(m - 1):
             for j in range(i + 1, m):
@@ -1253,6 +1182,8 @@ class _Reducer:
                     notes.append(f"waypoint {_fmt(w.latlon)} snaps to edge {e} ({self.ix.road(e)}), "
                                  f"not {w.edge} ({w.road}), {off:.0f} m off")
                 locs.append(self.edge_loc(e, int(self.g.u[e]), int(self.g.v[e]), a, pos))
+                self.ends = np.r_[self.ends, self._to_c[[self.g.u[e], self.g.v[e]]]]
+                self.rows.clear()  # none of them leads there
             else:
                 s = float(t.length[w.index] - a) if t.rev[w.index] else a
                 locs.append(self.target_loc(w.index, min(max(s, 0.0), float(t.length[w.index]))))
@@ -1264,7 +1195,7 @@ class _Reducer:
         edge the way Google would see them."""
         t = self.t
         locs = self.locs_for(wps, notes)
-        legs, pieces = [], []
+        legs, pieces = [], [(np.empty(0, np.int64), np.empty(0))]
         for A, B in zip(locs[:-1], locs[1:]):
             ev = self.leg(A, B)
             if ev is None:
@@ -1272,30 +1203,25 @@ class _Reducer:
                 legs.append(Leg(math.inf, t.time_between(A.pos, B.pos), math.inf,
                                 t.pos_m(B.pos) - t.pos_m(A.pos), 0.0, False))
                 continue
-            pieces.extend(ev.pieces)
+            pieces.append(ev.pieces)
             legs.append(Leg(ev.cost, t.time_between(A.pos, B.pos), ev.path_m, ev.target_m,
                             ev.overlap, ev.exit_back or ev.entry_back, ev.risk))
         for leg, A, B in zip(legs, locs[:-1], locs[1:]):
             leg.scenic_m = self.scenic_between(A, B)
-        return legs, pieces, locs
+        return legs, _merged(*map(np.concatenate, zip(*pieces))), locs
 
 
-def _overlap(target_pieces, path_pieces, scenic_edges=frozenset()) -> tuple[float, float, float, float]:
-    """(shared, target, path metres, target metres on `scenic_edges` the path skips)."""
-    tm: dict = {}
-    for p in target_pieces:
-        tm[p[0]] = tm.get(p[0], 0.0) + p[1]
-    pm: dict = {}
-    for (a, b), m, e in path_pieces:
-        k = (a, b, int(e))
-        pm[k] = pm.get(k, 0.0) + m
-    shared, skip = 0.0, 0.0
-    for k, v in tm.items():
-        s = min(v, pm.get(k, 0.0))
-        shared += s
-        if k[2] in scenic_edges:
-            skip += v - s
-    return shared, sum(tm.values()), sum(pm.values()), skip
+def grow_rows(todo: list[tuple]) -> None:
+    """Make the rows that `_Reducer.grow` asked for."""
+    side_by_side(lambda a: a[0].row(*a[1:]), todo)
+
+
+def _merged(ids: np.ndarray, m: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Pieces with every directed edge once, where it came first."""
+    d: dict[int, float] = {}
+    for i, x in zip(ids.tolist(), m.tolist()):
+        d[i] = d.get(i, 0.0) + x
+    return np.array(list(d), np.int64), np.array(list(d.values()), np.float64)
 
 
 # --------------------------------------------------------------------------
@@ -1353,7 +1279,7 @@ def _finish_result(graph, target: _Target, r: _Reducer, search: _Reducer,
         _, wps = search.prune(pool, max_waypoints, plain=r)
         notes.append(f"needed {_n_waypoints(needed)}; kept the {len(wps)} that leave the least scenic road at risk")
     legs, pieces, _ = r.evaluate(wps, notes)
-    shared, tm, pm, _ = _overlap(target.pieces(r.origin.pos, r.dest.pos), pieces)
+    shared, tm, pm, _ = target.overlap(r.origin.pos, r.dest.pos, *pieces)
     _flag_risks(r, search, wps, legs, time_margin, notes)
     for i, leg in enumerate(legs):
         if leg.uturn:
@@ -1569,8 +1495,9 @@ def _url_cap() -> int:
 def _scenic_mask(g, target: _Target, r: "_Reducer", scenic, s_fast) -> np.ndarray:
     """Target edges the spacing rule applies to (see `reduce_to_waypoints`)."""
     o, d = int(target.nodes[0]), int(target.nodes[-1])
-    fast = r.tree_pieces(r.row(o, r.reach(r.origin, r.dest.pos)), o, d) if o != d else []
-    fast_edges = np.asarray([e for _, _, e in fast or []], dtype=np.int64)
+    grow_rows(r.grow(r.origin, r.dest))
+    there = o != d and r._dist_at(r.rows[o], d) < math.inf
+    fast_edges = target.edges_of(r.drive(o, d)[0]) if there else np.empty(0, np.int64)
     mask = ~np.isin(target.edges, fast_edges)
     if scenic is not None:
         sc = np.asarray(scenic)

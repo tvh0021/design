@@ -30,7 +30,7 @@ from typing import Callable
 import numpy as np
 
 from .. import _repo_root, config_dir
-from .server import CSP_BASE, NEW_YORK, STATIC_DIR, App, load_region
+from .server import CSP_BASE, NEW_YORK, STATIC_DIR, App, load_region, states_text
 
 PROJECT_DIR = _repo_root()
 DEFAULT_PRESETS = config_dir() / "demo_routes.toml"
@@ -281,10 +281,10 @@ def live_origin(url: str) -> str:
     return f"{scheme}://{host}" + (f":{int(port)}" if port else "")
 
 
-def demo_html(index_html: str, live: str | None = None, area: str = NEW_YORK["name"]) -> str:
+def demo_html(index_html: str, live: str | None = None, region: dict = NEW_YORK) -> str:
     """static/index.html in demo mode: `data-mode="demo"` on <html>, the CSP as
-    a <meta> tag (a static host sends no CSP header), and `area`, where the
-    drives are. `live` is the origin of the live router: named in a <meta> tag
+    a <meta> tag (a static host sends no CSP header), and the name and states of
+    `region`, where the drives are. `live` is the origin of the live router: named in a <meta> tag
     for app.js and allowed in the CSP's connect-src."""
     if '<html lang="en">' not in index_html or '<meta charset="utf-8">' not in index_html:
         raise DemoError("static/index.html no longer has the markers the demo builder edits")
@@ -296,7 +296,8 @@ def demo_html(index_html: str, live: str | None = None, area: str = NEW_YORK["na
     csp = f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
     if live is not None:
         csp += f'\n<meta name="wanderers-live" content="{live}">'
-    return (index_html.replace(NEW_YORK["name"], area).replace('<html lang="en">', '<html lang="en" data-mode="demo">', 1)
+    return (index_html.replace(NEW_YORK["name"], region["name"])
+            .replace('<span id="states">New York</span>', f'<span id="states">{states_text(region)}</span>', 1).replace('<html lang="en">', '<html lang="en" data-mode="demo">', 1)
             .replace('<meta charset="utf-8">', f'<meta charset="utf-8">\n{csp}', 1))
 
 
@@ -367,7 +368,7 @@ def build_site(out: Path | None = None, presets_path: Path | None = None, ctx=No
         else:
             (out / "static").mkdir(exist_ok=True)
             shutil.copy2(src, out / "static" / name)
-    (out / "index.html").write_text(demo_html((STATIC_DIR / "index.html").read_text(), live, region["name"]))
+    (out / "index.html").write_text(demo_html((STATIC_DIR / "index.html").read_text(), live, region))
     extra = f" + {len(loop_files)} loop searches" if loop_files else ""
     log(f"wrote {out} ({len(built)} presets{extra}, {total / 1024:.0f} KB of JSON)")
     return out
