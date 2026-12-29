@@ -154,10 +154,11 @@ class Roads(ArcSet):
     def __init__(self, g: RoadGraph, nodes: np.ndarray, fixed: np.ndarray):
         row = np.full(g.n_nodes, -1, np.int32)
         row[nodes] = np.arange(len(nodes), dtype=np.int32)
-        edge = np.flatnonzero((row[g.u] >= 0) & (row[g.v] >= 0))
+        edge = np.flatnonzero(row[g.u] >= 0)
+        edge = edge[row[g.v[edge]] >= 0]
         # edge k is driven forward, from tail[k] to head[k], by arc way[k] and back by way[k + m] (-1: one way)
         m, u, v = len(edge), row[g.u[edge]], row[g.v[edge]]
-        way = np.concatenate([arcs[edge] for arcs in edge_arcs(g)])
+        way = np.concatenate(edge_arcs(g, edge))
         tail, head = np.append(u, v), np.append(v, u)
         # degree of each node, and the sum of its edges, which names the last one left
         size, ids = len(nodes) + 1, np.arange(m, dtype=np.float64)
@@ -236,6 +237,27 @@ def downhill(m: csr_matrix) -> np.ndarray:
     onward = np.full(m.shape[0], -1, np.int32)
     onward[np.searchsorted(m.indptr, at, side="right") - 1] = m.indices[at]
     return onward
+
+
+def carry_on(dist: np.ndarray, m: csr_matrix, back: csr_matrix, nodes: np.ndarray, limit: float) -> np.ndarray:
+    """The distances of `nodes` from the root of the tree `dist`, which stops
+    short of some of them: goes on from there up to `limit`, inside `nodes`.
+    The same to the last bit as one longer tree. `back` is the transpose of `m`."""
+    out = dist[nodes]
+    beyond = np.flatnonzero(np.isinf(out))
+    n, ids = len(beyond), nodes[beyond]
+    row = np.full(len(dist), -1, np.int32)
+    row[ids] = np.arange(n, dtype=np.int32)
+    (at, tail), (into, head) = ((spans(x.indptr[ids], k), np.repeat(np.arange(n, dtype=np.int32), k))
+                                for x, k in ((m, np.diff(m.indptr)[ids]), (back, np.diff(back.indptr)[ids])))
+    inside = row[m.indices[at]] >= 0
+    at, start = at[inside], dist[back.indices[into]] + back.data[into]
+    edge = np.isfinite(start)  # row n leads to where the tree stops
+    indptr = np.cumsum(np.append(np.bincount(tail[inside] + 1, minlength=n + 1), edge.sum()))
+    rest = csr_matrix((np.append(m.data[at], start[edge]), np.append(row[m.indices[at]], head[edge]), indptr),
+                      shape=(n + 1, n + 1))
+    out[beyond] = dijkstra(rest, directed=True, indices=n, limit=limit)[:-1]
+    return out
 
 
 def walk(onward: np.ndarray, start: int, end: int) -> np.ndarray:
@@ -395,15 +417,16 @@ class CostGraph:
         return walk(onward, src, dst) if reverse else walk(onward, dst, src)[::-1]
 
 
-def edge_arcs(g: RoadGraph) -> tuple[np.ndarray, np.ndarray]:
-    """For every edge, its forward arc (u -> v) and reverse arc (v -> u, -1
-    on oneway edges and self loops)."""
-    fwd = np.full(g.n_edges, -1, np.int32)
-    rev = np.full(g.n_edges, -1, np.int32)
-    idx = np.arange(len(g.arc_edge), dtype=np.int32)
-    fwd[g.arc_edge[~g.arc_rev]] = idx[~g.arc_rev]
-    rev[g.arc_edge[g.arc_rev]] = idx[g.arc_rev]
-    return fwd, rev
+def edge_arcs(g: RoadGraph, edges=slice(None)) -> tuple[np.ndarray, np.ndarray]:
+    """For each of `edges` (all of them by default), its forward arc (u -> v)
+    and reverse arc (v -> u, -1 on oneway edges and self loops)."""
+    edges = np.arange(g.n_edges)[edges]
+    split = int(np.searchsorted(g.arc_rev, True))  # arcs are listed by edge, first all the forward ones
+    out = []
+    for part, first in ((g.arc_edge[:split], 0), (g.arc_edge[split:], split)):
+        at = np.searchsorted(part, edges).astype(np.int32)
+        out.append(np.where(np.append(part, -1)[at] == edges, first + at, -1))
+    return out[0], out[1]
 
 
 # --------------------------------------------------------------------------
@@ -1180,7 +1203,7 @@ def search(
     crow_m = float(haversine_m(g.node_lon[src], g.node_lat[src], g.node_lon[dst], g.node_lat[dst]))
     # Every node of a route under the cap is within `reach` of A or within the rest of the cap of B.
     # Two such circles meet on the fastest route; `reach` is a guess at half the cap.
-    reach = min(max(cap / 2 * crow_m / REACH_MS, 450.0), max_s / 2)
+    reach = min(max(cap / 2 * crow_m / REACH_MS, 450.0), max_s / 2 + 1e-3)
     dA = dijkstra(m_full, directed=True, indices=src, limit=reach)
     t0, rest = float(dA[dst]), -1.0
     bound = min(cap * t0, max_s) * (1 + 1e-9) + 1e-6 if np.isfinite(t0) else 2 * reach
@@ -1194,30 +1217,28 @@ def search(
         if not np.isfinite(t0):
             return None
         raise DriveTooLong(t0 / 60, max_s / 60)
-    near = np.isfinite(dA) | np.isfinite(dB)
-    np.minimum(dA, reach, out=dA)  # from here on never more than the true times
-    np.minimum(dB, rest, out=dB)
-    nodes = np.flatnonzero(near & (dA + dB <= bound))
-    nodes = nodes[np.argsort(((dA + rest - dB)[nodes] * (65535 / bound)).astype(np.uint16), kind="stable")]
-    del dA, dB, near
+    nodes = np.flatnonzero(np.isfinite(dA) | np.isfinite(dB))
+    # never more than the true times
+    low, high = np.minimum(dA[nodes], reach), np.minimum(dB[nodes], rest)
+    keep = np.flatnonzero(low + high <= bound)
+    # from here on by time from A
+    along = low[keep] + rest - high[keep]
+    nodes = nodes[keep[np.argsort((along * (65535 / (reach + rest))).astype(np.uint16), kind="stable")]]
     secs["r1"] = time.monotonic() - t_start
-    # nodes are rows from here on, from A to B: first those near A or B, then the junctions of the region
-    aset = ArcSet(g, nodes)
-    T, (a_, b_) = aset.graph(g.time_s[aset.edge]), aset.row[[src, dst]].tolist()
-    from_a = dijkstra(T.fwd, directed=True, indices=a_, limit=bound)
-    t0 = float(from_a[b_])
+    from_a = carry_on(dA, m_full, g.rev_time_matrix(), nodes, bound)
+    to_b = carry_on(dB, g.rev_time_matrix(), m_full, nodes, bound)
+    t0 = float(from_a[nodes == dst][0])
     cap_s = min(cap * t0, max_s)
     bound = cap_s * (1 + 1e-9) + 1e-6
-    to_b = dijkstra(T.rev, directed=True, indices=b_, limit=bound)
     keep = np.flatnonzero(from_a + to_b <= bound)
-    del T, aset
     nodes, from_a, to_b, region_nodes = nodes[keep], from_a[keep], to_b[keep], len(keep)
     secs["r2"] = time.monotonic() - t_start
+    # nodes are rows from here on
     aset = Roads(g, nodes, np.concatenate([[src, dst], g.u[mom.edge], g.v[mom.edge]]))
     a_, b_ = aset.row[[src, dst]].tolist()
     here = aset.row[nodes] >= 0
     dA_r, dB_r = from_a[here], to_b[here]
-    del from_a, to_b, here, keep, nodes
+    del dA, dB, low, high, along, from_a, to_b, here, keep, nodes
     secs["region"] = time.monotonic() - t_start
 
     def charges(used: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
@@ -1317,7 +1338,7 @@ def search(
     # every moment, both directions of its best edge: (tail, head, arc, id)
     near = np.flatnonzero((aset.row[g.u[mom.edge]] >= 0) & (aset.row[g.v[mom.edge]] >= 0))
     near = near[[int(i) not in on_fast and f not in fast_feats for i, f in zip(mom.id[near], feat[near])]]
-    cand = np.concatenate([np.column_stack([arcs[mom.edge[near]], mom.id[near]]) for arcs in edge_arcs(g)])
+    cand = np.concatenate([np.column_stack([arcs, mom.id[near]]) for arcs in edge_arcs(g, mom.edge[near])])
     cand = cand[cand[:, 0] >= 0]
     cand = np.column_stack([aset.row[g.arc_tail[cand[:, 0]]], aset.row[g.arc_head[cand[:, 0]]], cand])
     cand = cand[np.argsort(cand[:, 3], kind="stable")]
