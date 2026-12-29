@@ -53,14 +53,16 @@ function checkAlignment(label) {
     const pixel = new Uint8Array(4);
     gl.readPixels(px, glCanvas.height - py - 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
     if (!pixel[3]) throw new Error(`${label}: terrain pixel was not rendered`);
+    // The shader writes premultiplied colour; undo that before decoding.
+    const [red, green, blue] = [0, 1, 2].map(i => pixel[i] / pixel[3]);
     const x = (point[0] - cx) / radius;
     const y = (point[1] - cy) / radius;
     const z = Math.sqrt(1 - x * x - y * y);
     const rim = (1 - z) ** 3 * 0.28;
     // Divide out illumination using the texture's constant blue channel.
-    const illumination = pixel[2] / 255 - 0.83 * rim;
-    const u = (pixel[0] / 255 - 0.02 * rim) / illumination;
-    const v = (pixel[1] / 255 - 0.71 * rim) / illumination;
+    const illumination = blue - 0.83 * rim;
+    const u = (red - 0.02 * rim) / illumination;
+    const v = (green - 0.71 * rim) / illumination;
     const terrain = [(u - 0.5) * 360, (0.5 - v) * 180];
     const longitudeError = Math.abs(((terrain[0] - expected[0] + 540) % 360) - 180);
     const latitudeError = Math.abs(terrain[1] - expected[1]);

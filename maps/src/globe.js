@@ -418,8 +418,8 @@ const ROBINSON_FS_BODY = `
       float texV = clamp(0.5 - phi / PI, 0.001, 0.999);
       vec3 color = texture2D(u_texture, vec2(texU, texV)).rgb * 0.92;
 
-      float alpha = clamp(min(edgeX, edgeY) + 0.5, 0.0, 1.0);
-      gl_FragColor = vec4(color, alpha * 0.9);
+      float alpha = clamp(min(edgeX, edgeY) + 0.5, 0.0, 1.0) * 0.9;
+      gl_FragColor = vec4(color * alpha, alpha); // premultiplied
     }
   `;
 
@@ -463,7 +463,10 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
     container.appendChild(glCanvas);
   }
 
-  const gl = glCanvas.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: false });
+  // Every shader here writes colour already multiplied by alpha. iOS Safari
+  // composites the canvas that way even when asked for premultipliedAlpha:
+  // false, which turned the faint atmosphere into a solid blue ring.
+  const gl = glCanvas.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: true });
   if (!gl) {
     if (glCanvas.parentElement) glCanvas.parentElement.removeChild(glCanvas);
     return null;
@@ -519,7 +522,7 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
         if (h > thick * 4.0 || u_atmosphere <= 0.0) discard;
         float lit = clamp(dot(normalize(p), normalize(lightDir.xy)) * 0.5 + 0.5, 0.0, 1.0);
         float a = exp(-h / thick) * (0.10 + 0.50 * lit * lit) * u_atmosphere;
-        gl_FragColor = vec4(AIR, a);
+        gl_FragColor = vec4(AIR * a, a); // premultiplied
         return;
       }
 
@@ -555,7 +558,7 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
       float rimLit = clamp(dot(normalize(p + 1e-6), normalize(lightDir.xy)) * 0.5 + 0.5, 0.0, 1.0);
       float rimA = (0.10 + 0.50 * rimLit * rimLit) * u_atmosphere;
       vec3 color = mix(texColor.rgb * diff, AIR, haze);
-      gl_FragColor = mix(vec4(AIR, rimA), vec4(color, 0.88), edge);
+      gl_FragColor = mix(vec4(AIR * rimA, rimA), vec4(color * 0.88, 0.88), edge); // premultiplied
     }
   `;
 
@@ -680,7 +683,8 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
         vec3 n = normalize(v_cam);
         float diff = clamp(dot(vec3(n.y, n.z, n.x), normalize(vec3(0.3, 0.5, 0.8))), 0.0, 1.0) * 0.45 + 0.55;
         vec3 color = texture2D(u_texture, vec2(v_tex.x, clamp(v_tex.y, 0.001, 0.999))).rgb;
-        gl_FragColor = vec4(color * mix(diff, 0.92, u_unroll), mix(0.88, 0.9, u_unroll));
+        float alpha = mix(0.88, 0.9, u_unroll);
+        gl_FragColor = vec4(color * mix(diff, 0.92, u_unroll) * alpha, alpha); // premultiplied
       }
     `;
     const vs = createShader(gl.VERTEX_SHADER, meshVs);
