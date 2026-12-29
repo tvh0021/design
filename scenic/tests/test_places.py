@@ -28,7 +28,7 @@ def test_search_ranks_exact_then_prefix_then_word_then_inside():
 def test_search_understands_a_state_and_short_forms():
     ix = PlaceIndex(PLACES + [["Mount Kisco", 41.2, -73.73, "town"], ["New York", 40.7, -74.0, "city"],
                               ["East Aurora", 42.77, -78.61, "village"]])
-    for q in ("Auburn, NY", "auburn ny", "Auburn, New York", "Auburn, N.Y., USA"):
+    for q in ("Auburn, NY", "auburn ny", "Auburn N.Y.", "Auburn, New York", "Auburn, N.Y., USA"):
         assert ix.search(q)[0]["name"] == "Auburn", q
     assert ix.search("Mt. Kisco")[0]["name"] == "Mount Kisco" and ix.search("St Remy")[0]["name"] == "Saint-Rémy"
     assert ix.search("New York")[0]["name"] == ix.search("New York, NY")[0]["name"] == "New York"

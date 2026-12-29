@@ -32,14 +32,15 @@ def default_path() -> Path:
 
 
 _SHORT = {"st": "saint", "mt": "mount", "ft": "fort"}
-_STATE_TAIL = re.compile(r"(?:,\s*(?:new york(?: state)?|n\.?y\.?)|\s+ny)(?:[,\s]+(?:usa|us|united states))?\s*$", re.IGNORECASE)
+_STATE_TAIL = re.compile(r"(?:,\s*(?:new york(?: state)?|n\.?y\.?)|\s+n\.?y\.?)(?:[,\s]+(?:usa|us|united states))?\s*$", re.IGNORECASE)
 
 
 def fold(text: str) -> str:
     """Lower case, no accents, punctuation as spaces, short forms written out:
-    'Saint-Rémy' -> 'saint remy', 'Mt. Kisco' -> 'mount kisco'."""
+    'Saint-Rémy' -> 'saint remy', 'Mt. Kisco' -> 'mount kisco', 'D.C.' -> 'dc'."""
     t = unicodedata.normalize("NFKD", text)
     t = "".join(c for c in t if not unicodedata.combining(c)).casefold()
+    t = re.sub(r"\b([a-z])\.(?=[a-z]\b)", r"\1", t)
     return " ".join(_SHORT.get(w, w) for w in re.sub(r"[^a-z0-9]+", " ", t).split())
 
 

@@ -105,7 +105,7 @@ def test_place_search_by_state():
                    {"MA": "Massachusetts", "VT": "Vermont"})
     assert p.search("Lake Vermont")[0]["name"] == "Lake Vermont, MA"
     assert [r["name"] for r in p.search("springfield")] == ["Springfield, MA", "Springfield, VT"]
-    for q in ("Springfield, VT", "springfield vermont", "Springfield, VT, USA"):
+    for q in ("Springfield, VT", "springfield vermont", "Springfield, V.T.", "Springfield, VT, USA"):
         assert [r["name"] for r in p.search(q)] == ["Springfield, VT"], q
 
 

@@ -1627,22 +1627,21 @@
   async function getWaypoints(key, renewed) {
     const s = state.search;
     if (!s || DEMO) return;
-    const sid = s.id; // the answer belongs to this search only
-    const cur = state.waypoints[key];
+    const sid = s.id, links = state.waypoints; // the answer belongs to this search only, also while another tab or view is open
+    const cur = links[key];
     if (cur && (cur.pending || cur.data)) return;
-    state.waypoints[key] = { pending: true };
+    links[key] = { pending: true };
     renderDetail();
     let result;
     try {
       result = { data: await (LIVE ? askRouter("/api/waypoints", { id: sid, key }) : api("/api/waypoints", { id: sid, key })) };
     } catch (e) {
-      if (LIVE && e.code === "expired" && !renewed) { renewWaypoints(s, key); return; }
+      if (LIVE && e.code === "expired" && !renewed && state.waypoints === links) { renewWaypoints(s, key); return; }
       result = { error: LIVE ? errorText(e) : e.message };
       if (LIVE && e.code === "rate_limited") coolDown(e.data.retry_after);
     }
-    if (!state.search || state.search.id !== sid) return; // a newer search (or Clear) replaced it
-    state.waypoints[key] = result;
-    if (state.selected === key) renderDetail();
+    links[key] = result;
+    if (state.waypoints === links && state.selected === key) renderDetail();
   }
 
   function select(key) {
@@ -2261,12 +2260,13 @@
 
   // the router forgets old searches; plan the same drive once more, then ask for its link
   async function renewWaypoints(old, key) {
-    const label = old.routes.find((r) => r.key === key).labels[0], token = searchToken;
+    const label = old.routes.find((r) => r.key === key).labels[0], token = searchToken, links = state.waypoints;
     const stale = () => state.search !== old || token !== searchToken;
+    const drop = () => { delete links[key]; if (state.waypoints === links) renderDetail(); }; // the button is there again
     let error = null;
     try {
       const data = await askRouter(old.mode === "loop" ? "/api/loop" : "/api/route", old.request);
-      if (stale()) return;
+      if (stale()) { drop(); return; }
       const r = data.routes.find((x) => x.labels.includes(label));
       if (r) {
         data.request = old.request;
@@ -2280,7 +2280,7 @@
       }
       error = "That search has expired. Search again.";
     } catch (e) {
-      if (stale() || e.code === "cancelled") return;
+      if (stale() || e.code === "cancelled") { drop(); return; }
       error = errorText(e);
     }
     state.waypoints[key] = { error };
