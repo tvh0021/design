@@ -80,6 +80,8 @@ def test_no_drive_is_longer_than_the_limit():
     ctx.cfg["max_minutes"] = 4
     with pytest.raises(DriveTooLong, match="too long.*about 4 min.*shorter"):
         search(ctx, latlon(ctx.g, 0), latlon(ctx.g, 4))
+    ctx.cfg["max_minutes"] = 1.01  # the only road takes 1 min, more than half the limit
+    assert search(ctx, latlon(ctx.g, 0), latlon(ctx.g, 1)).t0 == 60
 
 
 def test_via_moment_route_reaches_a_moment_the_sweep_misses():

@@ -1187,7 +1187,8 @@ def find_region(g: RoadGraph, src: int, dst: int, cap: float, max_s: float) -> t
         t0 = float(dijkstra(m, directed=True, indices=src)[dst])
         if not np.isfinite(t0):
             return None
-        raise DriveTooLong(t0 / 60, max_s / 60)
+        if t0 >= max_s:  # or else one long road joins the circles
+            raise DriveTooLong(t0 / 60, max_s / 60)
     nodes = np.flatnonzero(np.isfinite(dA) | np.isfinite(dB)).astype(np.int32)
     low, high = np.minimum(dA[nodes], reach), np.minimum(dB[nodes], rest)  # never more than the true times
     keep = np.flatnonzero(low + high <= bound(t0))
@@ -1335,7 +1336,7 @@ def search(
     plain = charges()
     GV = T if (lam_v == 0.0 and not hist_active) else aset.graph(plain[0] + lam_v * plain[1])
     ahead[0.0] = dB_r
-    for lam, route in best_routes(cfg["lambdas"], {lam_v, max(*cfg["lambdas"], *cfg["alt_lambdas"], lam_v)}):
+    for lam, route in best_routes(cfg["lambdas"], {lam_v, max([*cfg["lambdas"], *cfg["alt_lambdas"], lam_v])}):
         if late():
             truncated = True
             break
@@ -1349,7 +1350,7 @@ def search(
         used = np.zeros(g.n_edges, bool)
         for sr in kept.routes:
             used[sr.route.edges] = True
-        guides = {min(cfg["alt_lambdas"]), max(cfg["alt_lambdas"])} if r == 0 else ()
+        guides = {min(cfg["alt_lambdas"]), max(cfg["alt_lambdas"])} if r == 0 and cfg["alt_lambdas"] else ()
         for lam, route in best_routes(cfg["alt_lambdas"], guides, used):
             if late():
                 truncated = True
