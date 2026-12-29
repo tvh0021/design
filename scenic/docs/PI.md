@@ -475,16 +475,16 @@ The page learns the address when it is built. On the machine that holds the
 route data and the checkout, in `scenic/`:
 
 ```
-scenic demo build --live-url https://MACHINE.TAILNET.ts.net
+SCENIC_DATA=data/northeast scenic demo build --live-url https://MACHINE.TAILNET.ts.net
 ```
 Use the address from `tailscale funnel status`, with `https://` and without a
-path. The build takes roughly two minutes and changes only `site/index.html`
+path. The build takes roughly six minutes and changes only `site/index.html`
 against a build without the option: a `<meta name="wanderers-live">` tag, and
 the address in the page's `connect-src`. Look at it, then commit and push
 `site/` as for any other rebuild (`docs/PUBLISH.md`).
 
-Check on the public page: under the tabs it says "Live planning runs on a small
-home server: one search at a time.", and **Plan my own** opens the planner. If
+Check on the public page: under the tabs it says "Live planning for New
+York State runs on a small home server: one search at a time.", and **Plan my own** opens the planner. If
 it says "Live planning is offline", open the health address of step 7. If that
 works, compare the page's origin with `--allow-origin`: the server must allow
 `https://tvh0021.github.io` exactly (the default).

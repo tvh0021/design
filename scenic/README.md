@@ -104,8 +104,8 @@ scenic serve --open
   directories.
 
 To browse preset routes without running a Python server, `scenic demo build`
-writes a static site with five A-to-B drives and Finger Lakes drive-around
-loops, documented in `docs/PUBLISH.md`. With `--live-url` that page can also plan
+writes a static site with eight A-to-B drives between Washington, DC and Maine
+and drive-around loops from Brattleboro, Vermont, documented in `docs/PUBLISH.md`. With `--live-url` that page can also plan
 new drives on a small server of your own (`scenic serve --public`,
 `docs/PI.md`); when the server is busy or down it offers the ready-made drives.
 
@@ -122,7 +122,9 @@ HTTP API and security model.
    drag either marker to adjust, paste `lat, lon` coordinates, or type a New
    York town or landmark and press **Search**. Before your first search, the
    starter buttons **Rochester to Watkins Glen**, **Kingston to Oneonta**, and
-   **Lake George to Lake Placid** run a sample drive in one click.
+   **Lake George to Lake Placid** run a sample drive in one click. On the
+   12-area map they are **Burlington to Portland**, **Kingston to Hawley**, and
+   **Washington to Lancaster**.
 2. **Compare time budgets.** Click **Find routes**, or press `Cmd+Enter` on
    macOS or `Ctrl+Enter` on Windows and Linux. In about 3 seconds, the page
    compares the **fastest** route with the most scenic route within `+15%`,
@@ -148,7 +150,8 @@ finish at pin `S` without retracing their own roads, documented in
      place or scenic feature by name, or click the map to place anchor pin `P`.
      Clicking open water snaps `P` to the nearest mapped lake or river shore.
 3. **Run Find loops.** The starter buttons **Auburn**, **Ithaca**, and
-   **Lake Placid** run a 2-hour sample loop in one click. Switching between
+   **Lake Placid** (**Bar Harbor**, **Brattleboro**, and **Port Jervis** on the
+   12-area map) run a 2-hour sample loop in one click. Switching between
    **A to B** and **Drive-around** preserves each tab's pins and results.
 
 ### Reading results and opening Google Maps
@@ -209,7 +212,8 @@ scenic demo build [--out DIR] [--presets FILE] [--graph DIR] [--score DIR]
 ```
 
 Runs the preset drives and loops in `config/demo_routes.toml` and writes a
-static demo site, documented in `docs/PUBLISH.md`.
+static demo site, documented in `docs/PUBLISH.md`. These drives need the
+12-area map (`SCENIC_DATA=data/northeast`).
 
 ```
 scenic fetch [--url URL] [--force]

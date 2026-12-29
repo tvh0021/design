@@ -30,7 +30,7 @@ from typing import Callable
 import numpy as np
 
 from .. import _repo_root, config_dir
-from .server import CSP_BASE, STATIC_DIR, App
+from .server import CSP_BASE, NEW_YORK, STATIC_DIR, App, load_region
 
 PROJECT_DIR = _repo_root()
 DEFAULT_PRESETS = config_dir() / "demo_routes.toml"
@@ -158,6 +158,7 @@ def _waypoints_for_search(app: App, search: dict, wp_cache: dict[tuple[bytes, fl
 
 def _trim_search(search: dict, item_id: str) -> None:
     search.pop("seconds", None)
+    search.pop("search_s", None)
     for r in search["routes"]:
         r.pop("points_raw", None)
     search["id"] = item_id
@@ -280,11 +281,11 @@ def live_origin(url: str) -> str:
     return f"{scheme}://{host}" + (f":{int(port)}" if port else "")
 
 
-def demo_html(index_html: str, live: str | None = None) -> str:
-    """static/index.html in demo mode: `data-mode="demo"` on <html> and the
-    CSP as a <meta> tag (a static host sends no CSP header). `live` is the
-    origin of the live router: named in a <meta> tag for app.js and allowed
-    in the CSP's connect-src."""
+def demo_html(index_html: str, live: str | None = None, area: str = NEW_YORK["name"]) -> str:
+    """static/index.html in demo mode: `data-mode="demo"` on <html>, the CSP as
+    a <meta> tag (a static host sends no CSP header), and `area`, where the
+    drives are. `live` is the origin of the live router: named in a <meta> tag
+    for app.js and allowed in the CSP's connect-src."""
     if '<html lang="en">' not in index_html or '<meta charset="utf-8">' not in index_html:
         raise DemoError("static/index.html no longer has the markers the demo builder edits")
     policy = CSP_BASE
@@ -295,7 +296,7 @@ def demo_html(index_html: str, live: str | None = None) -> str:
     csp = f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
     if live is not None:
         csp += f'\n<meta name="wanderers-live" content="{live}">'
-    return (index_html.replace('<html lang="en">', '<html lang="en" data-mode="demo">', 1)
+    return (index_html.replace(NEW_YORK["name"], area).replace('<html lang="en">', '<html lang="en" data-mode="demo">', 1)
             .replace('<meta charset="utf-8">', f'<meta charset="utf-8">\n{csp}', 1))
 
 
@@ -323,13 +324,14 @@ def build_site(out: Path | None = None, presets_path: Path | None = None, ctx=No
     presets = load_presets(presets_path)
     loop_spec = load_loop_preset(presets_path)
     out = Path(out or DEFAULT_OUT)
+    region = NEW_YORK
     if ctx is None:
         from ..search import Context
 
         t0 = time.monotonic()
-        ctx = Context.load(graph_dir, score_dir)
+        ctx, region = Context.load(graph_dir, score_dir), load_region(graph_dir)
         log(f"loaded the route data in {time.monotonic() - t0:.1f} s")
-    app = App(ctx=ctx, geocoder=_NoGeocoder(), max_points=max_points)
+    app = App(ctx=ctx, geocoder=_NoGeocoder(), max_points=max_points, region=region)
     wp_cache: dict[tuple[bytes, float], dict] = {}
     built = []
     for p in presets:  # compute everything before touching `out`
@@ -365,7 +367,7 @@ def build_site(out: Path | None = None, presets_path: Path | None = None, ctx=No
         else:
             (out / "static").mkdir(exist_ok=True)
             shutil.copy2(src, out / "static" / name)
-    (out / "index.html").write_text(demo_html((STATIC_DIR / "index.html").read_text(), live))
+    (out / "index.html").write_text(demo_html((STATIC_DIR / "index.html").read_text(), live, region["name"]))
     extra = f" + {len(loop_files)} loop searches" if loop_files else ""
     log(f"wrote {out} ({len(built)} presets{extra}, {total / 1024:.0f} KB of JSON)")
     return out

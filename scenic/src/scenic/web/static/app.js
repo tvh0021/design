@@ -64,11 +64,18 @@
     "finger-lakes": { from: [43.1566, -77.6088], fromLabel: "Rochester", to: [42.3806, -76.8733], toLabel: "Watkins Glen" },
     catskills: { from: [41.9270, -73.9974], fromLabel: "Kingston", to: [42.4529, -75.0638], toLabel: "Oneonta" },
     adirondacks: { from: [43.4262, -73.7123], fromLabel: "Lake George", to: [44.2795, -73.9799], toLabel: "Lake Placid" },
+    // shown when the map reaches beyond New York (showArea)
+    "white-mountains": { from: [44.4759, -73.2121], fromLabel: "Burlington, VT", to: [43.6591, -70.2568], toLabel: "Portland, ME" },
+    "hudson-poconos": { from: [41.9270, -73.9974], fromLabel: "Kingston, NY", to: [41.4759, -75.1821], toLabel: "Hawley, PA" },
+    "washington-lancaster": { from: [38.9072, -77.0369], fromLabel: "Washington, DC", to: [40.0379, -76.3055], toLabel: "Lancaster, PA" },
   };
   const SAMPLES_LOOP = {
     auburn: { start: [42.9318, -76.5661], label: "Auburn", minutes: 120 },
     ithaca: { start: [42.4440, -76.5019], label: "Ithaca", minutes: 120 },
     "lake-placid": { start: [44.2795, -73.9799], label: "Lake Placid", minutes: 120 },
+    "bar-harbor": { start: [44.3876, -68.2039], label: "Bar Harbor, ME", minutes: 120 },
+    brattleboro: { start: [42.8509, -72.5579], label: "Brattleboro, VT", minutes: 120 },
+    "port-jervis": { start: [41.3751, -74.6927], label: "Port Jervis, NY", minutes: 120 },
   };
 
   function emptySlot() {
@@ -535,6 +542,7 @@
     showArea.done = h.region;
     document.title = `Maps for Wanderers: scenic drives across ${h.region}`;
     document.querySelector(".page-head .kind").textContent = `Scenic drives across ${h.region}`;
+    for (const c of document.querySelectorAll(".starter .chip")) c.hidden = !c.hidden; // the examples beyond New York
     const placed = state.a || state.b || state.h || state.search || location.hash.length > 1;
     if (!placed) map.fitBounds([[h.bbox[0], h.bbox[1]], [h.bbox[2], h.bbox[3]]], { animate: false });
   }
@@ -2047,7 +2055,7 @@
     const line = $("live-line"), b = $("plan-toggle");
     b.textContent = !DEMO ? "Ready-made drives" : live.asked && live.status === "checking" ? "Checking…" : "Plan my own";
     b.setAttribute("aria-busy", String(DEMO && live.asked && live.status === "checking"));
-    line.textContent = live.status === "live" ? "Live planning runs on a small home server: one search at a time."
+    line.textContent = live.status === "live" ? `Live planning for ${area()} runs on a small home server: one search at a time.`
       : live.status === "checking" ? (DEMO ? "These drives are ready-made." : "Checking whether live planning is up…")
       : DEMO ? "Live planning is offline. These drives are ready-made." : "Live planning is offline.";
     if (DEMO && live.asked && live.status === "offline" && live.again > Date.now()) {

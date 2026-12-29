@@ -1,57 +1,84 @@
 # Preset routes for the static demo site (`scenic demo build`, docs/PUBLISH.md).
 # Each preset runs the real search; every pick also gets its Google Maps
 # waypoints. `id` names the JSON file (data/<id>.json) and the URL hash
-# (#preset=<id>), so keep it short, lower case and stable.
+# (#preset=<id>), so keep it short, lower case and stable. The drives need the
+# 12-area map and together pass through all 12 areas. The page opens on the
+# first.
 
 [[preset]]
-id = "niagara"
-name = "Niagara Falls and the river"
-from = [42.8864, -78.8784]
-from_label = "Buffalo"
-to = [43.2630, -79.0630]
-to_label = "Old Fort Niagara, Youngstown"
+id = "white-mountains"
+name = "Over the White Mountains"
+from = [44.4759, -73.2121]
+from_label = "Burlington, VT"
+to = [43.6591, -70.2568]
+to_label = "Portland, ME"
 
 [[preset]]
-id = "albany-rochester"
-name = "Albany to Rochester"
-from = [42.6526, -73.7562]
-from_label = "Albany"
-to = [43.1566, -77.6088]
-to_label = "Rochester"
+id = "berkshires"
+name = "Through the Berkshires"
+from = [41.7473, -73.1887]
+from_label = "Litchfield, CT"
+to = [42.8509, -72.5579]
+to_label = "Brattleboro, VT"
 
 [[preset]]
-id = "catskills"
-name = "Through the Catskills"
-from = [41.9270, -73.9974]
-from_label = "Kingston"
-to = [42.4529, -75.0638]
-to_label = "Oneonta"
+id = "new-england-coast"
+name = "Along the New England coast"
+from = [41.3543, -71.9665]
+from_label = "Mystic, CT"
+to = [41.9584, -70.6673]
+to_label = "Plymouth, MA"
 
 [[preset]]
 id = "finger-lakes"
-name = "Finger Lakes: Rochester to Watkins Glen"
+name = "Around the Finger Lakes"
 from = [43.1566, -77.6088]
-from_label = "Rochester"
+from_label = "Rochester, NY"
 to = [42.3806, -76.8733]
-to_label = "Watkins Glen"
+to_label = "Watkins Glen, NY"
 
 [[preset]]
-id = "adirondacks"
-name = "Into the Adirondacks: Lake George to Lake Placid"
-from = [43.4262, -73.7123]
-from_label = "Lake George"
-to = [44.2795, -73.9799]
-to_label = "Lake Placid"
+id = "hudson-poconos"
+name = "From the Hudson to the Poconos"
+from = [41.9270, -73.9974]
+from_label = "Kingston, NY"
+to = [41.4759, -75.1821]
+to_label = "Hawley, PA"
+
+[[preset]]
+id = "delaware-river"
+name = "Up the Delaware River"
+from = [40.3659, -74.9429]
+from_label = "Lambertville, NJ"
+to = [41.3223, -74.8024]
+to_label = "Milford, PA"
+
+[[preset]]
+id = "washington-lancaster"
+name = "To Pennsylvania Dutch Country"
+from = [38.9072, -77.0369]
+from_label = "Washington, DC"
+to = [40.0379, -76.3055]
+to_label = "Lancaster, PA"
+
+[[preset]]
+id = "cape-may"
+name = "Across South Jersey to Cape May"
+from = [39.7391, -75.5398]
+from_label = "Wilmington, DE"
+to = [38.9351, -74.9060]
+to_label = "Cape May, NJ"
 
 # Drive-around loops for the public demo (`[loop]` is optional).
 # Precomputes Any way, all 8 compass directions, and up to `max_features`
-# nearby scenic features for each duration in `budgets`.
+# nearby scenic features for each duration in `budgets`. Brattleboro is close
+# to three states, so its loops run through Vermont, New Hampshire and
+# Massachusetts.
 [loop]
-id = "auburn"
-name = "Auburn, Finger Lakes"
-start = [42.9318, -76.5661]
+id = "brattleboro"
+name = "Brattleboro, Vermont"
+start = [42.8509, -72.5579]
 budgets = [60, 120, 180]
 default_min = 120
 directions = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
 max_features = 8
-
