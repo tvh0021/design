@@ -26,7 +26,12 @@ def road_name(label: str | None) -> str:
     """A road's name for people: OSM joins the numbers of a shared road with
     semicolons ("US 20;NY 5"); this gives "US 20 and NY 5"."""
     parts = list(dict.fromkeys(x.strip() for x in (label or "").split(";") if x.strip()))
-    return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}" if parts else ""
+    return join_words(parts)
+
+
+def join_words(words: list[str]) -> str:
+    """"a", "a and b", "a, b and c"."""
+    return f"{', '.join(words[:-1])} and {words[-1]}" if len(words) > 1 else "".join(words)
 
 
 def spans(start: np.ndarray, count: np.ndarray) -> np.ndarray:
@@ -53,6 +58,13 @@ class Route:
     length_m: float
     cost: float
     geometry: list[tuple[float, float]] = field(default_factory=list)  # (lon, lat)
+
+    def __getattr__(self, name: str):
+        if name != "geometry" or "points" not in vars(self):
+            raise AttributeError(name)
+        # most routes of a search are never drawn: list the points of `make_route` when first asked for
+        self.geometry = list(zip(*(v.tolist() for v in self.points)))
+        return self.geometry
 
     @property
     def minutes(self) -> float:
@@ -252,15 +264,7 @@ class RoadGraph:
             a, b = path[k], path[k + 1]
             lo, hi = indptr[a], indptr[a + 1]
             arcs[k] = sel[lo + np.searchsorted(heads[lo:hi], b)]
-        edges = self.arc_edge[arcs]
-        rev = self.arc_rev[arcs]
-        return Route(
-            nodes=path, edges=edges, reversed=rev,
-            time_s=float(self.time_s[edges].sum()),
-            length_m=float(self.length_m[edges].sum()),
-            cost=float(dist[dst]),
-            geometry=self._geometry(path, edges, rev),
-        )
+        return self.make_route(path, arcs, float(dist[dst]))
 
     def fastest(self, a_latlon: tuple[float, float], b_latlon: tuple[float, float],
                 edge_cost: np.ndarray | None = None) -> tuple[Route | None, dict]:
@@ -279,9 +283,12 @@ class RoadGraph:
             raise ValueError("need one arc per consecutive node pair")
         edges = self.arc_edge[arcs]
         rev = self.arc_rev[arcs]
-        return Route(nodes=path, edges=edges, reversed=rev,
-                     time_s=float(self.time_s[edges].sum()), length_m=float(self.length_m[edges].sum()),
-                     cost=float(cost), geometry=self._geometry(path, edges, rev))
+        route = Route(nodes=path, edges=edges, reversed=rev,
+                      time_s=float(self.time_s[edges].sum()), length_m=float(self.length_m[edges].sum()),
+                      cost=float(cost))
+        del route.geometry
+        route.points = self._points(path, edges, rev)
+        return route
 
     # ---- output ------------------------------------------------------------
 
@@ -291,15 +298,19 @@ class RoadGraph:
         return self.make_route(np.append(start, self.arc_head[arcs]), arcs, cost)
 
     def _geometry(self, path, edges, rev) -> list[tuple[float, float]]:
+        return list(zip(*(v.tolist() for v in self._points(path, edges, rev))))
+
+    def _points(self, path, edges, rev) -> tuple[np.ndarray, np.ndarray]:
+        """Longitudes and latitudes along the route."""
         if self.geom_off is None:
-            return [(float(self.node_lon[n]), float(self.node_lat[n])) for n in path]
+            return self.node_lon[path], self.node_lat[path]
         rev, first = np.asarray(rev, dtype=bool), self.geom_off[edges]
         count = self.geom_off[np.add(edges, 1)] - first
         start, step = np.where(rev, first + count - 1, first), np.where(rev, -1, 1)
         start[1:] += step[1:]  # edges share the point where they meet
         count[1:] -= 1
         at = np.repeat(start, count) + np.repeat(step, count) * spans(np.zeros(len(count), int), count)
-        return list(zip(self.geom_lon[at].tolist(), self.geom_lat[at].tolist()))
+        return self.geom_lon[at], self.geom_lat[at]
 
     def road_summary(self, route: Route, top: int = 8) -> list[tuple[str, float]]:
         """Roads the route uses most, by km (label = ref, else name, else class)."""

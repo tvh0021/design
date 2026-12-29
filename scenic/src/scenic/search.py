@@ -352,10 +352,11 @@ class CostGraph:
         d = self.dist(root, reverse=reverse, limit=limit)
         return d, None if reverse else (self._known(root, False, root) or self._grow(root, False, limit))[2]
 
-    def lead_to(self, dst: int) -> None:
-        """Grow the one tree that leads to `dst` from everywhere; `path` then
-        reads every path to `dst` off it."""
-        self._goal = (int(dst), *dijkstra(self.rev, directed=True, indices=int(dst), return_predecessors=True))
+    def lead_to(self, dst: int, limit: float = np.inf) -> None:
+        """Grow the one tree that leads to `dst` from everywhere within
+        `limit`; `path` then reads every path to `dst` off it."""
+        self._goal = (int(dst), *dijkstra(self.rev, directed=True, indices=int(dst), return_predecessors=True,
+                                          limit=limit))
         self._rev = None  # rarely needed again
 
     def aim(self, src: int, dst: int, cap: float = np.inf, far=None, to=None) -> None:
@@ -627,8 +628,8 @@ def _to5070(lon, lat):
 def _projected(route: Route) -> tuple[np.ndarray, np.ndarray]:
     """The points of the route in EPSG:5070 (kept with it: several checks need them)."""
     if "_xy" not in vars(route):
-        geo = np.asarray(route.geometry, dtype=np.float64).reshape(-1, 2)
-        route._xy = _to5070(geo[:, 0], geo[:, 1])
+        points = vars(route).get("points")
+        route._xy = _to5070(*(np.asarray(route.geometry).reshape(-1, 2).T if points is None else points))
     return route._xy
 
 
@@ -1254,16 +1255,26 @@ def search(
 
     def charges(used: np.ndarray | None = None) -> tuple[np.ndarray, np.ndarray]:
         """What every run costs at lambda 0, and how much more with each unit of lambda."""
-        edge = g.arc_edge[aset.part]
+        part, first = aset.part, aset.first
+        if used is not None:  # only the runs along these edges differ from `plain`
+            runs = np.flatnonzero(np.logical_or.reduceat(used[g.arc_edge[part]], first[:-1]))
+            at, count = in_rows(first, runs)
+            part, first = part[at], np.append(0, np.cumsum(count))
+        edge = g.arc_edge[part]
         cost = g.time_s[edge]
         if edge_mult is not None:
             cost *= edge_mult[edge]
         if used is not None:
             cost[used[edge]] *= 1 + cfg["reuse_penalty"]
-        flat = aset.total(cost)
+        flat = np.add.reduceat(cost, first[:-1])
         dull = S[edge]
         cost *= np.subtract(1, dull, out=dull)
-        return flat, aset.total(cost)
+        rise = np.add.reduceat(cost, first[:-1])
+        if used is None:
+            return flat, rise
+        out = plain[0].copy(), plain[1].copy()
+        out[0][runs], out[1][runs] = flat, rise
+        return out
 
     def path_cost(edges: np.ndarray, lam: float, used: np.ndarray | None = None) -> float:
         """What `charges` makes these edges cost at `lam`, with room for rounding."""
@@ -1281,11 +1292,17 @@ def search(
         Costs grow linearly with lambda, so between two lambdas of `ahead` the blend of the costs to B never
         exceeds the true one, and it steers the search for the others (A*)."""
         paths, (flat, rise) = {}, plain if used is None else charges(used)
+
+        def best_cost(lam: float) -> float:
+            """The most the cheapest route can cost: no more than any built so far."""
+            return min(path_cost(sr.edges, lam, used) for sr in kept.routes)
+
         for lam in guides:
             G = GV if lam == lam_v and used is None else aset.graph(flat + lam * rise)
+            known = np.inf if G is GV else best_cost(lam)
             if G._goal is None:
-                G.lead_to(b_)
-            ahead[lam], paths[lam] = G._goal[1], G.arcs_on(a_, b_)
+                G.lead_to(b_, known)
+            ahead[lam], paths[lam] = np.minimum(G._goal[1], known), G.arcs_on(a_, b_)
         for lam in lams:
             if lam not in paths:
                 G = aset.graph(flat + lam * rise)
@@ -1293,8 +1310,7 @@ def search(
                 w = (lam - lo) / max(hi - lo, 1e-9)
                 pot = (1 - w) * ahead[lo] + w * ahead[hi]
                 m = charged(G.fwd, pot)
-                # no route built so far is cheaper than the best one, and that is mostly found well before
-                known = min(path_cost(sr.edges, lam, used) for sr in kept.routes) - pot[a_]
+                known = best_cost(lam) - pot[a_]  # the best one is mostly found well before
                 for limit in (known / 9, known / 3, known):
                     d, pred = dijkstra(m, directed=True, indices=a_, return_predecessors=True, limit=limit)
                     if np.isfinite(d[b_]):

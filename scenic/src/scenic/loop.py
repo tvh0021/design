@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import time
 from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,7 +20,7 @@ from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from .graph import EARTH_RADIUS_M, haversine_m
-from .route import RoadGraph, Route
+from .route import RoadGraph, Route, join_words
 from .search import (
     MAX_DRIVE_MIN,
     ArcSet,
@@ -29,6 +30,7 @@ from .search import (
     _densify,
     _history_active,
     _PICK_COLOURS,
+    _projected,
     _to5070,
     describe,
     edge_arcs,
@@ -693,13 +695,9 @@ def _build_candidates(
             seed_full = float(cfg["seed_full_m"])
             for members in cells.values():
                 m_arr = np.asarray(members, dtype=np.int64)
-                if disc_reg is not None:
-                    d_arr = disc_reg[m_arr]
-                    scores = s_reg[m_arr] * np.sqrt(l_reg[m_arr]) * d_arr
-                    tot_ls = float(np.sum(l_reg[m_arr] * s_reg[m_arr] * d_arr))
-                else:
-                    scores = s_reg[m_arr] * np.sqrt(l_reg[m_arr])
-                    tot_ls = float(np.sum(l_reg[m_arr] * s_reg[m_arr]))
+                d_arr = disc_reg[m_arr] if disc_reg is not None else 1.0
+                scores = s_reg[m_arr] * np.sqrt(l_reg[m_arr]) * d_arr
+                tot_ls = float(np.sum(l_reg[m_arr] * s_reg[m_arr] * d_arr))
                 best_local = int(m_arr[int(np.argmax(scores))])
                 e = int(reg_edges[best_local])
                 val = seed_val_max * min(1.0, tot_ls / max(seed_full, 1e-9))
@@ -1168,8 +1166,7 @@ def _visit_towns(builder: _LoopBuilder, lr: LoopRoute, make, history: HistoryBia
     mom, cfg = builder.ctx.moments, builder.cfg
     if mom.town_of_edge is None or not mom.is_town.any():
         return lr
-    geo = np.asarray(lr.route.geometry, dtype=np.float64)
-    px, py, _ = _densify(*_to5070(geo[:, 0], geo[:, 1]), 200.0)
+    px, py, _ = _densify(*_projected(lr.route), 200.0)
     towns = np.flatnonzero(mom.is_town)
     d, _ = cKDTree(np.column_stack([px, py])).query(np.column_stack([mom.x[towns], mom.y[towns]]))
     towns = towns[(d <= 1000.0 * float(cfg["town_detour_km"])) & builder.reach.region[builder.g.u[mom.edge[towns]]]]
@@ -1206,11 +1203,8 @@ def _visit_towns(builder: _LoopBuilder, lr: LoopRoute, make, history: HistoryBia
 def loop_validity(route: Route, cfg: dict | None = None) -> dict:
     """Doubled-road share, stem length, net doubled share, and tier (1, 2, or 0=rejected)."""
     cfg = loop_config(cfg)
-    geo = np.asarray(route.geometry, dtype=np.float64)
-    if len(geo) < 2:
-        return {"doubled": 1.0, "net": 1.0, "stem_frac": 0.0, "stem_km": 0.0, "tier": 0}
-    x, y = _to5070(geo[:, 0], geo[:, 1])
-    px, py, s = _densify(x, y, float(cfg["sample_step_m"]))
+    x, y = _projected(route)
+    px, py, s = _densify(x, y, float(cfg["sample_step_m"])) if len(x) >= 2 else (x, y, x)
     L = float(s[-1]) if len(s) else 0.0
     if L <= 0.0 or len(s) < 2:
         return {"doubled": 1.0, "net": 1.0, "stem_frac": 0.0, "stem_km": 0.0, "tier": 0}
@@ -1255,11 +1249,7 @@ def loop_validity(route: Route, cfg: dict | None = None) -> dict:
 
     # Sample interval weights summing to L
     seg = np.diff(s)
-    w = np.zeros(len(s), dtype=np.float64)
-    w[0] = 0.5 * seg[0]
-    w[-1] = 0.5 * seg[-1]
-    if len(s) > 2:
-        w[1:-1] = 0.5 * (seg[:-1] + seg[1:])
+    w = 0.5 * (np.append(seg, 0.0) + np.append(0.0, seg))
 
     outside = flagged & (s > out_m + 1e-9) & (s < L - back_m - 1e-9)
     net = float(np.sum(w[outside]) / L)
@@ -1404,14 +1394,7 @@ def _pick_anchor_partners(
 
 
 def _interleave(a: list, b: list) -> list:
-    out = []
-    na, nb = len(a), len(b)
-    for k in range(max(na, nb)):
-        if k < na:
-            out.append(a[k])
-        if k < nb:
-            out.append(b[k])
-    return out
+    return [x for pair in zip_longest(a, b) for x in pair if x is not None]
 
 
 def _select_loops(
@@ -1464,14 +1447,6 @@ def _label_picks(picks: list[LoopRoute]) -> None:
         lr.label = base if c == 1 else f"{base} {c}"
 
 
-def _join_words(words: list[str]) -> str:
-    if len(words) == 1:
-        return words[0]
-    if len(words) == 2:
-        return f"{words[0]} and {words[1]}"
-    return f"{', '.join(words[:-1])} and {words[-1]}"
-
-
 def _build_note(picks: list[LoopRoute], steer: Steer, anchor: Anchor | None, cfg: dict) -> str | None:
     notes: list[str] = []
     if steer.mode == "compass" and steer.direction:
@@ -1487,7 +1462,7 @@ def _build_note(picks: list[LoopRoute], steer: Steer, anchor: Anchor | None, cfg
             if lean_words:
                 notes.append(
                     f"No loop this long stays to the {req_word} of here. "
-                    f"The closest ones lean {_join_words(lean_words)}."
+                    f"The closest ones lean {join_words(lean_words)}."
                 )
             else:
                 notes.append(f"No loop this long stays to the {req_word} of here.")
