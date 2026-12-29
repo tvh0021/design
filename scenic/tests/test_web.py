@@ -964,7 +964,7 @@ def test_demo_html_still_finds_its_markers():
 
     out = demo_html((web.STATIC_DIR / "index.html").read_text(),
                     region={"name": "the Northeast", "states": {"NY": "New York", "DC": "District of Columbia", "CT": "Connecticut"}})
-    assert "across the Northeast</title>" in out and "New York State" not in out
+    assert "across the northeastern United States</title>" in out and "New York State" not in out
     assert '<span id="states">Connecticut, New York, and Washington, DC</span>' in out
     assert out.count('<html lang="en" data-mode="demo">') == 1
     assert out.count('http-equiv="Content-Security-Policy"') == 1
@@ -1363,14 +1363,11 @@ def test_loop_static_markup_demo_hiding_and_live_wiring():
     css = (web.STATIC_DIR / "app.css").read_text()
     js = (web.STATIC_DIR / "app.js").read_text()
 
-    tab_loop = re.search(r'<button[^>]*id="tab-loop"[^>]*>.*?</button>', html, re.S)
-    assert tab_loop is not None
-    tag = tab_loop.group(0)
-    assert "disabled" not in tag and "soon" not in tag.lower() and "Drive-around" in tag
-    assert 'aria-controls="panel-ab"' in html and 'aria-controls="panel-loop"' in html
+    assert re.search(r'<form id="form-b".*id="same-start">Same as Start</button>.*</form>.*id="panel-loop".*id="end-other"', html, re.S)
     assert re.search(r'<section[^>]*id="panel-loop"[^>]*hidden', html)
 
     assert 'html[data-mode="demo"] #panel-loop' in css
+    assert "html[data-mode] .home { display: none; }" in css  # no home point on the public page
 
     live = _js_function(js, "function wirePlanner(")
     for call in ('wireSearch("h");', "wireAnchorSearch();", 'addEventListener("click", findLoops)'):
@@ -1544,7 +1541,7 @@ max_features = 4
 
     html = (out / "index.html").read_text()
     js = (out / "static" / "app.js").read_text()
-    assert 'id="demo-loop-origin"' in html and 'id="mode-tabs"' in html
+    assert 'id="demo-loop-origin"' in html and 'id="same-start"' in html
     assert "async function loadDemoLoop(" in js and "function syncDemoLoopControls(" in js
 
 

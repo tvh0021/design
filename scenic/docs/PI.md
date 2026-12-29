@@ -563,7 +563,7 @@ on:
   built from the OpenStreetMap extract (`scenic places build`, on the machine
   that builds the data; it needs the full install). Nothing leaves the Pi.
   It knows cities, towns, villages, hamlets and neighbourhoods, not street
-  addresses, lakes, parks or counties; the Drive-around tab finds lakes and
+  addresses, lakes, parks or counties; the loop form (**Same as Start**) finds lakes and
   other scenic places by itself. "Rochester, NY", "Mt Kisco" and "St
   Johnsville" work. The 12-area map brings its own index (41,222 places,
   2 MB); the New York data bundle does not include one. Built

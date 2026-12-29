@@ -107,6 +107,11 @@ def load_region(graph_dir: Path | None = None) -> dict:
     return {k: r[k] for k in ("name", "bbox", "states", "s_breaks", "s_grid")}
 
 
+def title_area(region: dict) -> str:
+    """The area as the page's heading gives it; `name` is what fits inside a sentence."""
+    return {"the Northeast": "the northeastern United States"}.get(region["name"], region["name"])
+
+
 def states_text(region: dict) -> str:
     """The states on the map, for the foot of the page."""
     states = region.get("states", {"NY": "New York"})
@@ -600,7 +605,7 @@ class App:
     def health(self) -> dict:
         from ..loop import DIRECTIONS
 
-        out = {"status": self.status, "region": self.region["name"], "states": states_text(self.region),
+        out = {"status": self.status, "region": self.region["name"], "title": title_area(self.region), "states": states_text(self.region),
                "bbox": list(self.region["bbox"]),
                "max_snap_m": MAX_SNAP_M}
         if self.status == "ready":

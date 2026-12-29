@@ -30,7 +30,7 @@ from typing import Callable
 import numpy as np
 
 from .. import _repo_root, config_dir
-from .server import CSP_BASE, NEW_YORK, STATIC_DIR, App, load_region, states_text
+from .server import CSP_BASE, NEW_YORK, STATIC_DIR, App, load_region, states_text, title_area
 
 PROJECT_DIR = _repo_root()
 DEFAULT_PRESETS = config_dir() / "demo_routes.toml"
@@ -296,7 +296,7 @@ def demo_html(index_html: str, live: str | None = None, region: dict = NEW_YORK)
     csp = f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
     if live is not None:
         csp += f'\n<meta name="wanderers-live" content="{live}">'
-    return (index_html.replace(NEW_YORK["name"], region["name"])
+    return (index_html.replace(NEW_YORK["name"], title_area(region))
             .replace('<span id="states">New York</span>', f'<span id="states">{states_text(region)}</span>', 1).replace('<html lang="en">', '<html lang="en" data-mode="demo">', 1)
             .replace('<meta charset="utf-8">', f'<meta charset="utf-8">\n{csp}', 1))
 

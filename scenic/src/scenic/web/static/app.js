@@ -31,6 +31,7 @@
   const COORD_RE = /^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/;
   const HOME_KEY = "scenic.home"; // {lat, lon, label}; generic so a loop mode can start from it too
   const UNITS_KEY = "scenic.units"; // "mi" | "km"
+  const STRIP_KEY = "scenic.strip"; // "open" | "shut"
   const KM_PER_MI = 1.609344;
   const SNAP_NOTE_M = 500;
   const STATIC = document.documentElement.dataset.mode === "demo"; // built by `scenic demo build`
@@ -83,7 +84,7 @@
   }
 
   const state = {
-    ready: false, health: null, mode: "ab", loopOpenedOnce: false,
+    ready: false, health: null, mode: "ab",
     a: null, b: null, h: null, x: null,
     markers: { a: null, b: null, h: null, x: null }, badPin: null,
     loop: { minutes: 120, steer: "any", dir: null, feature: null, featurePoint: null, chips: [] },
@@ -314,7 +315,7 @@
 
   function updateHint() {
     $("hint").textContent = !state.a ? "Click the map to set the start, then the end."
-      : !state.b ? "Click the map to set the end."
+      : !state.b ? "Click the map to set the end, or press Same as Start for a loop."
       : "Drag the markers to adjust, or press Find routes.";
     syncPlanBar();
   }
@@ -357,7 +358,7 @@
   }
 
   function updateLoopHint() {
-    $("hint-loop").textContent = !state.h ? "Click the map to set the start, or use From home."
+    $("hint-loop").textContent = !state.h ? "Click the map to set the start."
       : state.loop.steer === "compass" && !state.loop.dir ? "Pick a compass direction above."
       : state.loop.steer === "anchor" && !state.x && !state.loop.feature
         ? "Pick a scenic feature chip, search a place, or click the map (water is fine)."
@@ -540,8 +541,8 @@
   function showArea(h) {
     if (!h.region || h.region === NEW_YORK || showArea.done === h.region) return;
     showArea.done = h.region;
-    document.title = `Maps for Wanderers: scenic drives across ${h.region}`;
-    document.querySelector(".page-head .kind").textContent = `Scenic drives across ${h.region}`;
+    document.title = `Maps for Wanderers: scenic drives across ${h.title}`;
+    document.querySelector(".page-head .kind").textContent = `Scenic drives across ${h.title}`;
     $("states").textContent = h.states;
     for (const c of document.querySelectorAll(".starter .chip")) c.hidden = !c.hidden; // the examples beyond New York
     const placed = state.a || state.b || state.h || state.search || location.hash.length > 1;
@@ -653,6 +654,25 @@
     });
   }
 
+  // A drive to another place ("ab") or back to its start ("loop"): the page's parts, before anything is drawn.
+  function switchMode(mode) {
+    state.byMode[state.mode] = {
+      search: state.search, selected: state.selected,
+      waypoints: state.waypoints, lastError: state.lastError,
+    };
+    leaveDrive();
+    hideOffer(); // an offer made after a failed search belongs to the kind of drive it was made for
+    state.mode = mode;
+    $("panel-ab").hidden = DEMO || mode !== "ab";
+    $("panel-loop").hidden = mode !== "loop";
+    if (DEMO) { renderPresets(); return; }
+    const [from, to] = mode === "loop" ? ["a", "h"] : ["h", "a"]; // to the visitor there is one start
+    $("q-" + to).value = $("q-" + from).value;
+    if (String(state[from]) === String(state[to])) return;
+    state[to] = state[from];
+    state.byMode[mode] = emptySlot(); // found from another start
+  }
+
   function setMode(mode, wantRoute) {
     if ((mode !== "ab" && mode !== "loop") || mode === state.mode) return;
     if (DEMO && mode === "loop" && !(state.presets && state.presets.loop)) return;
@@ -661,27 +681,7 @@
       presetToken += 1;
       setBusy(false);
     }
-    state.byMode[state.mode] = {
-      search: state.search, selected: state.selected,
-      waypoints: state.waypoints, lastError: state.lastError,
-    };
-    leaveDrive();
-    hideOffer(); // an offer made after a failed search belongs to the tab it was made in
-    state.mode = mode;
-    for (const [m, tabId] of [["ab", "tab-ab"], ["loop", "tab-loop"]]) {
-      $(tabId).setAttribute("aria-selected", String(m === mode));
-      $(tabId).tabIndex = m === mode ? 0 : -1;
-    }
-    $("presets").hidden = !(DEMO && mode === "ab");
-    $("panel-ab").hidden = DEMO || mode !== "ab";
-    $("panel-loop").hidden = mode !== "loop";
-    if (!DEMO && mode === "loop" && !state.loopOpenedOnce) {
-      state.loopOpenedOnce = true;
-      if (!state.h && state.a) {
-        state.h = state.a.slice();
-        $("q-h").value = $("q-a").value;
-      }
-    }
+    switchMode(mode);
     const slot = state.byMode[mode] || emptySlot();
     state.search = slot.search;
     state.selected = slot.selected;
@@ -908,6 +908,12 @@
     return isLoop() || r.role === 0 || !(x > 0) ? `${Math.round(r.minutes)} min` : `+${x} min`;
   }
 
+  // the same time in hours, from an hour up: "3h20m"
+  function hoursText(r) {
+    const [, plus, n] = /^(\+?)(\d+)/.exec(timeText(r));
+    return n < 60 ? "" : `${plus}${Math.floor(n / 60)}h${String(n % 60).padStart(2, "0")}m`;
+  }
+
   function revealResults() {
     if (DEMO || $("results").hidden) return;
     if (PHONE.matches) setSheet(false);
@@ -1031,12 +1037,12 @@
   // room for what lies over the map: controls on a wide screen, the top rows and the sheet on a phone
   function fitPadding() {
     if (!PHONE.matches) return { paddingTopLeft: [64, 62], paddingBottomRight: [40, 48] };
-    let top = $("mode-tabs").getBoundingClientRect().bottom;
+    let top = LIVE ? $("plan-toggle").getBoundingClientRect().bottom : 0;
     for (const id of ["presets", "panel-loop"]) {
       if (DEMO && !$(id).hidden) for (const c of $(id).querySelectorAll("*")) top = Math.max(top, c.getBoundingClientRect().bottom);
     }
     if (LIVE && !$("plan-bar").hidden) top = Math.max(top, $("plan-bar").getBoundingClientRect().bottom);
-    const low = SHORT.matches ? 0 : Math.min(292, 0.46 * window.innerHeight); // --sheet in app.css
+    const low = SHORT.matches ? 0 : Math.min(292, 0.46 * window.innerHeight) - (document.body.classList.contains("strip-shut") ? 114 : 0); // --sheet in app.css
     const box = $("map").getBoundingClientRect();
     let above = Math.max(0, top - box.top) + 22, below = low + (SHORT.matches ? 30 : 58);
     // never more room set aside than the map has: the fit would then go to street level
@@ -1061,11 +1067,13 @@
 
   // Bring a route into view unless all of it already is.
   function showWhole(r) {
-    if (!r.line.length) return;
+    if (!isWhole(r)) fitTo(routeBounds(r), true);
+  }
+  function isWhole(r) {
+    if (!r.line.length) return true;
     const b = routeBounds(r), pad = fitPadding(), size = map.getSize();
     const nw = map.latLngToContainerPoint(b.getNorthWest()), se = map.latLngToContainerPoint(b.getSouthEast());
-    const inside = nw.x >= 8 && nw.y >= pad.paddingTopLeft[1] - 24 && se.x <= size.x - 8 && se.y <= size.y - pad.paddingBottomRight[1] + 24;
-    if (!inside) fitTo(b, true);
+    return nw.x >= 8 && nw.y >= pad.paddingTopLeft[1] - 24 && se.x <= size.x - 8 && se.y <= size.y - pad.paddingBottomRight[1] + 24;
   }
 
   function renderMap(fit) {
@@ -1279,6 +1287,7 @@
   function renderRibbon() {
     const r = selectedRoute(), box = $("ribbon"), host = $("profile");
     box.hidden = !r || !r.line.length;
+    foldStrip();
     host.replaceChildren();
     plot = null;
     if (box.hidden) return;
@@ -1311,7 +1320,7 @@
     host.appendChild(svg);
     host.setAttribute("aria-valuemin", "0");
     host.setAttribute("aria-valuemax", String(Math.round(ax.total)));
-    plot = { x, at: (px) => Math.min(ax.total, Math.max(0, (px / W) * ax.total)), cursor, W };
+    plot = { x, at: (px) => Math.min(ax.total, Math.max(0, (px / W) * ax.total)), cursor };
     setCursor(state.at, state.atFrom);
   }
 
@@ -1378,7 +1387,7 @@
     const what = runText(r, runAt(r, index)), stop = nearestStop(r, at), tip = $("ribbon-tip");
     tip.replaceChildren(el("strong", null, axisText(r, at)), document.createTextNode(what)); // OSM names: DOM text only
     if (PHONE.matches && stop) tip.appendChild(document.createTextNode(`. ${stopText(r, stop, at)}`));
-    tip.style.left = PHONE.matches ? "0" : `${Math.max(0, Math.min(plot.W - tip.offsetWidth, px - tip.offsetWidth / 2)).toFixed(0)}px`;
+    tip.style.left = PHONE.matches ? "0" : `${Math.max(0, Math.min($("ribbon-key").clientWidth - tip.offsetWidth, px - tip.offsetWidth / 2)).toFixed(0)}px`;
     here.setLatLng(latlng);
     if (!map.hasLayer(here)) here.addTo(map);
     here.unbindTooltip();
@@ -1495,6 +1504,9 @@
       b.tabIndex = on ? 0 : -1;
       b.appendChild(el("span", "t", timeText(r)));
       b.appendChild(sceneryStrip(r, s.routes));
+      const hm = el("span", "hm", hoursText(r));
+      hm.setAttribute("aria-hidden", "true"); // the minutes have been said
+      b.appendChild(hm);
       b.appendChild(el("span", "adds", choiceText(r))); // OSM names: textContent only
       b.addEventListener("click", () => select(r.key));
       b.addEventListener("pointerenter", () => highlight(r.key, true));
@@ -1713,7 +1725,6 @@
     if (hashDone) return;
     const h = new URLSearchParams(location.hash.slice(1));
     if (h.get("mode") === "loop") {
-      state.loopOpenedOnce = true;
       setMode("loop");
       const m = Number(h.get("min"));
       if (Number.isFinite(m) && m > 0) setMinutes(m, ![60, 120, 180].includes(Math.round(m)));
@@ -1773,19 +1784,27 @@
     const ul = $("preset-list");
     const held = ul.contains(document.activeElement); // rebuilding the row must not drop keyboard focus
     ul.replaceChildren();
-    for (const p of state.presets.presets) {
-      const li = el("li", "preset" + (p.id === state.preset ? " selected" : ""));
-      const b = el("button", "preset-btn");
+    const add = (name, about, on, show) => {
+      const li = el("li", "preset"), b = el("button", "preset-btn");
       b.type = "button";
-      b.setAttribute("aria-pressed", String(p.id === state.preset));
-      b.appendChild(el("span", "preset-name", p.name));
+      b.setAttribute("aria-pressed", String(on));
+      b.append(el("span", "preset-name", name), el("span", "preset-sub", about));
+      b.addEventListener("click", show);
+      li.appendChild(b);
+      ul.appendChild(li);
+    };
+    const loop = state.mode === "loop", lp = state.presets.loop;
+    for (const p of state.presets.presets) {
       const ends = [p.from_label, p.to_label].filter(Boolean).join(" to ");
       // the ends only when the name does not already give them
       const known = p.name.includes(p.from_label) && p.name.includes(p.to_label);
-      b.appendChild(el("span", "preset-sub", `${ends && !known ? ends + ", " : ""}${Math.round(p.t0_min)} min at best`));
-      b.addEventListener("click", () => loadPreset(p.id));
-      li.appendChild(b);
-      ul.appendChild(li);
+      add(p.name, `${ends && !known ? ends + ", " : ""}${Math.round(p.t0_min)} min at best`, !loop && p.id === state.preset, () => loadPreset(p.id));
+    }
+    if (lp) {
+      add(`A loop from ${lp.name.split(",")[0]}`, `${lp.name} and back, ${lp.budgets[0] / 60} to ${lp.budgets[lp.budgets.length - 1] / 60} h`, loop, () => {
+        setMode("loop");
+        if (!PHONE.matches) $("panel-loop").scrollIntoView({ block: "nearest" });
+      });
     }
     const on = held && ul.querySelector("[aria-pressed=true]");
     if (on) on.focus({ preventScroll: true });
@@ -1929,7 +1948,8 @@
       if (token !== presetToken) return;
       // only now: a failed fetch leaves the shown preset highlighted and in the link
       state.preset = id;
-      renderPresets();
+      if (state.mode === "loop") switchMode("ab");
+      else renderPresets();
       setPoint("a", data.search.from, p.from_label || null);
       setPoint("b", data.search.to, p.to_label || null);
       state.search = data.search;
@@ -1952,14 +1972,12 @@
     $("demo-foot").hidden = false;
     $("demo-privacy").hidden = false;
     $("presets").hidden = false;
-    if (DEMO) $("tab-ab").setAttribute("aria-controls", "presets"); // the ready-made drives stand in for the form
     $("loading").hidden = true;
     if (LIVE) startLive(); // beside the ready-made drives, never before them
     try {
       state.presets = await demoFetch("data/presets.json");
     } catch (e) {
       showError(e);
-      if (!LIVE) $("mode-tabs").hidden = true; // neither kind of drive can load without the list
       return;
     }
     const lp = state.presets.loop || null;
@@ -1970,8 +1988,6 @@
         state.loop.minutes = lp.default_min;
         syncDemoLoopControls();
       }
-    } else if (!LIVE) {
-      $("mode-tabs").hidden = true;
     }
     renderPresets();
     if (!DEMO) return; // a link to a planned drive has opened the planner
@@ -2053,7 +2069,7 @@
 
   function syncLive() {
     const line = $("live-line"), b = $("plan-toggle");
-    b.textContent = !DEMO ? "Ready-made drives" : live.asked && live.status === "checking" ? "Checking…" : "Plan my own";
+    b.textContent = !DEMO ? "Explore examples" : live.asked && live.status === "checking" ? "Checking…" : "Plan my own";
     b.setAttribute("aria-busy", String(DEMO && live.asked && live.status === "checking"));
     line.textContent = live.status === "live" ? "" // only trouble is worth a line
       : live.status === "checking" ? (DEMO ? "" : "Checking whether live planning is up…")
@@ -2237,8 +2253,7 @@
       const b = el("button", "btn", near.loop ? "Show those loops" : "Show that drive");
       b.type = "button";
       b.addEventListener("click", () => {
-        const to = near.preset ? near.preset.id : null;
-        setView(false, to);
+        setView(false, near.loop ? "loop" : near.preset.id);
         $("plan-toggle").focus({ preventScroll: true });
       });
       row.appendChild(b);
@@ -2292,9 +2307,9 @@
 
   const INPUTS = ["q-a", "q-b", "q-h", "q-x", "min-custom"];
 
-  function setView(plan, presetId, fromLink) {
+  // `show`: the ready-made drive to open, or "loop"
+  function setView(plan, show, fromLink) {
     if (DEMO !== plan) return;
-    if (!plan && state.mode === "loop" && !(state.presets && state.presets.loop)) setMode("ab");
     presetToken += 1;
     if (state.busy) { searchToken += 1; setBusy(false); }
     showError("");
@@ -2302,11 +2317,11 @@
     setCursor(null);
     state.byMode[state.mode] = { search: state.search, selected: state.selected, waypoints: state.waypoints, lastError: null };
     otherView[DEMO ? "made" : "plan"] = {
-      a: state.a, b: state.b, h: state.h, x: state.x, loop: state.loop, byMode: state.byMode,
+      mode: state.mode, a: state.a, b: state.b, h: state.h, x: state.x, loop: state.loop, byMode: state.byMode,
       inputs: INPUTS.map((id) => $(id).value),
     };
     const v = otherView[plan ? "plan" : "made"] || {
-      a: null, b: null, h: null, x: null, byMode: { ab: emptySlot(), loop: emptySlot() }, inputs: INPUTS.map(() => ""),
+      mode: "ab", a: null, b: null, h: null, x: null, byMode: { ab: emptySlot(), loop: emptySlot() }, inputs: INPUTS.map(() => ""),
       loop: { minutes: 120, steer: "any", dir: null, feature: null, featurePoint: null, chips: [] },
     };
     for (const w of Object.keys(state.markers)) { // made again below: only the planner's can be dragged
@@ -2316,16 +2331,17 @@
     DEMO = !plan;
     document.documentElement.dataset.mode = plan ? "planner" : "demo";
     if (plan && !plannerWired) { plannerWired = true; wirePlanner(); }
-    Object.assign(state, { a: v.a, b: v.b, h: v.h, x: v.x, loop: v.loop, byMode: v.byMode }, v.byMode[state.mode]);
+    const mode = !show ? v.mode : show === "loop" ? "loop" : "ab";
+    Object.assign(state, { mode, a: v.a, b: v.b, h: v.h, x: v.x, loop: v.loop, byMode: v.byMode }, v.byMode[mode]);
     INPUTS.forEach((id, i) => { $(id).value = v.inputs[i]; });
     state.gen += 1;
     state.loopGen += 1;
-    const lp = state.presets && state.presets.loop, loop = state.mode === "loop";
-    $("presets").hidden = plan || loop;
+    const lp = state.presets && state.presets.loop, loop = mode === "loop";
+    $("presets").hidden = plan;
     $("panel-ab").hidden = !plan || loop;
-    $("tab-ab").setAttribute("aria-controls", plan ? "panel-ab" : "presets");
+    $("panel-loop").hidden = !loop;
     $("demo-loop-origin").hidden = plan || !lp;
-    $("mode-tabs").hidden = !plan && !!state.presets && !lp;
+    if (!plan && state.presets) renderPresets();
     if (plan) {
       setPlanControls();
       updateHint();
@@ -2340,10 +2356,11 @@
     syncStarters();
     syncMapCursor();
     syncMarkers();
+    $("panel").scrollTop = 0;
     if (PHONE.matches) setSheet(false);
-    if (!plan && state.presets && (presetId || !state.search)) {
+    if (!plan && state.presets && (show || !state.search)) {
       if (loop) loadDemoLoop();
-      else loadPreset(presetId || state.preset || state.presets.presets[0].id);
+      else loadPreset(show || state.preset || state.presets.presets[0].id);
       return;
     }
     renderAll(!!state.search);
@@ -2400,18 +2417,17 @@
     if ($("plan-say").textContent !== text) $("plan-say").textContent = text;
     const b = $("plan-go");
     b.textContent = state.busy ? "Cancel" : find.textContent;
+    b.classList.toggle("bright", !state.busy);
     b.hidden = !state.busy && find.disabled && !cooling();
     b.disabled = !state.busy && find.disabled;
   }
 
   function startLive() {
-    const row = el("div", "tab-row"), toggle = el("button", "btn"), line = el("p", "hint live-line");
+    const toggle = el("button", "btn bright"), line = el("p", "hint live-line");
     toggle.type = "button"; toggle.id = "plan-toggle";
     toggle.addEventListener("click", togglePlan);
     line.id = "live-line"; line.setAttribute("role", "status");
-    $("mode-tabs").before(row);
-    row.append($("mode-tabs"), toggle);
-    row.after(line);
+    document.querySelector(".page-head").after(toggle, line);
     const box = el("div", "banner"), privacy = el("p"), secs = el("span", "secs"), cancel = el("button", "btn", "Cancel");
     box.id = "offer"; box.hidden = true; box.setAttribute("role", "status");
     $("error").after(box);
@@ -2425,15 +2441,14 @@
     cancel.addEventListener("click", cancelSearch);
     $("busy").append(secs, cancel);
     $("busy").classList.add("with-cancel");
-    const bar = el("div", "plan-bar"), say = el("span"), go = el("button", "btn");
+    const bar = el("div", "plan-bar"), say = el("span"), go = el("button", "btn bright");
     bar.id = "plan-bar"; bar.hidden = true;
     say.id = "plan-say"; say.setAttribute("role", "status");
     go.id = "plan-go"; go.type = "button";
     go.addEventListener("click", () => (state.busy ? cancelSearch() : state.mode === "loop" ? findLoops() : findRoutes()));
     bar.append(say, go);
     $("map").after(bar);
-    acrossTop.push(bar);
-    overWatch.observe(bar);
+    for (const e of [toggle, bar]) { acrossTop.push(e); overWatch.observe(e); }
     probe();
     // a link to a planned drive opens the planner: the search waits for the probe, or ends in an offer
     const h = new URLSearchParams(location.hash.slice(1));
@@ -2534,7 +2549,7 @@
   // On a phone the open sheet stops short of what stands across the top of the map and of the map's
   // credit lines: --over (app.css) is the room those take below the navigation.
   const credits = map.attributionControl.getContainer();
-  const acrossTop = ["mode-tabs", "presets", "panel-loop"].map($); // and the planner's bar (startLive)
+  const acrossTop = ["presets", "panel-loop"].map($); // and the live planner's button and bar (startLive)
   const overWatch = new ResizeObserver(() => {
     const top = $("map").getBoundingClientRect().top;
     const end = Math.max(0, ...acrossTop.map((e) => (getComputedStyle(e).position === "fixed" ? e.getBoundingClientRect().bottom - top : 0)));
@@ -2558,6 +2573,25 @@
   });
   if (!STATIC) setSheet(true); // the planner starts with its form
 
+  // The scenery strip put away to its top line, or back; the choice is remembered.
+  // Before a drive is found the planner has no strip, and a phone's sheet keeps its whole height.
+  let stripShut = false;
+  function foldStrip() { document.body.classList.toggle("strip-shut", stripShut && (DEMO || !$("ribbon").hidden)); }
+  function setStrip(shut) {
+    stripShut = shut;
+    foldStrip();
+    $("strip-toggle").setAttribute("aria-expanded", String(!shut));
+    $("strip-label").textContent = shut ? "Show" : "Hide";
+  }
+  setStrip(store.get(STRIP_KEY) === "shut");
+  $("strip-toggle").addEventListener("click", () => {
+    const r = selectedRoute(), shut = !stripShut, whole = isWhole(r);
+    store.set(STRIP_KEY, shut ? "shut" : "open");
+    setStrip(shut);
+    map.invalidateSize({ pan: false });
+    if (whole) showWhole(r); // a drive that was in view stays in view
+  });
+
   let ribbonWidth = 0;
   new ResizeObserver(() => {
     map.invalidateSize({ pan: false });
@@ -2567,15 +2601,6 @@
   SHORT.addEventListener("change", () => { if (SHORT.matches) setSheet(false); renderAll(true); }); // a phone turned on its side, or back
   $("u-mi").addEventListener("click", () => setUnits("mi"));
   $("u-km").addEventListener("click", () => setUnits("km"));
-  $("tab-ab").addEventListener("click", () => setMode("ab"));
-  $("tab-loop").addEventListener("click", () => setMode("loop"));
-  $("mode-tabs").addEventListener("keydown", (ev) => {
-    if (ev.key !== "ArrowRight" && ev.key !== "ArrowLeft") return;
-    ev.preventDefault();
-    const next = state.mode === "ab" ? "loop" : "ab";
-    setMode(next);
-    $(next === "ab" ? "tab-ab" : "tab-loop").focus();
-  });
   for (const b of document.querySelectorAll("#budget .segmented button")) {
     b.addEventListener("click", () => setMinutes(Number(b.dataset.min), false));
   }
@@ -2627,6 +2652,9 @@
         if (state.ready) findLoops();
         else { state.pendingSampleRun = "loop"; $("hint-loop").textContent = "Start set. Searching as soon as the graph finishes loading…"; }
       });
+    }
+    for (const [id, mode, next] of [["same-start", "loop", "end-other"], ["end-other", "ab", "same-start"]]) {
+      $(id).addEventListener("click", () => { setMode(mode); $(next).focus({ preventScroll: true }); });
     }
     $("find").addEventListener("click", findRoutes);
     $("find-loop").addEventListener("click", findLoops);
@@ -2692,10 +2720,7 @@
     startDemo();
   } else {
     wirePlanner();
-    if (new URLSearchParams(location.hash.slice(1)).get("mode") === "loop") {
-      state.loopOpenedOnce = true;
-      setMode("loop");
-    }
+    if (new URLSearchParams(location.hash.slice(1)).get("mode") === "loop") setMode("loop");
     onPointsChanged();
     updateLoopHint();
     syncStarters();
