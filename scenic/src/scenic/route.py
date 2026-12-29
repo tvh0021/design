@@ -283,6 +283,11 @@ class RoadGraph:
 
     # ---- output ------------------------------------------------------------
 
+    def route_of(self, start: int, arcs: np.ndarray, cost: float = float("nan")) -> Route:
+        """The route from node `start` along `arcs`."""
+        arcs = np.asarray(arcs, dtype=np.int64)
+        return self.make_route(np.append(start, self.arc_head[arcs]), arcs, cost)
+
     def _geometry(self, path, edges, rev) -> list[tuple[float, float]]:
         if self.geom_off is None:
             return [(float(self.node_lon[n]), float(self.node_lat[n])) for n in path]
