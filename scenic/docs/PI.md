@@ -97,8 +97,9 @@ Two limits keep a slow search from holding the Pi. After 30 s an A-to-B
 search stops building candidates and answers with the best routes so far
 (marked `"partial": true`). At 60 s any search is killed. Drives over 400 km
 in a straight line are refused before they start; on the M3 the longest
-statewide drive takes 15 s and its waypoints 16 s, which a Pi cannot finish
-inside the limit.
+statewide drive took 15 s and its waypoints 16 s, which a Pi cannot finish
+inside the limit. Drives whose fastest route takes 6 hours or more are refused
+on any machine, after one quick search on travel time.
 
 ## 1. Check the system
 

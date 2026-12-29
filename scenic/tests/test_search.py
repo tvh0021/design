@@ -4,8 +4,8 @@ import numpy as np
 import pytest
 
 from scenic.route import RoadGraph, road_name
-from scenic.search import (CostGraph, Context, Moments, ScenicRoute, Stop, _to5070, _top_distinct, credit_moments,
-                           geojson, moment_stops, passed_moments, score_route, search, stop_label)
+from scenic.search import (CostGraph, Context, DriveTooLong, Moments, ScenicRoute, Stop, _to5070, _top_distinct,
+                           credit_moments, geojson, moment_stops, passed_moments, score_route, search, stop_label)
 
 CFG = {"budgets": [1.15, 1.30, 1.50], "lambdas": [0.5, 1.0, 3.0, 8.0], "alt_lambdas": [1.0], "alt_rounds": 1,
        "reuse_penalty": 1.0, "via_lambda": 1.0, "via_top": 4, "via_top_per_band": 2, "via_max_moments": 2,
@@ -70,6 +70,16 @@ def test_cap_bounds_every_kept_route():
     res = search(ctx, latlon(ctx.g, 0), latlon(ctx.g, 4))
     assert all(sr.ratio <= 1.2 + 1e-9 for sr in res.kept)
     assert all(list(sr.nodes) == [0, 1, 2, 3, 4] for sr in res.picks.values())
+
+
+def test_no_drive_is_longer_than_the_limit():
+    ctx = ladder()  # fastest 4 min, scenic top road 5 min
+    ctx.cfg["max_minutes"] = 4.5
+    res = search(ctx, latlon(ctx.g, 0), latlon(ctx.g, 4))
+    assert [list(sr.nodes) for sr in res.kept] == [[0, 1, 2, 3, 4]]
+    ctx.cfg["max_minutes"] = 4
+    with pytest.raises(DriveTooLong, match="too long.*about 4 min.*shorter"):
+        search(ctx, latlon(ctx.g, 0), latlon(ctx.g, 4))
 
 
 def test_via_moment_route_reaches_a_moment_the_sweep_misses():
@@ -492,3 +502,29 @@ def test_cost_graph_lazy_reverse_and_bounded_trees():
     d_rev, pred_rev = cg.tree(n - 1, reverse=True)
     assert cg._rev is not None and pred_rev is None and d_rev[0] == pytest.approx(n - 1)
 
+
+def test_aimed_trees_give_the_same_paths_within_the_cap():
+    rng = np.random.default_rng(3)
+    n = 12
+    u, v = np.array([(y * n + x, y * n + x + d) for y in range(n) for x in range(n)
+                     for d, ok in ((1, x < n - 1), (n, y < n - 1)) if ok]).T
+    lat, lon = np.divmod(np.arange(n * n), n)
+    g = RoadGraph(-77 + lon * 0.01, 43 + lat * 0.01, u, v, rng.random(len(u)) < 0.2, rng.uniform(20, 90, len(u)),
+                  np.full(len(u), 1000.0))
+    arcs = np.arange(len(g.arc_tail), dtype=np.int32)
+    plain, aimed = CostGraph(g, arcs, g.time_s), CostGraph(g, arcs, g.time_s)
+    a, b = 13, 125
+    to_b, from_a = plain.tree(b, reverse=True)[0], plain.tree(a)[0]
+    cap = 1.3 * from_a[b]
+    aimed.aim(a, b, cap)
+    cut = 0
+    for root in np.flatnonzero(from_a + to_b <= cap):
+        ahead, behind = plain.tree(root)[0], plain.tree(root, reverse=True)[0]
+        on = from_a[root] + ahead + to_b <= cap - 1e-6  # nodes a route within the cap can still reach
+        assert np.allclose(aimed.tree(root)[0][on], ahead[on])
+        cut += int(np.isinf(aimed.tree(root)[0]).sum())
+        on = from_a + behind + to_b[root] <= cap - 1e-6
+        assert np.allclose(aimed.tree(root, reverse=True)[0][on], behind[on])
+        for to in (b, int(np.flatnonzero(from_a[root] + ahead + to_b <= cap - 1e-6)[-1])):
+            assert aimed.path(root, to).tolist() == plain.path(root, to).tolist()
+    assert cut  # and they leave the rest out

@@ -208,6 +208,14 @@ def test_grid_loops_start_end_at_h_within_time_window():
         assert p.net <= cfg["max_net_doubled_frac"]
 
 
+def test_no_loop_is_longer_than_the_drive_limit():
+    ctx, start, _ = make_grid_ctx()
+    longest = max(p.route.time_s for p in loops(ctx, start=start, minutes=60.0).picks) / 60
+    limit = longest - 1
+    capped = loops(ctx, start=start, minutes=60.0, cfg={"max_drive_minutes": limit})
+    assert capped.picks and all(p.route.time_s <= 60 * limit for p in capped.picks)
+
+
 def test_true_bearings_avoid_epsg5070_skew_and_word_sectors():
     # At -77.61 lon (Rochester), EPSG:5070 grid north is skewed ~11 deg from true north.
     # A point with identical longitude due north must have true bearing 0.0 deg.

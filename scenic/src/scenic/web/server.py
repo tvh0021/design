@@ -636,7 +636,7 @@ class App:
             raise ApiError(400, "Expected a JSON object.")
         a, b = self._point(body, "from"), self._point(body, "to")
         ctx = self._ready()
-        from ..search import search
+        from ..search import DriveTooLong, search
 
         search_fn = self._search or search
         with self.lock:
@@ -648,10 +648,14 @@ class App:
                                         f"Drag {pin} onto a road.", name, code="snap_far",
                                    snap_m=round(d), limit_m=round(MAX_SNAP_M))
             t0 = time.monotonic()
-            if self.search_budget_s:
-                res = search_fn(ctx, a, b, time_budget_s=self.search_budget_s)
-            else:
-                res = search_fn(ctx, a, b)
+            try:
+                if self.search_budget_s:
+                    res = search_fn(ctx, a, b, time_budget_s=self.search_budget_s)
+                else:
+                    res = search_fn(ctx, a, b)
+            except DriveTooLong as exc:
+                raise ApiError(422, str(exc), code="too_long", fastest_min=round(exc.fastest_min),
+                               limit_min=round(exc.limit_min))
             search_s = time.monotonic() - t0
         if res is None:
             raise ApiError(404, "No route found between these points: they may snap to the same junction "

@@ -27,7 +27,8 @@ Inputs: a start point H (also the finish), a time budget B, and a steer.
 
 Budget: presets 60, 120, 180 min, or any whole number of minutes in
 [30, 360]. A loop is shown only if its drive time is within
-[0.75 B, 1.05 B].
+[0.75 B, 1.05 B] and at most 6 hours (`max_minutes` in `[route]`, the limit
+for every drive). Below, `max_time_frac * B` stands for the smaller of the two.
 
 Output: up to 3 loops, best first. Each has the same data as an A-to-B
 route (time, distance, scenic minutes, moments, roads, scenery colouring,
@@ -209,8 +210,10 @@ Measured: the cut takes 0.02 to 0.16 s. Region size from downtown Rochester:
 69k arcs at 60 min, 116k at 120, 275k at 180, 556k at 360; Manhattan at 180
 is 609k.
 
-For each λ in `lambdas`, `G[λ] = CostGraph(g, arcs, g.time_s * (1 + λ * (1 - S)))`.
-`G[0.0]` is the plain time graph. These objects live for one request only.
+For each λ in `lambdas`, `G[λ]` is a `CostGraph` with cost
+`g.time_s * (1 + λ * (1 - S))` over one shared `ArcSet` of these arcs, with one
+matrix row per region node. `G[0.0]` is the plain time graph. These objects
+live for one request only.
 
 ### 4.3 Candidate vias
 
@@ -285,7 +288,7 @@ Legs, for cost graph `G = G[λ]`:
 - Later legs: copy `G.fwd.data`, multiply the entries of the used edges,
   overwrite the banned arc's entry, and run scipy `dijkstra` from the current
   node on `csr_matrix((data, G.fwd.indices, G.fwd.indptr))`. The entry for
-  arc (t, h) is at `searchsorted(G.key, t * G.n + h)`.
+  arc (t, h) is at `searchsorted(G.key, t * G.n + h)`, with t and h as rows.
 - The middle leg of a triangle depends only on (first via, λ): its penalty
   set is leg 1's corridor and its ban is leg 1's last hop. Compute that tree
   once per (first via, λ) and read every partner's path from it. This is the
@@ -312,7 +315,7 @@ for lam in lambdas:
 The route is `g.make_route(node_path, arcs)`.
 
 **Memory rule.** `CostGraph.tree` caches every root for the life of the
-object, and each tree is two arrays over all 630k nodes (about 7.5 MB). Use
+object, and each tree is two arrays over the region's nodes. Use
 `G.tree` for root H only. Per-via trees (estimates, middle legs, last legs)
 are local scipy calls whose arrays are dropped after use; estimate trees
 pass `return_predecessors=False`. At most one middle tree is alive at a time.

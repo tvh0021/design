@@ -161,6 +161,14 @@ def test_point_errors_name_the_pin_and_say_what_to_do(app):
     assert st == 422 and out["point"] == "from" and "Drag A" in out["error"]
 
 
+def test_a_drive_over_the_limit_gets_a_warning_not_a_route():
+    ctx = ladder()
+    ctx.cfg["max_minutes"] = 3  # the fastest route takes 4
+    st, out = App(ctx=ctx, geocoder=FakeGeocoder()).api("POST", "/api/route", {"from": A, "to": B})
+    assert st == 422 and out["code"] == "too_long" and (out["fastest_min"], out["limit_min"]) == (4, 3)
+    assert "too long" in out["error"] and "Pick a shorter drive" in out["error"]
+
+
 def test_route_payload_is_compact_json(app):
     status, out = app.api("POST", "/api/route", {"from": A, "to": B})
     assert status == 200

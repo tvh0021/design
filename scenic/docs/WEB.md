@@ -163,6 +163,7 @@ has none of what follows.
 |---|---|
 | 200 with `"partial": true` | the routes, and "Planned with a time limit; a shorter drive gets a fuller search." |
 | 422 `too_far` | says the limit, in the visitor's units |
+| 422 `too_long` | "This drive is too long: even the fastest route takes about 6 h 44 min, and drives must stay under 6 h. Pick a shorter drive." |
 | 429 `rate_limited` | "Too many searches. Try again in 12 s."; Find waits that long |
 | 503 `busy` | one more try after `retry_after` if that is 20 s or less, then the offer |
 | 503 `loading`, `unavailable` | the offer; looks again once after 30 s, when the tab is visible |
@@ -227,8 +228,10 @@ All bodies are JSON; POST requests must send `Content-Type:
 application/json`. Errors are `{"error": "...", "point": "from" | "to" |
 "start" | "anchor", "code": "...", ...}`, with `point` only when the message
 is about one point and `code` for machine-readable error kinds (`snap_far`,
-`bad_minutes`, `anchor_out_of_reach`, `anchor_far`, `unknown_feature`,
-`no_loop`, `no_loop_that_way`). Responses over 1 KB are gzipped when the
+`too_long`, `bad_minutes`, `anchor_out_of_reach`, `anchor_far`,
+`unknown_feature`, `no_loop`, `no_loop_that_way`). `too_long` means the
+fastest route takes 6 hours or more (`fastest_min`, `limit_min`); no route
+or loop in an answer is longer than that. Responses over 1 KB are gzipped when the
 client accepts it; in public mode search answers are always gzipped, so read
 them with `curl --compressed`. Coordinates are `[lat, lon]` with 5 decimals.
 

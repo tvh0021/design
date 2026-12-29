@@ -192,7 +192,7 @@ def _prepare_history_handle(args):
 
 
 def cmd_route(args) -> int:
-    from .search import Context, format_table, geojson, plot_routes, result_json, search
+    from .search import Context, DriveTooLong, format_table, geojson, plot_routes, result_json, search
     from .setup_data import format_missing_data_message, missing_serve_files
 
     hist_handle = None
@@ -220,7 +220,11 @@ def cmd_route(args) -> int:
             print(str(exc), file=sys.stderr)
             return 1
 
-    res = search(ctx, args.from_, args.to, history=history_bias)
+    try:
+        res = search(ctx, args.from_, args.to, history=history_bias)
+    except DriveTooLong as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if res is None:
         print("no route found")
         return 1

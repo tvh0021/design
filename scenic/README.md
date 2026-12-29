@@ -237,7 +237,9 @@ scenic route --from 43.15729,-77.61521 --to 43.04812,-76.14742 \
 ```
 
 Finds the fastest route and the most scenic route under +15 %, +30 % and
-+50 % of its time (`docs/SCORE_V02.md` section 4). It needs `scenic score`
++50 % of its time (`docs/SCORE_V02.md` section 4). No route is longer than
+6 hours (`max_minutes`); when even the fastest one takes that long, the
+command says so and asks for a shorter drive. It needs `scenic score`
 to have run, for `scores.parquet` and `moments.parquet`. For each of the four
 routes it prints minutes, ratio to the fastest, km, scenic minutes, the
 moments credited (type, value, name and place) and the main roads.
@@ -251,7 +253,8 @@ How it searches (`scenic.search`):
 
 1. One forward Dijkstra from A and one reverse Dijkstra from B, both on
    travel time, give the fastest time t0. They also give the nodes some
-   route under 1.5 t0 can reach; all later searches run on those nodes only.
+   route under the cap can reach; all later searches run on those nodes only.
+   The cap is 1.5 t0 or 6 hours, whichever is shorter.
 2. A λ sweep, cost = t (1 + λ (1 − S)) for λ from 0.5 to 20. Each distinct
    route under the cap is kept.
 3. Alternatives. The sweep runs again for λ 1, 3 and 8, with edges of routes
@@ -262,7 +265,8 @@ How it searches (`scenic.search`):
    in each budget band, seed routes A → M → B. Each is built twice, with
    λ = 1 legs and with fastest legs. A second and a third moment are then
    added greedily at their best insertion point while the time stays under
-   1.5 t0.
+   the cap. Small detours are searched first, and the search widens only
+   while a moment further off could still rank higher.
 5. Every kept route is scored as `scenic_min + 5 · moment_pts`:
    - `scenic_min` is Σ t·max(0, S − S_fast) / 60, where S_fast is the
      fastest route's time-weighted mean S.
@@ -287,7 +291,8 @@ scenic loop --from 43.1566,-77.6088 [--minutes 120] \
 ```
 
 Finds up to three scenic drive-around loops starting and ending at `--from`
-within `--minutes` (30 to 360, default 120; `docs/LOOP_SPEC.md`). Without a
+within `--minutes` (30 to 360, default 120; `docs/LOOP_SPEC.md`). A loop may
+run 5 % over that, but never over 6 hours. Without a
 steer flag it spreads loops across compass directions (`any`); `--direction`
 steers into an 8-point compass cone, `--feature` anchors the trip on a named
 lake, river or scenic feature, and `--anchor` passes a coordinate pin (a pin on

@@ -10,7 +10,9 @@ Steps:
 1. Fastest route (time only) gives t0 and S_fast, its time-weighted mean S.
    One forward Dijkstra from A and one reverse from B on time give
    t(A->n) + t(n->B) for every node; the search runs on the nodes where
-   that is at most cap * t0 (no route under the cap can leave them).
+   that is at most cap * t0 (no route under the cap can leave them). The
+   cap is also at most max_minutes; when t0 alone reaches that, there is no
+   search (DriveTooLong).
 2. lambda sweep: cost = t * (1 + lambda * (1 - S)); every distinct route
    under the cap is kept.
 3. Alternatives: the sweep again for a few lambdas with the edges of every
@@ -54,6 +56,7 @@ import numpy as np
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
+from .graph import haversine_m
 from .route import MIN_COST, RoadGraph, Route, road_name
 
 if TYPE_CHECKING:
@@ -66,64 +69,199 @@ GENERIC_FEATURES = {"cliff", "waterfall", "viewpoint"}  # OSM kinds used as labe
 # Graph pieces
 
 
+class ArcSet:
+    """The arcs a search may use, sorted by (tail, head) once, so that each
+    `CostGraph` over them only fills in costs. With `nodes` (sorted node ids
+    of `g` holding both ends of every arc) the matrices have one row per
+    listed node instead of one per node of `g`, which keeps the time and
+    memory of a search in step with the area it covers, not with the map."""
+
+    def __init__(self, g: RoadGraph, arcs: np.ndarray, nodes: np.ndarray | None = None):
+        t, h = g.arc_tail[arcs], g.arc_head[arcs]
+        self.nodes = nodes
+        self.n = n = g.n_nodes if nodes is None else len(nodes)
+        if nodes is not None:
+            t, h = self.local(t), self.local(h)
+        order = np.lexsort((h, t))
+        t, h = t[order], h[order]
+        self.arc = np.asarray(arcs)[order].astype(np.int32, copy=False)
+        self.edge = g.arc_edge[self.arc]  # edge of each sorted arc: index per-edge values with it for `graph`
+        first = np.ones(len(t), bool)
+        first[1:] = (t[1:] != t[:-1]) | (h[1:] != h[:-1])
+        start = np.flatnonzero(first).astype(np.int32)  # one matrix entry per node pair
+        count = np.diff(np.append(start, len(t)))
+        multi = np.flatnonzero(count > 1)  # pairs with parallel arcs: the cheapest depends on the cost
+        self._start, self._multi = start, multi
+        self._group = np.repeat(np.arange(len(multi)), count[multi])
+        self._group_first = np.cumsum(count[multi]) - count[multi]
+        self._group_arc = np.arange(len(self._group)) + np.repeat(start[multi] - self._group_first, count[multi])
+        t, h = t[start], h[start]
+        self.key = t.astype(np.int64) * n + h  # sorted
+        self.indices = h.astype(np.int32, copy=False)
+        self.indptr = np.zeros(n + 1, dtype=np.int32)
+        np.cumsum(np.bincount(t, minlength=n), out=self.indptr[1:])
+        self._rev: csr_matrix | None = None
+
+    def local(self, ids):
+        """Row of each node id of `g` (all of them must be in the set)."""
+        return ids if self.nodes is None else np.searchsorted(self.nodes, ids).astype(np.int32)
+
+    @property
+    def rev(self) -> csr_matrix:
+        """Transpose whose data are positions in the forward matrix."""
+        if self._rev is None:
+            m = csr_matrix((np.arange(len(self.indices), dtype=np.int32), self.indices, self.indptr),
+                           shape=(self.n, self.n))
+            self._rev = m.T.tocsr()
+        return self._rev
+
+    def graph(self, arc_cost: np.ndarray) -> "CostGraph":
+        """The matrix for one cost per sorted arc (aligned with `edge`)."""
+        G = CostGraph.__new__(CostGraph)
+        G._fill(self, arc_cost)
+        return G
+
+    def cheapest(self, arc_cost: np.ndarray) -> np.ndarray:
+        """Position of the cheapest arc for every matrix entry (the first one on a tie)."""
+        at = self._start
+        if len(self._multi):
+            order = np.lexsort((arc_cost[self._group_arc], self._group))
+            at = at.copy()
+            at[self._multi] = self._group_arc[order[self._group_first]]
+        return at
+
+
 class CostGraph:
     """The arcs of `g` listed in `arcs`, deduplicated to the cheapest arc per
     node pair under `edge_cost`, as forward and reverse CSR matrices.
     Dijkstra trees are cached per (root, direction)."""
 
-    MAX_TREES = 8
+    MAX_TREES = 4
 
     def __init__(self, g: RoadGraph, arcs: np.ndarray, edge_cost: np.ndarray):
-        n = g.n_nodes
-        c = np.maximum(np.asarray(edge_cost, dtype=np.float64)[g.arc_edge[arcs]], MIN_COST)
-        t, h = g.arc_tail[arcs], g.arc_head[arcs]
-        order = np.lexsort((c, h, t))
-        t, h, c, a = t[order], h[order], c[order], arcs[order]
-        first = np.ones(len(t), bool)
-        first[1:] = (t[1:] != t[:-1]) | (h[1:] != h[:-1])
-        t, h, c, a = t[first], h[first], c[first], a[first]
-        self.n = n
-        self.arc = a.astype(np.int32, copy=False)
-        self.key = t.astype(np.int64) * n + h  # sorted
-        indptr = np.zeros(n + 1, dtype=np.int32)
-        np.cumsum(np.bincount(t, minlength=n), out=indptr[1:])
-        self.fwd = csr_matrix((c, h.astype(np.int32, copy=False), indptr), shape=(n, n))
+        aset = ArcSet(g, arcs)
+        self._fill(aset, np.asarray(edge_cost)[aset.edge])
+
+    def _fill(self, aset: ArcSet, arc_cost: np.ndarray) -> None:
+        c = np.maximum(np.asarray(arc_cost, dtype=np.float64), MIN_COST)
+        at = aset.cheapest(c)
+        self.aset = aset
+        self.n = aset.n
+        self.arc = aset.arc[at]
+        self.key = aset.key
+        self.fwd = csr_matrix((c[at], aset.indices, aset.indptr), shape=(self.n, self.n))
         self._rev: csr_matrix | None = None
         self._trees: dict = {}
+        self._goal: tuple | None = None
+        self._aim: tuple | None = None
 
     @property
     def rev(self) -> csr_matrix:
         if self._rev is None:
-            self._rev = self.fwd.T.tocsr()
+            r = self.aset.rev
+            self._rev = csr_matrix((self.fwd.data[r.data], r.indices, r.indptr), shape=(self.n, self.n))
         return self._rev
 
-    def tree(self, root: int, reverse: bool = False) -> tuple[np.ndarray, np.ndarray | None]:
-        """(dist, pred) from `root` (reverse: distances to `root`, pred is None)."""
+    def tree(self, root: int, reverse: bool = False, limit: float = np.inf) -> tuple[np.ndarray, np.ndarray | None]:
+        """(dist, pred) from `root` (reverse: distances to `root`, pred is None).
+        Nodes further than `limit` may be missing (infinite distance). After
+        `aim`, `limit` is the detour, not the distance."""
         k = (int(root), bool(reverse))
-        hit = self._trees.pop(k, None)
-        if hit is not None:
-            self._trees[k] = hit
-            return hit
-        if reverse:
-            d = dijkstra(self.rev, directed=True, indices=int(root), return_predecessors=False)
-            hit = (d, None)
+        if self._goal is not None and k == (self._goal[0], True):
+            return self._goal[1], None
+        shift = 0.0
+        if self._aim is not None:
+            start, far, (fwd, rev), cut = self._aim
+            if k == (start, False):
+                return far
+            limit = min(limit, cut - far[0][root] - self._goal[1][root])
+            pot = far[0] if reverse else self._goal[1]
+            shift = pot[root] - pot
         else:
-            hit = dijkstra(self.fwd, directed=True, indices=int(root), return_predecessors=True)
+            fwd, rev = self.fwd, self.rev if reverse else None
+        hit = self._trees.pop(k, None)
+        if hit is not None and hit[0] >= limit:
+            self._trees[k] = hit
+            return hit[1]
+        if reverse:
+            d = dijkstra(rev, directed=True, indices=int(root), return_predecessors=False, limit=limit)
+            out = (d + shift, None)
+        else:
+            d, pred = dijkstra(fwd, directed=True, indices=int(root), return_predecessors=True, limit=limit)
+            out = (d + shift, pred)
         if len(self._trees) >= self.MAX_TREES:
             self._trees.pop(next(iter(self._trees)))
-        self._trees[k] = hit
-        return hit
+        self._trees[k] = (limit, out)
+        return out
 
-    def arcs_between(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    def lead_to(self, dst: int) -> None:
+        """Grow the one tree that leads to `dst` from everywhere; `path` then
+        reads every path to `dst` off it."""
+        self._goal = (int(dst), *dijkstra(self.rev, directed=True, indices=int(dst), return_predecessors=True))
+        self._rev = None  # rarely needed again
+
+    def aim(self, src: int, dst: int, cap: float) -> None:
+        """From here on, trees cover only what a path src -> dst through their
+        root can use within a cost of `cap`. This is A*: with every arc
+        charged for how much further from `dst` it leads (from `src` in a
+        reverse tree) on top of its cost, shortest paths stay the same, and
+        the distance found is the detour on the way to `dst`."""
+        if self._goal is None:
+            self.lead_to(dst)
+        far = self.tree(src)
+
+        def charged(m: csr_matrix, pot: np.ndarray) -> csr_matrix:
+            c = m.data + pot[m.indices] - np.repeat(pot, np.diff(m.indptr))
+            return csr_matrix((np.maximum(c, 0.0, out=c), m.indices, m.indptr), shape=m.shape)
+
+        self._aim = (int(src), far, (charged(self.fwd, self._goal[1]), charged(self.rev, far[0])), float(cap))
+        self._trees.clear()
+        self._rev = None
+
+    def from_root(self, src: int, dst: int, limit: float = np.inf) -> tuple[np.ndarray, np.ndarray]:
+        """`tree(src)`, grown until it holds `dst`: `limit` at once, or after
+        `aim` by detour, as most paths need only a small one."""
+        if self._aim is None:
+            return self.tree(src, limit=limit)
+        limit = 300.0
+        while True:
+            out = self.tree(src, limit=limit)
+            if np.isfinite(out[0][dst]) or limit > self._aim[3]:
+                return out
+            limit *= 4
+
+    def cost(self, src: int, dst: int) -> float:
+        """Cost of the cheapest path, infinite when `aim` rules it out."""
+        if self._goal is not None and dst == self._goal[0]:
+            return float(self._goal[1][src])
+        return float(self.from_root(src, dst)[0][dst])
+
+    def _entries(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
         q = np.asarray(a, dtype=np.int64) * self.n + np.asarray(b, dtype=np.int64)
         i = np.searchsorted(self.key, q)
         if len(i) and (np.any(i >= len(self.key)) or np.any(self.key[np.minimum(i, len(self.key) - 1)] != q)):
             raise ValueError("no arc between consecutive path nodes")
-        return self.arc[i]
+        return i
 
-    def path(self, src: int, dst: int) -> np.ndarray | None:
-        """Node path src -> dst along the forward tree from src."""
-        dist, pred = self.tree(src)
+    def arcs_between(self, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+        return self.arc[self._entries(a, b)]
+
+    def path_cost(self, path: np.ndarray) -> float:
+        """Cost of a node path."""
+        return float(self.fwd.data[self._entries(path[:-1], path[1:])].sum())
+
+    def path(self, src: int, dst: int, limit: float = np.inf) -> np.ndarray | None:
+        """Node path src -> dst along the forward tree from src; None when
+        there is none within `limit`."""
+        if self._goal is not None and dst == self._goal[0]:
+            _, dist, onward = self._goal
+            if not np.isfinite(dist[src]):
+                return None
+            p = [int(src)]
+            while p[-1] != dst:
+                p.append(int(onward[p[-1]]))
+            return np.asarray(p, dtype=np.int64)
+        dist, pred = self.from_root(src, dst, limit)
         if not np.isfinite(dist[dst]):
             return None
         p = [int(dst)]
@@ -623,6 +761,25 @@ def score_route(
 # Search
 
 
+REACH_MS = 13.0  # straight-line speed (m/s) that turns a trip's distance into a first guess of its reach
+MAX_DRIVE_MIN = 360.0  # when the [route] section of the config has no max_minutes
+
+
+class DriveTooLong(ValueError):
+    """Even the fastest route takes as long as the longest drive allowed, or longer."""
+
+    def __init__(self, fastest_min: float, limit_min: float):
+        self.fastest_min, self.limit_min = float(fastest_min), float(limit_min)
+        super().__init__(f"This drive is too long: even the fastest route takes about {duration(fastest_min)}, and "
+                         f"drives must stay under {duration(limit_min)}. Pick a shorter drive.")
+
+
+def duration(minutes: float) -> str:
+    """Minutes in words: "45 min", "6 h", "7 h 10 min"."""
+    h, m = divmod(int(round(minutes)), 60)
+    return " ".join(x for x in (f"{h} h" if h else "", f"{m} min" if m or not h else "") if x)
+
+
 @dataclass
 class SearchResult:
     a: tuple
@@ -734,14 +891,16 @@ def _anchor_io(a, src, dst):
     return a[1], a[0]
 
 
-def _build_via(g: RoadGraph, G: CostGraph, src: int, dst: int, vias: list) -> Route | None:
+def _build_via(g: RoadGraph, G: CostGraph, src: int, dst: int, vias: list,
+               limit=lambda a, b: np.inf) -> Route | None:
     """Route src -> via arc 1 -> ... -> dst with legs on G's shortest paths.
-    A via is (tail, head, arc, moment id)."""
+    A via is (tail, head, arc, moment id); nodes are rows of G. `limit(a, b)`
+    bounds the search for the leg a -> b; None when a leg needs more."""
     nodes = [np.asarray([src], dtype=np.int64)]
     arcs = []
     cur = src
     for tail, head, arc, _ in vias:
-        p = G.path(cur, tail)
+        p = G.path(cur, tail, limit(cur, tail))
         if p is None:
             return None
         if len(p) > 1:
@@ -750,7 +909,7 @@ def _build_via(g: RoadGraph, G: CostGraph, src: int, dst: int, vias: list) -> Ro
         nodes.append(np.asarray([head], dtype=np.int64))
         arcs.append(np.asarray([arc], dtype=np.int64))
         cur = head
-    p = G.path(cur, dst)
+    p = G.path(cur, dst, limit(cur, dst))
     if p is None:
         return None
     if len(p) > 1:
@@ -758,7 +917,7 @@ def _build_via(g: RoadGraph, G: CostGraph, src: int, dst: int, vias: list) -> Ro
         arcs.append(G.arcs_between(p[:-1], p[1:]))
     path = np.concatenate(nodes)
     arc = np.concatenate(arcs) if arcs else np.zeros(0, np.int64)
-    return g.make_route(path, arc)
+    return g.make_route(path if G.aset.nodes is None else G.aset.nodes[path], arc)
 
 
 def _top_distinct(order, feats, n: int) -> list:
@@ -776,13 +935,13 @@ def _top_distinct(order, feats, n: int) -> list:
     return out
 
 
-def _via_time(T: CostGraph, src: int, dst: int, vias: list, t_arc) -> float:
+def _via_time(g: RoadGraph, T: CostGraph, src: int, dst: int, vias: list) -> float:
     tot = 0.0
     cur = src
     for tail, head, arc, _ in vias:
-        tot += T.tree(cur)[0][tail] + t_arc[arc]
+        tot += T.cost(cur, tail) + g.time_s[g.arc_edge[arc]]
         cur = head
-    return float(tot + T.tree(cur)[0][dst])
+    return float(tot + T.cost(cur, dst))
 
 
 def search(
@@ -797,7 +956,10 @@ def search(
     """`time_budget_s`: stop building candidate routes this long after the
     start and pick among those built so far (`truncated` is then true). The
     fastest route is always built; candidates come in a fixed order, so a
-    larger budget only ever adds routes. None (default): build them all."""
+    larger budget only ever adds routes. None (default): build them all.
+
+    No route longer than cfg["max_minutes"] is built or returned. Raises
+    DriveTooLong when the fastest route already takes that long."""
     g, S, mom, cfg = ctx.g, ctx.S, ctx.moments, ctx.cfg
     hist_active = _history_active(history, ctx)
     edge_mult = (
@@ -819,6 +981,7 @@ def search(
 
     budgets = sorted(cfg["budgets"])
     cap = budgets[-1]
+    max_s = 60.0 * float(cfg.get("max_minutes", MAX_DRIVE_MIN))
     src, ds = g.snap(*a_latlon)
     dst, dd = g.snap(*b_latlon)
     snap = {"from_node": src, "from_snap_m": ds, "to_node": dst, "to_snap_m": dd}
@@ -827,24 +990,57 @@ def search(
 
     # 1. fastest and the region under the cap
     m_full, _, _ = g._matrix(g.time_s)
-    dA = dijkstra(m_full, directed=True, indices=src)
-    if not np.isfinite(dA[dst]):
-        return None
+    crow_m = float(haversine_m(g.node_lon[src], g.node_lat[src], g.node_lon[dst], g.node_lat[dst]))
+    reach = min(max(crow_m / REACH_MS, 900.0), max_s)  # a first guess: usually covers the cap, never the whole map
+    dA = dijkstra(m_full, directed=True, indices=src, limit=reach)
+    while not np.isfinite(dA[dst]) and reach < max_s:
+        reach = min(2 * reach, max_s)
+        dA = dijkstra(m_full, directed=True, indices=src, limit=reach)
+    if not dA[dst] < max_s:
+        t0 = float(dijkstra(m_full, directed=True, indices=src)[dst])
+        if not np.isfinite(t0):
+            return None
+        raise DriveTooLong(t0 / 60, max_s / 60)
     t0 = float(dA[dst])
-    bound = cap * t0 * (1 + 1e-9) + 1e-6
+    cap_s = min(cap * t0, max_s)
+    bound = cap_s * (1 + 1e-9) + 1e-6
+    if reach < bound:
+        dA = dijkstra(m_full, directed=True, indices=src, limit=bound)
     dB = dijkstra(g.rev_time_matrix(), directed=True, indices=dst, limit=bound)
     region = (dA + dB) <= bound
     del dA, dB
     arcs = np.flatnonzero(region[g.arc_tail] & region[g.arc_head]).astype(np.int32)
+    # from here on nodes are rows of `aset`, numbered within the region
+    nodes = np.flatnonzero(region)
+    aset = ArcSet(g, arcs, nodes)
+    del region, arcs
+    a_, b_ = (int(k) for k in aset.local(np.array([src, dst])))
+    time_e, dull_e = g.time_s[aset.edge], 1 - S[aset.edge]
+    mult_e = edge_mult[aset.edge] if edge_mult is not None else None
     secs["region"] = time.monotonic() - t_start
 
+    def scenic_graph(lam: float, used: np.ndarray | None = None) -> CostGraph:
+        cost = time_e * (1 + lam * dull_e)
+        if mult_e is not None:
+            cost = cost * mult_e
+        if used is not None:
+            cost = cost * (1 + cfg["reuse_penalty"] * used[aset.edge])
+        return aset.graph(cost)
+
+    def best_route(G: CostGraph) -> Route:
+        """Cheapest route on G. No route built so far is cheaper than it, so
+        the search can stop at the cost of the cheapest one."""
+        known = min(G.path_cost(aset.local(sr.nodes)) for sr in kept.routes)
+        q = G.path(a_, b_, known * (1 + 1e-9) + 1e-6)
+        return g.make_route(nodes[q], G.arcs_between(q[:-1], q[1:]))
+
     t1 = time.monotonic()
-    T = CostGraph(g, arcs, g.time_s)
-    p = T.path(src, dst)
-    fast = g.make_route(p, T.arcs_between(p[:-1], p[1:]), cost=t0)
+    T = aset.graph(time_e)
+    p = T.path(a_, b_)
+    fast = g.make_route(nodes[p], T.arcs_between(p[:-1], p[1:]), cost=t0)
     tt = g.time_s[fast.edges]
     s_fast = float(np.sum(tt * S[fast.edges]) / tt.sum())
-    kept = _Kept(cap * fast.time_s, cfg)
+    kept = _Kept(min(cap * fast.time_s, max_s), cfg)
     kept.add(fast, "fastest")
 
     # 2. lambda sweep (retain only via_lambda for step 4)
@@ -854,13 +1050,8 @@ def search(
         if late():
             truncated = True
             break
-        cost = g.time_s * (1 + lam * (1 - S))
-        if edge_mult is not None:
-            cost = cost * edge_mult
-        G = CostGraph(g, arcs, cost)
-        p = G.path(src, dst)
-        if p is not None:
-            kept.add(g.make_route(p, G.arcs_between(p[:-1], p[1:])), f"lambda {lam:g}")
+        G = scenic_graph(lam)
+        kept.add(best_route(G), f"lambda {lam:g}")
         if float(lam) == lam_v:
             GV = G
         del G
@@ -876,45 +1067,37 @@ def search(
             if late():
                 truncated = True
                 break
-            cost = g.time_s * (1 + lam * (1 - S))
-            if edge_mult is not None:
-                cost = cost * edge_mult
-            cost = cost * (1 + cfg["reuse_penalty"] * used)
-            G = CostGraph(g, arcs, cost)
-            p = G.path(src, dst)
-            if p is not None:
-                kept.add(g.make_route(p, G.arcs_between(p[:-1], p[1:])), f"alt lambda {lam:g} #{r + 1}")
-            del G
+            kept.add(best_route(scenic_graph(lam, used)), f"alt lambda {lam:g} #{r + 1}")
     secs["alternatives"] = time.monotonic() - t1
 
     # 4. via moments
     t1 = time.monotonic()
-    fa, ra = edge_arcs(g)
-    t_arc = g.time_s[g.arc_edge]
     on_fast = set(passed_moments(fast, g, mom, cfg)[0].tolist())
     # a town and the lake it is named after are different features
     feat = np.full(len(mom.id), None, dtype=object)
     if mom.body is not None:
         feat[:] = [f"town {b}" if t and b is not None else b for b, t in zip(mom.body, mom.is_town)]
     fast_feats = {feat[i] for i in on_fast} - {None}
-    dA_r, dB_r = T.tree(src)[0], T.tree(dst, reverse=True)[0]
+    T.aim(a_, b_, bound + 1e-3)
+    dA_r, dB_r = T.tree(a_)[0], T.tree(b_, reverse=True)[0]
     m_by_id = mom.m ** float(cfg.get("moment_power", 1.0))
     if q_mom is not None:
         m_by_id = m_by_id * q_mom
     # every moment, both directions of its best edge: (tail, head, arc, id)
-    cand = []
-    for k in range(len(mom.id)):
-        if int(mom.id[k]) in on_fast or feat[k] in fast_feats:
-            continue
-        e = mom.edge[k]
-        for a in (fa[e], ra[e]):
-            if a >= 0 and region[g.arc_tail[a]] and region[g.arc_head[a]]:
-                cand.append((int(g.arc_tail[a]), int(g.arc_head[a]), int(a), int(mom.id[k])))
-    via_arcs = np.asarray(cand, dtype=np.int64).reshape(-1, 4)
+    order = np.lexsort((g.arc_rev[aset.arc], aset.edge))
+    first = np.searchsorted(aset.edge, mom.edge, side="left", sorter=order)
+    count = np.searchsorted(aset.edge, mom.edge, side="right", sorter=order) - first
+    count[[int(i) in on_fast or f in fast_feats for i, f in zip(mom.id, feat)]] = 0
+    at = order[np.repeat(first - (np.cumsum(count) - count), count) + np.arange(count.sum())]
+    cand_arc = aset.arc[at]
+    cand = np.column_stack([aset.local(g.arc_tail[cand_arc]), aset.local(g.arc_head[cand_arc]), cand_arc,
+                            np.repeat(mom.id, count)]).astype(np.int64)
+    del order, at
+    via_arcs = cand
     seeds: list[tuple] = []
     if len(via_arcs):
-        vt = dA_r[via_arcs[:, 0]] + t_arc[via_arcs[:, 2]] + dB_r[via_arcs[:, 1]]
-        ok = np.isfinite(vt) & (vt <= cap * t0)
+        vt = dA_r[via_arcs[:, 0]] + g.time_s[g.arc_edge[via_arcs[:, 2]]] + dB_r[via_arcs[:, 1]]
+        ok = np.isfinite(vt) & (vt <= cap_s)
         via_arcs, vt = via_arcs[ok], vt[ok]
         # best direction per moment
         order = np.lexsort((vt, via_arcs[:, 3]))
@@ -938,15 +1121,19 @@ def search(
             if int(i) not in seen:
                 seen.add(int(i))
                 seeds.append(tuple(int(v) for v in via_arcs[i]))
-    del dA_r, dB_r, fa, ra
     secs["via_rank"] = time.monotonic() - t1
 
     t1 = time.monotonic()
     if GV is None:
-        v_cost = g.time_s * (1 + lam_v * (1 - S))
-        if edge_mult is not None:
-            v_cost = v_cost * edge_mult
-        GV = CostGraph(g, arcs, v_cost)
+        GV = scenic_graph(lam_v)
+    GV.lead_to(b_)
+
+    def leg_cost(a: int, b: int) -> float:
+        """How far to look for the scenic way a -> b: up to the cost of the
+        fastest one. The tree from A serves every seed: build it whole."""
+        q = None if a == a_ else T.path(a, b)
+        return np.inf if q is None else GV.path_cost(q) * (1 + 1e-9) + 1e-6
+
     for seed in seeds:
         seq = [seed]
         for step in range(int(cfg["via_max_moments"])):
@@ -954,47 +1141,56 @@ def search(
                 truncated = True
                 break
             ids = "+".join(str(v[3]) for v in seq)
-            rv = _build_via(g, GV, src, dst, seq)
+            rv = _build_via(g, GV, a_, b_, seq, leg_cost)
             kept.add(rv, f"via {ids} (lambda {lam_v:g})", [v[3] for v in seq])
-            rt = _build_via(g, T, src, dst, seq)
+            rt = _build_via(g, T, a_, b_, seq)
             kept.add(rt, f"via {ids} (fastest legs)", [v[3] for v in seq])
             if step + 1 >= int(cfg["via_max_moments"]) or len(via_arcs) == 0:
                 break
             # next moment: best insertion into the current sequence
-            cur_T = _via_time(T, src, dst, seq, t_arc)
+            cur_T = _via_time(g, T, a_, b_, seq)
             have = {v[3] for v in seq}
             base = rv if rv is not None else rt
             if base is not None:
                 have |= set(passed_moments(base, g, mom, cfg)[0].tolist())
-            all_arcs = np.asarray(cand, dtype=np.int64).reshape(-1, 4)
+            all_arcs = cand
             have_f = {feat[i] for i in have} - {None}
             all_arcs = all_arcs[~np.isin(all_arcs[:, 3], list(have))
                                 & ~np.isin(feat[all_arcs[:, 3]], list(have_f))]
             if len(all_arcs) == 0:
                 break
-            anchors = [(None, src)] + [(v[0], v[1]) for v in seq] + [(dst, None)]
-            best_delta = np.full(len(all_arcs), np.inf)
-            best_gap = np.zeros(len(all_arcs), np.int64)
-            for gi in range(len(anchors) - 1):
-                p_out = anchors[gi][1]
-                q_in = anchors[gi + 1][0]
-                dP = T.tree(p_out)[0]
-                dQ = T.tree(q_in, reverse=True)[0]
-                leg = dP[q_in]
-                d = dP[all_arcs[:, 0]] + t_arc[all_arcs[:, 2]] + dQ[all_arcs[:, 1]] - leg
-                better = d < best_delta
-                best_delta[better] = d[better]
-                best_gap[better] = gi
-            feas = np.isfinite(best_delta) & (cur_T + best_delta <= cap * t0)
-            if not feas.any():
+            t_all = g.time_s[g.arc_edge[all_arcs[:, 2]]]
+            worth = m_by_id[all_arcs[:, 3]]
+            anchors = [(None, a_)] + [(v[0], v[1]) for v in seq] + [(b_, None)]
+            gaps = [(p[1], q[0], T.cost(p[1], q[0])) for p, q in zip(anchors, anchors[1:])]
+            # Look at small detours first: when the best of them beats what the best
+            # moment would earn just past them, there is no need to look further.
+            reach, j = 600.0, None
+            while True:
+                best_delta = np.full(len(all_arcs), np.inf)
+                best_gap = np.zeros(len(all_arcs), np.int64)
+                for gi, (p_out, q_in, leg) in enumerate(gaps):
+                    dP = T.tree(p_out, limit=reach + leg + dB_r[q_in] - dB_r[p_out] + 1e-3)[0]
+                    dQ = T.tree(q_in, reverse=True, limit=reach + leg + dA_r[p_out] - dA_r[q_in] + 1e-3)[0]
+                    # to the microsecond: a moment driven out and back costs the same in either
+                    # direction, and rounding noise must not choose between them
+                    d = np.round(dP[all_arcs[:, 0]] + t_all + dQ[all_arcs[:, 1]] - leg, 6)
+                    better = d < best_delta
+                    best_delta[better] = d[better]
+                    best_gap[better] = gi
+                f = np.flatnonzero((best_delta <= reach) & (cur_T + best_delta <= cap_s))
+                if len(f):
+                    rk = worth[f] / np.maximum(best_delta[f] / 60, cfg["via_min_extra_min"])
+                    j = f[int(np.argmax(rk))]
+                if reach >= cap_s - cur_T or (len(f) and rk.max() > worth.max() / (reach / 60)):
+                    break
+                reach *= 4
+            if j is None:
                 break
-            f = np.flatnonzero(feas)
-            rk = m_by_id[all_arcs[f, 3]] / np.maximum(best_delta[f] / 60, cfg["via_min_extra_min"])
-            j = f[int(np.argmax(rk))]
             seq = seq[:best_gap[j]] + [tuple(int(v) for v in all_arcs[j])] + seq[best_gap[j]:]
-    region_nodes = int(region.sum())
+    region_nodes = len(nodes)
     via_candidates = int(len(via_arcs))
-    del T, GV, region, arcs, t_arc
+    del T, GV, aset, time_e, dull_e, mult_e
     secs["via_build"] = time.monotonic() - t1
 
     # 5. score and pick

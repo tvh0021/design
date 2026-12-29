@@ -21,6 +21,8 @@ from scipy.spatial import cKDTree
 from .graph import EARTH_RADIUS_M, haversine_m
 from .route import RoadGraph, Route
 from .search import (
+    MAX_DRIVE_MIN,
+    ArcSet,
     Context,
     CostGraph,
     ScenicRoute,
@@ -63,6 +65,7 @@ DEFAULTS: dict = {
     "max_minutes": 360,
     "min_time_frac": 0.75,
     "max_time_frac": 1.05,
+    "max_drive_minutes": MAX_DRIVE_MIN,  # `loop_config` takes it from [route] max_minutes
     "n_loops": 3,
     "lambdas": [3.0, 1.0, 0.0],
     "reuse_radius_m": 120.0,
@@ -199,8 +202,9 @@ def loop_config(cfg: dict | None = None) -> dict:
 
     out = dict(DEFAULTS)
     try:
-        file_cfg = load_config().get("loop", {})
-        out.update(file_cfg)
+        file_cfg = load_config()
+        out["max_drive_minutes"] = file_cfg.get("route", {}).get("max_minutes", MAX_DRIVE_MIN)
+        out.update(file_cfg.get("loop", {}))
     except Exception:
         pass
     if cfg:
@@ -258,6 +262,12 @@ def _norm_name(s: str | None) -> str:
     return " ".join(str(s).split()).casefold()
 
 
+def longest_loop_s(budget_s: float, cfg: dict) -> float:
+    """Longest loop (s) a budget may give: slightly over it, but never over
+    the longest drive allowed."""
+    return min(float(cfg["max_time_frac"]) * budget_s, 60.0 * float(cfg["max_drive_minutes"]))
+
+
 def _rev_time_matrix(g: RoadGraph) -> csr_matrix:
     return g.rev_time_matrix()
 
@@ -283,7 +293,7 @@ class Reach:
 
     def wide_dists(self, g: RoadGraph, cfg: dict) -> tuple[np.ndarray, np.ndarray]:
         if self._wide is None:
-            lim = float(cfg["max_time_frac"]) * 60.0 * float(cfg["max_minutes"])
+            lim = longest_loop_s(60.0 * float(cfg["max_minutes"]), cfg)
             m, _, _ = g._matrix(g.time_s)
             mt = _rev_time_matrix(g)
             dH_w = dijkstra(m, directed=True, indices=self.node, limit=lim)
@@ -294,7 +304,7 @@ class Reach:
 
 def compute_reach(g: RoadGraph, start: tuple[float, float], budget_s: float, cfg: dict) -> Reach:
     node, snap_m = g.snap(float(start[0]), float(start[1]))
-    lim = float(cfg["max_time_frac"]) * budget_s
+    lim = longest_loop_s(budget_s, cfg)
     m, _, _ = g._matrix(g.time_s)
     mt = _rev_time_matrix(g)
     dH = dijkstra(m, directed=True, indices=node, limit=lim)
@@ -534,7 +544,7 @@ def features_in_reach(
     if len(mom.id) == 0:
         return []
 
-    wide_lim = float(cfg["max_time_frac"]) * 60.0 * float(max_m)
+    wide_lim = longest_loop_s(60.0 * float(max_m), cfg)
     m_mat, _, _ = g._matrix(g.time_s)
     mt_mat = _rev_time_matrix(g)
     dH = dijkstra(m_mat, directed=True, indices=H, limit=wide_lim)
@@ -839,8 +849,39 @@ def _spaced(vias: list[_Via], indices: list[int], n: int, gap_m: float) -> list[
     return kept
 
 
+@dataclass
+class _Tree:
+    """Costs (and shortest paths, given `pred`) from one node to every node
+    of the region. Asked by node ids of the full graph; `rows` turns those
+    into positions in `dist` and `nodes` turns them back."""
+
+    rows: np.ndarray
+    nodes: np.ndarray
+    dist: np.ndarray
+    pred: np.ndarray | None = None
+
+    def __getitem__(self, ids):
+        return self.dist[self.rows[ids]]
+
+    def path(self, src: int, dst: int, ban_cost: float) -> np.ndarray | None:
+        """Node path src -> dst, None when there is none that avoids the ban."""
+        first, cur = int(self.rows[src]), int(self.rows[dst])
+        d = float(self.dist[cur])
+        if not np.isfinite(d) or d >= 0.5 * ban_cost:
+            return None
+        p = [cur]
+        while cur != first:
+            cur = int(self.pred[cur])
+            if cur < 0 or len(p) > len(self.pred):
+                return None
+            p.append(cur)
+        return self.nodes[np.asarray(p[::-1], dtype=np.int64)]
+
+
 class _LoopBuilder:
-    """Builds penalized, U-turn-safe loop legs on per-lambda CostGraphs."""
+    """Builds penalized, U-turn-safe loop legs on per-lambda CostGraphs. The
+    graphs number the nodes within the region; everything else here takes and
+    returns node ids of the full graph."""
 
     def __init__(
         self,
@@ -872,35 +913,53 @@ class _LoopBuilder:
             else None
         )
 
+        self.nodes = np.flatnonzero(reach.region)
+        self.rows = np.zeros(self.g.n_nodes, dtype=np.int32)  # node id -> row of the graphs (region only)
+        self.rows[self.nodes] = np.arange(len(self.nodes), dtype=np.int32)
+        aset = ArcSet(self.g, reach.arcs, self.nodes)
+        time_e = self.g.time_s[aset.edge]
         self.lambdas = [float(lam) for lam in cfg["lambdas"]]
         self.graphs: dict[float, CostGraph] = {}
         for lam in self.lambdas:
             if lam not in self.graphs:
-                cost = self.g.time_s if lam == 0.0 else self.g.time_s * (1.0 + lam * (1.0 - ctx.S))
+                cost = time_e if lam == 0.0 else time_e * (1.0 + lam * (1.0 - ctx.S[aset.edge]))
                 if edge_mult is not None:
-                    cost = cost * edge_mult
-                self.graphs[lam] = CostGraph(self.g, reach.arcs, cost)
+                    cost = cost * edge_mult[aset.edge]
+                self.graphs[lam] = aset.graph(cost)
         if hist_active:
-            self.G0 = CostGraph(self.g, reach.arcs, self.g.time_s)
+            self.G0 = aset.graph(time_e)
         else:
             if 0.0 not in self.graphs:
-                self.graphs[0.0] = CostGraph(self.g, reach.arcs, self.g.time_s)
+                self.graphs[0.0] = aset.graph(time_e)
             self.G0 = self.graphs[0.0]
         self.arc_edges: dict[float, np.ndarray] = {
             lam: self.g.arc_edge[G.arc] for lam, G in self.graphs.items()
         }
         # Pre-warm root H trees on lambda graphs (and count them)
         for lam in self.lambdas:
-            self.graphs[lam].tree(reach.node)
+            self._start_tree(lam)
             self.dijkstras += 1
 
-    def time_dist_from(self, node: int, limit: float) -> np.ndarray:
+    def _tree(self, matrix: csr_matrix, node: int, limit: float = np.inf, paths: bool = True) -> _Tree:
         self.dijkstras += 1
-        return dijkstra(self.G0.fwd, directed=True, indices=int(node), limit=limit, return_predecessors=False)
+        out = dijkstra(matrix, directed=True, indices=int(self.rows[node]), limit=limit, return_predecessors=paths)
+        return _Tree(self.rows, self.nodes, *(out if paths else (out,)))
 
-    def time_dist_to(self, node: int, limit: float) -> np.ndarray:
-        self.dijkstras += 1
-        return dijkstra(self.G0.rev, directed=True, indices=int(node), limit=limit, return_predecessors=False)
+    def _start_tree(self, lam: float) -> _Tree:
+        return _Tree(self.rows, self.nodes, *self.graphs[lam].tree(int(self.rows[self.reach.node])))
+
+    def time_dist_from(self, node: int, limit: float) -> _Tree:
+        return self._tree(self.G0.fwd, node, limit, paths=False)
+
+    def time_dist_to(self, node: int, limit: float) -> _Tree:
+        return self._tree(self.G0.rev, node, limit, paths=False)
+
+    def arcs_on(self, G: CostGraph, path: np.ndarray) -> np.ndarray:
+        """Arc of every step of a node path."""
+        if len(path) < 2:
+            return np.zeros(0, dtype=np.int64)
+        r = self.rows[path]
+        return G.arcs_between(r[:-1], r[1:])
 
     def corridor_mask(self, path_nodes: np.ndarray, path_arcs: np.ndarray) -> np.ndarray:
         used = np.zeros(self.g.n_edges, dtype=bool)
@@ -921,8 +980,8 @@ class _LoopBuilder:
         return used
 
     def _penalized_tree(
-        self, lam: float, source: int, used: np.ndarray, ban: tuple[int, int] | None
-    ) -> tuple[np.ndarray, np.ndarray]:
+        self, lam: float, source: int, used: np.ndarray, ban: tuple[int, int] | None, limit: float = np.inf
+    ) -> _Tree:
         G = self.graphs[lam]
         data = G.fwd.data.copy()
         ae = self.arc_edges[lam]
@@ -932,28 +991,11 @@ class _LoopBuilder:
             if np.any(mask):
                 data[mask] *= 1.0 + pen
         if ban is not None:
-            k_ban = int(ban[0]) * G.n + int(ban[1])
+            k_ban = int(self.rows[ban[0]]) * G.n + int(self.rows[ban[1]])
             idx = int(np.searchsorted(G.key, k_ban))
             if idx < len(G.key) and int(G.key[idx]) == k_ban:
                 data[idx] = float(self.cfg["uturn_ban_cost"])
-        mat = csr_matrix((data, G.fwd.indices, G.fwd.indptr), shape=(G.n, G.n))
-        self.dijkstras += 1
-        return dijkstra(mat, directed=True, indices=int(source), return_predecessors=True)
-
-    @staticmethod
-    def _extract_path(dist: np.ndarray, pred: np.ndarray, src: int, dst: int, ban_cost: float) -> np.ndarray | None:
-        d = float(dist[dst])
-        if not np.isfinite(d) or d >= 0.5 * ban_cost:
-            return None
-        p = [int(dst)]
-        cur = int(dst)
-        limit = len(pred) + 1
-        while cur != src:
-            cur = int(pred[cur])
-            if cur < 0 or len(p) > limit:
-                return None
-            p.append(cur)
-        return np.asarray(p[::-1], dtype=np.int64)
+        return self._tree(csr_matrix((data, G.fwd.indices, G.fwd.indptr), shape=(G.n, G.n)), source, limit)
 
     def _advance_via(
         self,
@@ -966,7 +1008,7 @@ class _LoopBuilder:
         Returns (added_nodes, added_arcs, next_cur, next_ban) or None if U-turn."""
         if len(p) > 1:
             leg_nodes = p[1:]
-            leg_arcs = G.arcs_between(p[:-1], p[1:])
+            leg_arcs = self.arcs_on(G, p)
             step_ban: tuple[int, int] | None = (int(p[-1]), int(p[-2]))
         else:
             leg_nodes = np.zeros(0, dtype=np.int64)
@@ -992,13 +1034,12 @@ class _LoopBuilder:
         H = self.reach.node
         B = self.reach.budget_s
         min_t = float(self.cfg["min_time_frac"]) * B
-        max_t = float(self.cfg["max_time_frac"]) * B
+        max_t = longest_loop_s(B, self.cfg)
         ban_cost = float(self.cfg["uturn_ban_cost"])
 
         for lam in self.lambdas:
             G = self.graphs[lam]
-            dist1, pred1 = G.tree(H)
-            p1 = self._extract_path(dist1, pred1, H, via.tail, ban_cost)
+            p1 = self._start_tree(lam).path(H, via.tail, ban_cost)
             if p1 is None:
                 return None
             adv1 = self._advance_via(G, p1, via, None)
@@ -1009,15 +1050,13 @@ class _LoopBuilder:
             used1 = self.corridor_mask(nodes1, a1_arcs)
 
             uturn = False
-            dist2, pred2 = self._penalized_tree(lam, cur1, used1, ban1)
-            p2 = self._extract_path(dist2, pred2, cur1, H, ban_cost)
+            p2 = self._penalized_tree(lam, cur1, used1, ban1).path(cur1, H, ban_cost)
             if p2 is None and dead_end_retry and ban1 is not None:
-                dist2, pred2 = self._penalized_tree(lam, cur1, used1, None)
-                p2 = self._extract_path(dist2, pred2, cur1, H, ban_cost)
+                p2 = self._penalized_tree(lam, cur1, used1, None).path(cur1, H, ban_cost)
                 uturn = True
             if p2 is None:
                 return None
-            a2_arcs = G.arcs_between(p2[:-1], p2[1:]) if len(p2) > 1 else np.zeros(0, dtype=np.int64)
+            a2_arcs = self.arcs_on(G, p2)
             full_nodes = np.concatenate([nodes1, p2[1:]]) if len(p2) > 1 else nodes1
             full_arcs = np.concatenate([a1_arcs, a2_arcs])
             if len(full_arcs) == 0:
@@ -1043,7 +1082,7 @@ class _LoopBuilder:
         H = self.reach.node
         B = self.reach.budget_s
         min_t = float(self.cfg["min_time_frac"]) * B
-        max_t = float(self.cfg["max_time_frac"]) * B
+        max_t = longest_loop_s(B, self.cfg)
         ban_cost = float(self.cfg["uturn_ban_cost"])
 
         pending = list(partners)
@@ -1053,8 +1092,7 @@ class _LoopBuilder:
             if not pending:
                 break
             G = self.graphs[lam]
-            dist1, pred1 = G.tree(H)
-            p1 = self._extract_path(dist1, pred1, H, a1.tail, ban_cost)
+            p1 = self._start_tree(lam).path(H, a1.tail, ban_cost)
             if p1 is None:
                 break
             adv1 = self._advance_via(G, p1, a1, None)
@@ -1064,17 +1102,17 @@ class _LoopBuilder:
             nodes1 = np.concatenate([np.asarray([H], dtype=np.int64), n1])
             used1 = self.corridor_mask(nodes1, arcs1)
 
-            dist2, pred2 = self._penalized_tree(lam, cur1, used1, ban1)
-            noban_tree2: tuple[np.ndarray, np.ndarray] | None = None
+            tree2 = self._penalized_tree(lam, cur1, used1, ban1)
+            noban_tree2: _Tree | None = None
 
             retry: list[_Via] = []
             for a2 in pending:
                 uturn = False
-                p2 = self._extract_path(dist2, pred2, cur1, a2.tail, ban_cost)
+                p2 = tree2.path(cur1, a2.tail, ban_cost)
                 if p2 is None and retry_after_a1 and ban1 is not None:
                     if noban_tree2 is None:
                         noban_tree2 = self._penalized_tree(lam, cur1, used1, None)
-                    p2 = self._extract_path(noban_tree2[0], noban_tree2[1], cur1, a2.tail, ban_cost)
+                    p2 = noban_tree2.path(cur1, a2.tail, ban_cost)
                     uturn = True
                 if p2 is None:
                     continue
@@ -1089,16 +1127,14 @@ class _LoopBuilder:
                     arcs2,
                 )
 
-                dist3, pred3 = self._penalized_tree(lam, cur2, used12, ban2)
-                p3 = self._extract_path(dist3, pred3, cur2, H, ban_cost)
+                p3 = self._penalized_tree(lam, cur2, used12, ban2).path(cur2, H, ban_cost)
                 if p3 is None and retry_after_a2 and ban2 is not None:
-                    dist3, pred3 = self._penalized_tree(lam, cur2, used12, None)
-                    p3 = self._extract_path(dist3, pred3, cur2, H, ban_cost)
+                    p3 = self._penalized_tree(lam, cur2, used12, None).path(cur2, H, ban_cost)
                     uturn = True
                 if p3 is None:
                     continue
 
-                arcs3 = G.arcs_between(p3[:-1], p3[1:]) if len(p3) > 1 else np.zeros(0, dtype=np.int64)
+                arcs3 = self.arcs_on(G, p3)
                 full_nodes = np.concatenate([nodes12, p3[1:]]) if len(p3) > 1 else nodes12
                 full_arcs = np.concatenate([arcs12, arcs3])
                 if len(full_arcs) == 0:
@@ -1138,9 +1174,10 @@ def _through_town(builder: _LoopBuilder, route: Route, mid: int) -> list[Route]:
         # stay on the main street unless it has a gap
         on_street = csr_matrix((np.where(street[builder.arc_edges[lam]], 1.0, 20.0) * G.fwd.data, G.fwd.indices,
                                 G.fwd.indptr), shape=(G.n, G.n))
-        builder.dijkstras += 1
-        through = builder._extract_path(*dijkstra(on_street, directed=True, indices=s1, return_predecessors=True),
-                                        s1, s2, ban_cost)
+        for limit in (window, np.inf):  # the street is nearly always inside the window
+            through = builder._tree(on_street, s1, limit).path(s1, s2, ban_cost)
+            if through is not None:
+                break
         if through is None or len(through) < 2:
             continue
         to = builder.time_dist_to(s1, window)[nodes]
@@ -1154,22 +1191,30 @@ def _through_town(builder: _LoopBuilder, route: Route, mid: int) -> list[Route]:
                     best, leave = c, int(i)
             if leave < 0:
                 continue
-            path = builder._extract_path(*builder._penalized_tree(lam, int(nodes[leave]), np.zeros(g.n_edges, bool), None),
-                                         int(nodes[leave]), s1, ban_cost)
+            start = int(nodes[leave])
+            for limit in (window * (1 + 1e-9), np.inf):  # `to` found it inside the window, on time alone
+                path = builder._penalized_tree(lam, start, np.zeros(g.n_edges, bool), None, limit).path(
+                    start, s1, ban_cost)
+                if path is not None:
+                    break
             if path is None:
                 continue
             path = np.concatenate([path, through[1:]])
-            new_arcs = G.arcs_between(path[:-1], path[1:])
+            new_arcs = builder.arcs_on(G, path)
             used = builder.corridor_mask(path, new_arcs)
             used[route.edges[:leave]] = True
-            dist, pred = builder._penalized_tree(lam, s2, used, (s2, int(through[-2])))
             j = np.arange(leave, int(np.searchsorted(cum, cum[leave] + window, side="right")))
-            join = int(j[np.argmin(dist[nodes[j]] - skip * cum[j])])
-            home = builder._extract_path(dist, pred, s2, int(nodes[join]), ban_cost)
+            for limit in (window, 4 * window, np.inf):
+                tree = builder._penalized_tree(lam, s2, used, (s2, int(through[-2])), limit)
+                c = tree[nodes[j]] - skip * cum[j]
+                join = int(j[np.argmin(c)])
+                if np.min(c) <= limit - skip * cum[j[-1]]:  # a node past the limit cannot do better
+                    break
+            home = tree.path(s2, int(nodes[join]), ban_cost)
             if home is None:
                 continue
             all_nodes = np.concatenate([nodes[:leave], path, home[1:], nodes[join + 1:]])
-            home_arcs = G.arcs_between(home[:-1], home[1:]) if len(home) > 1 else np.zeros(0, dtype=np.int64)
+            home_arcs = builder.arcs_on(G, home)
             out.append(g.make_route(all_nodes, np.concatenate([arcs[:leave], new_arcs, home_arcs, arcs[join:]])))
             builder.built += 1
     return out
@@ -1198,7 +1243,8 @@ def _visit_towns(builder: _LoopBuilder, lr: LoopRoute, make, history: HistoryBia
     value = mom.m[towns] ** 2
     if history is not None:
         value = value / (1.0 + float(history.moment_penalty) * np.asarray(history.moment_strength)[towns])
-    min_t, max_t = (float(cfg[k]) * builder.reach.budget_s for k in ("min_time_frac", "max_time_frac"))
+    min_t = float(cfg["min_time_frac"]) * builder.reach.budget_s
+    max_t = longest_loop_s(builder.reach.budget_s, cfg)
     tol = max(float(cfg["compass_tol_deg"]), lr.off_deg or 0.0)
     tries, origin, visited = 0, lr.origin, []
     for mid in towns[np.argsort(-value, kind="stable")]:
@@ -1597,7 +1643,7 @@ def _run_loop_pass(
 
     builder = _LoopBuilder(ctx, reach, cfg, reg_edges, mid_tree, nx5070, ny5070, history=routing_history)
     raw_built: list[tuple[Route, bool, str, tuple]] = []  # (route, uturn, origin, vias_tuple)
-    lim_s = float(cfg["max_time_frac"]) * B
+    lim_s = longest_loop_s(B, cfg)
 
     if mode == "any":
         rt_lo, rt_hi = float(cfg["first_rt_frac"][0]) * B, float(cfg["first_rt_frac"][1]) * B
