@@ -83,6 +83,10 @@ Where `scenic` stores data:
 - `~/.local/share/scenic`, or `$XDG_DATA_HOME/scenic`, when installed as a
   standalone tool via `uv tool` or `pipx`.
 
+To plan drives from Washington, DC to Maine as well, add the eleven areas around
+New York with `scenic region build` (`docs/REGION.md`). It needs a full New York
+build, not the prebuilt download.
+
 ### 3. Open the map
 
 ```sh

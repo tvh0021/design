@@ -244,6 +244,25 @@ def read_osm_features(pbf: Path, min_water_m2: float = 1e4, pond_floor_m2: float
     })
 
 
+def merge_osm_features(parts: list):
+    """Join `read_osm_features` tables of extracts that overlap along their
+    borders, keeping each feature once (a shop counted twice would make a town
+    center look busier). A single table is returned as it is."""
+    import pyarrow as pa
+
+    if len(parts) == 1:
+        return parts[0]
+    t = pa.concat_tables(parts).unify_dictionaries().combine_chunks()
+    seen, keep = set(), np.zeros(t.num_rows, bool)
+    cols = [t.column(c).to_pylist() for c in ("kind", "way_id", "name")]
+    at = [np.round(np.nan_to_num(t.column(c).to_numpy(), nan=999.0), 7).tolist() for c in ("lon", "lat")]
+    for i, row in enumerate(zip(*cols, *at)):
+        if row not in seen:
+            seen.add(row)
+            keep[i] = True
+    return t.filter(pa.array(keep))
+
+
 def propagate_canal_names(rows):
     """Name unnamed canal segments only through touching canal endpoints.
 
@@ -576,8 +595,10 @@ def _label(feature, road, place) -> str:
     return " ".join(parts) or "unnamed"
 
 
-def detect(graph_dir: Path, out_dir: Path, rasters_dir: Path, cfg: dict, log=print) -> tuple:
+def detect(graph_dir: Path, out_dir: Path, rasters_dir: Path, cfg: dict, log=print,
+           boundary: Path | None = None) -> tuple:
     """Moments for every edge of edges.parquet (see module docstring).
+    `boundary` is the mask outside which moments are dropped.
     Returns (pyarrow table for moments.parquet, info dict)."""
     import pyarrow as pa
     import pyarrow.parquet as pq
@@ -618,7 +639,7 @@ def detect(graph_dir: Path, out_dir: Path, rasters_dir: Path, cfg: dict, log=pri
     del e_first, e_last
     from .boundary import edges_in_state, filter_moments, load_boundary
 
-    state = load_boundary()
+    state = load_boundary(boundary)
     edge_inside = edges_in_state(u, v, node_x, node_y, state)
     keep = ok_edge[se_all]
     sx, sy, se = sx_all[keep], sy_all[keep], se_all[keep]

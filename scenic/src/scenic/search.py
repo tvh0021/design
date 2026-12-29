@@ -437,21 +437,39 @@ def _to5070(lon, lat):
     return np.asarray(x), np.asarray(y)
 
 
-def _densify(x, y, step: float):
-    """Points every <= step along the polyline, with distance along it."""
+def _densify(x, y, step: float, free: np.ndarray | None = None):
+    """Points every <= step along the polyline, with distance along it
+    (segments marked in `free` add none)."""
     seg = np.hypot(np.diff(x), np.diff(y))
     k = np.maximum(1, np.ceil(seg / step).astype(np.int64))
     i = np.repeat(np.arange(len(seg)), k)
     f = np.concatenate([np.arange(kk) / kk for kk in k]) if len(k) else np.zeros(0)
     px = np.concatenate([x[i] + f * (x[i + 1] - x[i]), x[-1:]])
     py = np.concatenate([y[i] + f * (y[i + 1] - y[i]), y[-1:]])
+    if free is not None:
+        seg = np.where(free, 0.0, seg)
     cum = np.concatenate([[0.0], np.cumsum(seg)])
     s = np.concatenate([cum[i] + f * seg[i], cum[-1:]])
     return px, py, s
 
 
-def has_spur(route: Route, radius_m: float = 150.0, min_distance_m: float = 1500.0) -> bool:
+def ramp_segments(g: RoadGraph, route: Route) -> np.ndarray | None:
+    """Which segments of the route's geometry are interchange ramps."""
+    if g.edges_table is None or "highway" not in g.edges_table.column_names:
+        return None
+    ramp = np.array([str(h).endswith("_link") for h in
+                     g.edges_table.column("highway").take(route.edges).to_pylist()], dtype=bool)
+    if g.geom_off is None:
+        return ramp
+    return np.repeat(ramp, g.geom_off[route.edges + 1] - g.geom_off[route.edges] - 1)
+
+
+def has_spur(route: Route, radius_m: float = 150.0, min_distance_m: float = 1500.0,
+             ramps: np.ndarray | None = None) -> bool:
     """Repeated topology or a long return to within radius_m of the path.
+
+    Segments marked in `ramps` (see ramp_segments) do not count towards
+    min_distance_m: one large interchange can curl back on itself for 2 km.
 
     Index short segment midpoints, then measure actual segment distances.
     Sampling only points would miss parallel carriageways near the radius.
@@ -466,7 +484,7 @@ def has_spur(route: Route, radius_m: float = 150.0, min_distance_m: float = 1500
     if len(geo) < 2:
         return False
     x, y = _to5070(geo[:, 0], geo[:, 1])
-    px, py, along = _densify(x, y, radius_m / 2)
+    px, py, along = _densify(x, y, radius_m / 2, ramps)
     if along[-1] <= min_distance_m:
         return False
     points = np.column_stack([px, py])
@@ -491,12 +509,23 @@ def has_spur(route: Route, radius_m: float = 150.0, min_distance_m: float = 1500
     # closest points; on the constraint boundary both positions move the
     # same distance along their respective segments.
     closest = shapely.get_coordinates(shapely.shortest_line(lines[i], lines[j])).reshape(-1, 2, 2)
-    si = along[i] + np.linalg.norm(closest[:, 0] - points[i], axis=1)
-    sj = along[j] + np.linalg.norm(closest[:, 1] - points[j], axis=1)
+    li, lj = along[i + 1] - along[i], along[j + 1] - along[j]
+    si = along[i] + (li > 0) * np.linalg.norm(closest[:, 0] - points[i], axis=1)
+    sj = along[j] + (lj > 0) * np.linalg.norm(closest[:, 1] - points[j], axis=1)
     if np.any(sj - si > min_distance_m):
         return True
-    li, lj = along[i + 1] - along[i], along[j + 1] - along[j]
     gap = min_distance_m - (along[j] - along[i])
+    one = (li > 0) != (lj > 0)
+    if one.any():
+        # Next to a ramp only the other segment adds distance: compare the ramp
+        # with the part of that segment that lies beyond the required separation.
+        a, b, la, lb, over = i[one], j[one], li[one], lj[one], gap[one]
+        end = np.where(la > 0, np.clip(-over, 0, la) / np.maximum(la, 1e-30), 1.0)[:, None]
+        begin = np.where(lb > 0, np.clip(over, 0, lb) / np.maximum(lb, 1e-30), 0.0)[:, None]
+        part_a = np.stack([points[a], points[a] + end * (points[a + 1] - points[a])], axis=1)
+        part_b = np.stack([points[b] + begin * (points[b + 1] - points[b]), points[b + 1]], axis=1)
+        if np.any(shapely.distance(shapely.linestrings(part_a), shapely.linestrings(part_b)) < radius_m):
+            return True
     lo, hi = np.maximum(0, -gap), np.minimum(li, lj - gap)
     valid = (hi > lo) & (li > 0) & (lj > 0)
     if not valid.any():
@@ -860,7 +889,8 @@ def choose_picks(
 
 
 class _Kept:
-    def __init__(self, cap_s: float, cfg: dict):
+    def __init__(self, cap_s: float, cfg: dict, g: RoadGraph | None = None):
+        self.g = g
         self.cap_s = cap_s
         self.cfg = cfg
         self.spur_rejections = 0
@@ -875,7 +905,8 @@ class _Kept:
             return False
         self._seen.add(k)
         if origin != "fastest" and has_spur(route, self.cfg.get("spur_radius_m", 150.0),
-                                           self.cfg.get("spur_min_distance_m", 1500.0)):
+                                           self.cfg.get("spur_min_distance_m", 1500.0),
+                                           ramp_segments(self.g, route) if self.g is not None else None):
             self.spur_rejections += 1
             return False
         self.routes.append(ScenicRoute(route=route, origin=origin, vias=tuple(vias)))
@@ -1040,7 +1071,7 @@ def search(
     fast = g.make_route(nodes[p], T.arcs_between(p[:-1], p[1:]), cost=t0)
     tt = g.time_s[fast.edges]
     s_fast = float(np.sum(tt * S[fast.edges]) / tt.sum())
-    kept = _Kept(min(cap * fast.time_s, max_s), cfg)
+    kept = _Kept(min(cap * fast.time_s, max_s), cfg, g)
     kept.add(fast, "fastest")
 
     # 2. lambda sweep (retain only via_lambda for step 4)

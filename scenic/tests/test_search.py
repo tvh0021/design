@@ -311,6 +311,34 @@ def test_short_cloverleaf_loop_is_kept():
     assert kept.add(route, 'via 0 (fastest legs)')
 
 
+@pytest.mark.parametrize('highway, kept', [('motorway_link', True), ('primary', False)])
+def test_a_large_interchange_may_curl_back_on_itself(highway, kept):
+    import pyarrow as pa
+    from scenic.search import _Kept
+
+    # 2 km round, ending about 80 m from where it began
+    g = RoadGraph([-77, -77, -76.994, -76.994, -76.999], [43, 43.0055, 43.0055, 43, 43],
+                  [0, 1, 2, 3], [1, 2, 3, 4], [True] * 4, [10] * 4, [500] * 4,
+                  edges_table=pa.table({'highway': [highway] * 4}))
+    assert _Kept(100, CFG, g).add(g.route(0, 4), 'lambda 1') is kept
+
+
+@pytest.mark.parametrize('beyond, expected', [(50, True), (5, False)])
+def test_a_return_beside_a_ramp_counts_the_other_road_only(beyond, expected):
+    from pyproj import Transformer
+    from scenic.route import Route
+    from scenic.search import has_spur
+
+    # A 180 m ramp, 1490 m of road back to its start, then `beyond` m more of it.
+    x0, y0 = _to5070([-77], [43])
+    xy = np.array([[0, 0], [180, 0], [180, 660], [0, 660], [0, 10], [-beyond, 10]])
+    lon, lat = Transformer.from_crs(5070, 4326, always_xy=True).transform(xy[:, 0] + x0[0], xy[:, 1] + y0[0])
+    ramps = np.array([True, False, False, False, False])
+    for way, r in ((1, ramps), (-1, ramps[::-1])):
+        route = Route(np.arange(6), np.arange(5), np.zeros(5, bool), 60, 1700, 60, list(zip(lon, lat))[::way])
+        assert has_spur(route, ramps=r) is expected
+
+
 @pytest.mark.parametrize('origin', ['lambda 1', 'alt lambda 1 #1', 'via 0 (lambda 1)'])
 def test_all_candidate_sources_are_filtered_but_fastest_is_exempt(origin):
     from scenic.search import _Kept, _build_via

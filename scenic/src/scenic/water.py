@@ -101,6 +101,20 @@ def is_signal_node(tags: dict) -> bool:
     return False
 
 
+def merge_water(parts: list[dict]) -> dict:
+    """Join `read_water` results of extracts that overlap along their borders,
+    keeping each geometry once. A single result is returned as it is."""
+    if len(parts) == 1:
+        return parts[0]
+    out = {"area": list(dict.fromkeys(w for p in parts for w in p["area"])),
+           "coast": list(dict.fromkeys(w for p in parts for w in p["coast"])),
+           "bad": sum(p["bad"] for p in parts)}
+    lines = dict.fromkeys((w, int(c)) for p in parts for w, c in zip(p["line"], p["line_code"]))
+    out["line"] = [w for w, _ in lines]
+    out["line_code"] = np.asarray([c for _, c in lines], np.uint8)
+    return out
+
+
 def read_signal_nodes(pbf: Path) -> np.ndarray:
     """(n, 2) lon/lat of signal and qualifying stop nodes."""
     import osmium

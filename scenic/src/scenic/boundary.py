@@ -27,6 +27,11 @@ TOLERANCE_M = 200.0
 # stop there is fine, but a stop across the border is not.
 STATES = {"36": "New York", "42": "Pennsylvania", "34": "New Jersey", "09": "Connecticut",
           "25": "Massachusetts", "50": "Vermont"}
+# The 12-area map (scenic.region): the same rule for all of its states.
+NORTHEAST = {**STATES, "11": "District of Columbia", "10": "Delaware", "24": "Maryland", "44": "Rhode Island",
+             "33": "New Hampshire", "23": "Maine"}
+# Projected area each mask must have, m2.
+MASK_AREA_M2 = {tuple(sorted(STATES)): (3.0e11, 4.5e11), tuple(sorted(NORTHEAST)): (4.5e11, 5.8e11)}
 
 
 def boundary_path():
@@ -48,29 +53,18 @@ def census_states(archive: Path):
                     for r in reader.iterShapeRecords()]
 
 
-def fetch_boundary():
-    dest = boundary_path()
+def fetch_boundary(dest: Path | None = None, states: dict = STATES, name: str = "New York and neighbouring states"):
+    dest = dest or boundary_path()
     if dest.exists():
         load_boundary(dest)
         return dest
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    archive = dest.parent / SOURCE.rsplit("/", 1)[-1]
-    if not archive.exists():
-        part = archive.with_suffix(".zip.part")
-        try:
-            # Default User-Agent only; no account, identity, or authentication.
-            with urllib.request.urlopen(SOURCE, timeout=120) as response:
-                part.write_bytes(response.read())
-            part.replace(archive)
-        except Exception as exc:
-            part.unlink(missing_ok=True)
-            raise RuntimeError(f"Boundary download failed: {SOURCE}: {exc}") from exc
-    matches = {props["STATEFP"]: g for props, g in census_states(archive) if props["STATEFP"] in STATES}
-    if set(matches) != set(STATES) or not all(g.is_valid for g in matches.values()):
-        raise ValueError("Census archive lacks a valid geometry for one of " + ", ".join(STATES.values()))
+    archive = fetch_archive(dest.parent)
+    matches = {props["STATEFP"]: g for props, g in census_states(archive) if props["STATEFP"] in states}
+    if set(matches) != set(states) or not all(g.is_valid for g in matches.values()):
+        raise ValueError("Census archive lacks a valid geometry for one of " + ", ".join(states.values()))
     geometry = unary_union(list(matches.values()))
     feature = {"type": "Feature", "properties": {
-        "STATEFP": sorted(STATES), "NAME": "New York and neighbouring states", "source": SOURCE,
+        "STATEFP": sorted(states), "NAME": name, "source": SOURCE,
         "license": "Public domain, U.S. Census Bureau",
         "source_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
     }, "geometry": mapping(geometry)}
@@ -81,20 +75,37 @@ def fetch_boundary():
     return dest
 
 
+def fetch_archive(folder: Path) -> Path:
+    """The Census state archive in `folder`, downloaded if it is not there."""
+    folder.mkdir(parents=True, exist_ok=True)
+    archive = folder / SOURCE.rsplit("/", 1)[-1]
+    if not archive.exists():
+        part = archive.with_suffix(".zip.part")
+        try:
+            # Default User-Agent only; no account, identity, or authentication.
+            with urllib.request.urlopen(SOURCE, timeout=120) as response:
+                part.write_bytes(response.read())
+            part.replace(archive)
+        except Exception as exc:
+            part.unlink(missing_ok=True)
+            raise RuntimeError(f"Boundary download failed: {SOURCE}: {exc}") from exc
+    return archive
+
+
 def load_boundary(path: Path | None = None):
     path = path or boundary_path()
     if not path.exists():
         raise FileNotFoundError(f"Missing state boundary: {path}. Run python -m scenic.boundary")
     feature = json.loads(path.read_text())
     geometry = shape(feature["geometry"])
-    if (feature["properties"].get("STATEFP") != sorted(STATES)
-            or geometry.geom_type not in {"Polygon", "MultiPolygon"}
+    area = MASK_AREA_M2.get(tuple(feature["properties"].get("STATEFP") or ()))
+    if (area is None or geometry.geom_type not in {"Polygon", "MultiPolygon"}
             or geometry.is_empty or not geometry.is_valid):
         raise ValueError(f"Invalid state boundary: {path}")
     tr = Transformer.from_crs("EPSG:4326", "EPSG:5070", always_xy=True)
     projected = transform(tr.transform, geometry)
     # Reject accidentally clipped relations or unrelated geometry.
-    if not 3.0e11 < projected.area < 4.5e11:
+    if not area[0] < projected.area < area[1]:
         raise ValueError(f"Incomplete state boundary: {path}")
     return projected
 
@@ -151,7 +162,7 @@ def filter_moments(table, info, log=print, polygon=None, edge_inside=None):
     info["by_type"] = {t: table["type"].to_pylist().count(t) for t in info["by_type"]}
     log(f"state boundary: removed {removed.num_rows} moments")
     for label in removed["label"].to_pylist():
-        log(f"  outside New York: {label}")
+        log(f"  outside the map: {label}")
     return table, info
 
 

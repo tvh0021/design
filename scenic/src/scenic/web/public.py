@@ -54,13 +54,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
 
-from .server import DEFAULT_PORT, HOST, MAX_QUERY, NY_BBOX, ApiError, App, Geocoder
+from .server import DEFAULT_PORT, HOST, MAX_QUERY, NEW_YORK, ApiError, App, Geocoder, load_region
 
 DEFAULT_ORIGIN = "https://tvh0021.github.io"
 SEARCH_PATHS = ("/api/route", "/api/loop", "/api/waypoints")  # heavy: queued, rate limited as searches
 LIGHT_PATHS = ("/api/geocode", "/api/loop/features")
 PATHS = {"/api/health": "GET", **{p: "POST" for p in SEARCH_PATHS + LIGHT_PATHS}}
-HEALTH_KEYS = ("bbox", "max_snap_m", "edges", "moments", "s_breaks", "budgets", "loop")
+HEALTH_KEYS = ("region", "bbox", "max_snap_m", "edges", "moments", "s_breaks", "budgets", "loop")
 EARTH_RADIUS_KM = 6371.0088
 
 
@@ -247,7 +247,7 @@ def worker_app(graph_dir, score_dir, runtime_dir, max_loop_minutes: int,
 
     cap = min(int(loop_config()["max_minutes"]), int(max_loop_minutes))
     app = App(loader=context_loader(graph_dir, score_dir, runtime_dir), loop_cfg={"max_minutes": cap},
-              search_budget_s=search_budget_s)
+              search_budget_s=search_budget_s, region=load_region(graph_dir))
     app.load()
     return app
 
@@ -397,8 +397,9 @@ class PublicApp:
     raises and never lets a worker or exception text through."""
 
     def __init__(self, cfg: PublicConfig, worker, geocoder=None, clock: Callable[[], float] = time.monotonic,
-                 log: Callable[[str], None] | None = None, salt: bytes | None = None):
+                 log: Callable[[str], None] | None = None, salt: bytes | None = None, region: dict = NEW_YORK):
         self.cfg, self.worker, self.geocoder, self.clock = cfg, worker, geocoder, clock
+        self.region = region  # see server.load_region
         # one write per entry: print() sends the text and the newline separately, and two threads could share a line
         self.log = log or (lambda line: (sys.stderr.write(line + "\n"), sys.stderr.flush()))
         self.status = "loading"
@@ -584,14 +585,14 @@ class PublicApp:
         key. Cheap checks happen here so a bad request never takes a search slot."""
         cfg = self.cfg
         if path == "/api/route":
-            a, b = App._point(body, "from"), App._point(body, "to")
+            a, b = App._point(body, "from", self.region), App._point(body, "to", self.region)
             if cfg.max_route_km is not None and _km(a, b) > cfg.max_route_km:
                 raise ApiError(422, f"The live router plans drives up to {round(cfg.max_route_km)} km in a straight "
                                     "line. Move A and B closer together.", code="too_far",
                                limit_km=round(cfg.max_route_km), km=round(_km(a, b)))
             req = {"from": list(a), "to": list(b)}
         elif path in ("/api/loop", "/api/loop/features"):
-            start = App._point(body, "start")
+            start = App._point(body, "start", self.region)
             lo, hi = int(self.health_static["loop"]["min_minutes"]), int(self.health_static["loop"]["max_minutes"])
             m = body.get("minutes")
             if isinstance(m, bool) or not isinstance(m, (int, float)) or not math.isfinite(m) or not lo <= m <= hi:
@@ -604,7 +605,7 @@ class PublicApp:
                         raise ApiError(400, f"'{k}' must be a short string.")
                     req[k] = v
             if body.get("anchor") is not None:
-                req["anchor"] = list(App._point(body, "anchor"))
+                req["anchor"] = list(App._point(body, "anchor", self.region))
             if path == "/api/loop/features":
                 lim = body.get("limit", 8)
                 if isinstance(lim, bool) or not isinstance(lim, int) or not 1 <= lim <= 30:
@@ -792,7 +793,8 @@ class PublicServer(ThreadingHTTPServer):
         print(f"connection error {sys.exc_info()[0].__name__}", file=sys.stderr, flush=True)
 
 
-def make_geocoder(cfg: PublicConfig, app_ref: list, places: Path | None, cache_dir: Path | None = None):
+def make_geocoder(cfg: PublicConfig, app_ref: list, places: Path | None, cache_dir: Path | None = None,
+                  region: dict = NEW_YORK):
     if cfg.geocoder == "local":
         from ..places import PlaceIndex
 
@@ -802,9 +804,9 @@ def make_geocoder(cfg: PublicConfig, app_ref: list, places: Path | None, cache_d
 
         def fetch(q):
             app_ref[0].count_geocode_fetch()
-            return _nominatim_fetch(q)
+            return _nominatim_fetch(q, region["bbox"])
 
-        return CachedOnlyGeocoder(cache_dir, fetch=fetch)
+        return CachedOnlyGeocoder(cache_dir, fetch=fetch, region=region)
     return None
 
 
@@ -833,14 +835,15 @@ def serve_public(port: int = DEFAULT_PORT, graph_dir: Path | None = None, score_
         return 1
     ref: list = [None]
     try:
-        geocoder = make_geocoder(cfg, ref, places)
+        region = load_region(graph_dir)
+        geocoder = make_geocoder(cfg, ref, places, region=region)
     except (OSError, ValueError) as exc:
         print(f"scenic serve: cannot load the places file ({type(exc).__name__}). "
               "See docs/PI.md, or use --geocoder off.", file=sys.stderr)
         return 1
     worker = Worker(args=(graph_dir, score_dir, runtime_dir, cfg.max_loop_minutes, cfg.search_budget_s),
                     start_timeout_s=cfg.worker_start_timeout_s)
-    app = ref[0] = PublicApp(cfg, worker, geocoder)
+    app = ref[0] = PublicApp(cfg, worker, geocoder, region=region)
     httpd = PublicServer(app, port)
     app.start_loading()
     app.start_idle_checks()
