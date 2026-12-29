@@ -13,11 +13,11 @@ from pathlib import Path
 
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from . import data_dir
 from .graph import EARTH_RADIUS_M, edges_fingerprint, haversine_m, read_edge_delays
+from .trees import dijkstra, side_by_side
 
 MIN_COST = 1e-6  # csgraph needs strictly positive weights on stored entries
 
@@ -26,7 +26,20 @@ def road_name(label: str | None) -> str:
     """A road's name for people: OSM joins the numbers of a shared road with
     semicolons ("US 20;NY 5"); this gives "US 20 and NY 5"."""
     parts = list(dict.fromkeys(x.strip() for x in (label or "").split(";") if x.strip()))
-    return parts[0] if len(parts) == 1 else f"{', '.join(parts[:-1])} and {parts[-1]}" if parts else ""
+    return join_words(parts)
+
+
+def join_words(words: list[str]) -> str:
+    """"a", "a and b", "a, b and c"."""
+    return f"{', '.join(words[:-1])} and {words[-1]}" if len(words) > 1 else "".join(words)
+
+
+def spans(start: np.ndarray, count: np.ndarray) -> np.ndarray:
+    """The integers start[k] ... start[k] + count[k] - 1 for every k, in one array."""
+    end = np.cumsum(count)
+    out = np.arange(end[-1] if len(end) else 0, dtype=np.int32)
+    out += np.repeat((start - (end - count)).astype(np.int32), count)
+    return out
 
 
 def load_delay_time(path: Path, edges) -> np.ndarray:
@@ -45,6 +58,13 @@ class Route:
     length_m: float
     cost: float
     geometry: list[tuple[float, float]] = field(default_factory=list)  # (lon, lat)
+
+    def __getattr__(self, name: str):
+        if name != "geometry" or "points" not in vars(self):
+            raise AttributeError(name)
+        # most routes of a search are never drawn: list the points of `make_route` when first asked for
+        self.geometry = list(zip(*(v.tolist() for v in self.points)))
+        return self.geometry
 
     @property
     def minutes(self) -> float:
@@ -77,6 +97,8 @@ _CLASS_WORDS = {
 class RoadGraph:
     """Directed road graph: every edge gives an arc u -> v, and two-way edges
     also v -> u. Parallel arcs between the same pair keep the cheapest."""
+
+    _twins = None  # see twin_arcs
 
     def __init__(self, node_lon, node_lat, u, v, oneway, time_s, length_m,
                  lcc=None, geom_off=None, geom_lon=None, geom_lat=None, edges_table=None):
@@ -203,12 +225,25 @@ class RoadGraph:
             self._cache = out
         return out
 
+    def twin_arcs(self) -> np.ndarray:
+        """Cached list of the few arcs that have a faster one between the same two nodes."""
+        _, fastest, _ = self._matrix(self.time_s)
+        if self._twins is None or self._twins[0] is not fastest:
+            slower = np.ones(len(self.arc_edge), bool)
+            slower[fastest] = False
+            self._twins = (fastest, np.flatnonzero(slower))
+        return self._twins[1]
+
     def rev_time_matrix(self) -> csr_matrix:
         """Cached transpose CSR of the travel-time matrix."""
         m, _, _ = self._matrix(self.time_s)
         if self._rev_cache is None or self._rev_cache[0] is not m:
             self._rev_cache = (m, m.T.tocsr())
         return self._rev_cache[1]
+
+    def times(self, a: int, b: int, limit: float) -> list[np.ndarray]:
+        """Travel time from node `a` to every node, and from every node to `b`; infinite past `limit`."""
+        return side_by_side(dijkstra, (self._matrix(self.time_s)[0], self.rev_time_matrix()), (a, b), (limit, limit))
 
     def route(self, src: int, dst: int, edge_cost: np.ndarray | None = None) -> Route | None:
         """Cheapest path from node `src` to node `dst` under `edge_cost`
@@ -219,7 +254,7 @@ class RoadGraph:
         if np.any(cost < 0) or not np.all(np.isfinite(cost)):
             raise ValueError("edge_cost must be finite and non-negative")
         m, sel, indptr = self._matrix(cost)
-        dist, pred = dijkstra(m, directed=True, indices=src, return_predecessors=True)
+        dist, pred = dijkstra(m, src, paths=True, ends=[dst])
         if not np.isfinite(dist[dst]):
             return None
         path = [dst]
@@ -233,15 +268,7 @@ class RoadGraph:
             a, b = path[k], path[k + 1]
             lo, hi = indptr[a], indptr[a + 1]
             arcs[k] = sel[lo + np.searchsorted(heads[lo:hi], b)]
-        edges = self.arc_edge[arcs]
-        rev = self.arc_rev[arcs]
-        return Route(
-            nodes=path, edges=edges, reversed=rev,
-            time_s=float(self.time_s[edges].sum()),
-            length_m=float(self.length_m[edges].sum()),
-            cost=float(dist[dst]),
-            geometry=self._geometry(path, edges, rev),
-        )
+        return self.make_route(path, arcs, float(dist[dst]))
 
     def fastest(self, a_latlon: tuple[float, float], b_latlon: tuple[float, float],
                 edge_cost: np.ndarray | None = None) -> tuple[Route | None, dict]:
@@ -260,24 +287,34 @@ class RoadGraph:
             raise ValueError("need one arc per consecutive node pair")
         edges = self.arc_edge[arcs]
         rev = self.arc_rev[arcs]
-        return Route(nodes=path, edges=edges, reversed=rev,
-                     time_s=float(self.time_s[edges].sum()), length_m=float(self.length_m[edges].sum()),
-                     cost=float(cost), geometry=self._geometry(path, edges, rev))
+        route = Route(nodes=path, edges=edges, reversed=rev,
+                      time_s=float(self.time_s[edges].sum()), length_m=float(self.length_m[edges].sum()),
+                      cost=float(cost))
+        del route.geometry
+        route.points = self._points(path, edges, rev)
+        return route
 
     # ---- output ------------------------------------------------------------
 
+    def route_of(self, start: int, arcs: np.ndarray, cost: float = float("nan")) -> Route:
+        """The route from node `start` along `arcs`."""
+        arcs = np.asarray(arcs, dtype=np.int64)
+        return self.make_route(np.append(start, self.arc_head[arcs]), arcs, cost)
+
     def _geometry(self, path, edges, rev) -> list[tuple[float, float]]:
+        return list(zip(*(v.tolist() for v in self._points(path, edges, rev))))
+
+    def _points(self, path, edges, rev) -> tuple[np.ndarray, np.ndarray]:
+        """Longitudes and latitudes along the route."""
         if self.geom_off is None:
-            return [(float(self.node_lon[n]), float(self.node_lat[n])) for n in path]
-        pts: list[tuple[float, float]] = []
-        for e, r in zip(edges, rev):
-            lo, hi = self.geom_off[e], self.geom_off[e + 1]
-            xs, ys = self.geom_lon[lo:hi], self.geom_lat[lo:hi]
-            if r:
-                xs, ys = xs[::-1], ys[::-1]
-            seg = list(zip(xs.tolist(), ys.tolist()))
-            pts.extend(seg[1:] if pts else seg)
-        return pts
+            return self.node_lon[path], self.node_lat[path]
+        rev, first = np.asarray(rev, dtype=bool), self.geom_off[edges]
+        count = self.geom_off[np.add(edges, 1)] - first
+        start, step = np.where(rev, first + count - 1, first), np.where(rev, -1, 1)
+        start[1:] += step[1:]  # edges share the point where they meet
+        count[1:] -= 1
+        at = np.repeat(start, count) + np.repeat(step, count) * spans(np.zeros(len(count), int), count)
+        return self.geom_lon[at], self.geom_lat[at]
 
     def road_summary(self, route: Route, top: int = 8) -> list[tuple[str, float]]:
         """Roads the route uses most, by km (label = ref, else name, else class)."""

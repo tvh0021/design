@@ -259,6 +259,7 @@ town_half_m = 300.0           # main street = the same road this far either way
 # A-to-B search (docs/PLAN.md section 2, docs/SCORE_V02.md section 4). Not a
 # score input; read by `scenic route` and the validate_routes stage.
 budgets = [1.15, 1.30, 1.50]  # ETA ratio vs our own fastest route; the last is the hard cap
+max_minutes = 360         # no drive or loop is longer than this; if even the fastest route is, there is no search
 lambdas = [0.5, 1.0, 2.0, 3.0, 5.0, 8.0, 12.0, 20.0]  # cost = t * (1 + lambda * (1 - S))
 alt_lambdas = [1.0, 3.0, 8.0]  # alternatives: edges of routes already kept cost more ...
 alt_rounds = 2

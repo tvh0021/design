@@ -24,13 +24,21 @@ class Paths:
     rasters: str
     out: str
     config: str
+    extracts: tuple[str, ...] = ()  # OSM extracts to read; default: the New York one in raw/
+    boundary: str = ""              # moment mask; default: boundary.boundary_path()
 
     def p(self, kind: str, name: str) -> Path:
         return Path(getattr(self, kind)) / name
 
     @property
-    def pbf(self) -> Path:
-        return Path(self.raw) / "new-york-latest.osm.pbf"
+    def pbfs(self) -> list[Path]:
+        return [Path(p) for p in self.extracts] or [Path(self.raw) / "new-york-latest.osm.pbf"]
+
+    @property
+    def mask(self) -> Path:
+        from .boundary import boundary_path
+
+        return Path(self.boundary) if self.boundary else boundary_path()
 
 
 class TrackedConfig(dict):
@@ -135,13 +143,13 @@ def st_water(paths: Paths) -> dict:
     from scipy import ndimage
 
     from .rasters import class_mask, disk_footprint, read_tif, water_size, write_tif
-    from .water import project_wkb, read_water
+    from .water import merge_water, project_wkb, read_water
 
     cfg = _cfg(paths)
     wc = cfg["water"]
     g = _grid(paths)
     t0 = time.monotonic()
-    raw = read_water(paths.pbf, tuple(wc["exclude_water"]))
+    raw = merge_water([read_water(p, tuple(wc["exclude_water"])) for p in paths.pbfs])
     t1 = time.monotonic()
     areas = project_wkb(raw["area"])
     area = rasterize(((a, 1) for a in areas if a is not None and not a.is_empty), out_shape=g.shape,
@@ -228,7 +236,9 @@ def st_land90(paths: Paths) -> dict:
 def st_controls(paths: Paths) -> dict:
     from .water import read_signal_nodes
 
-    pts = read_signal_nodes(paths.pbf)
+    pts = np.concatenate([read_signal_nodes(p) for p in paths.pbfs])
+    if len(paths.pbfs) > 1:  # extracts overlap along their borders
+        pts = np.unique(pts, axis=0)
     out = paths.p("out", "signal_nodes.npy")
     out.parent.mkdir(parents=True, exist_ok=True)
     np.save(out, pts)
@@ -380,11 +390,11 @@ def st_osm_features(paths: Paths) -> dict:
 
     import pyarrow.parquet as pq
 
-    from .moments import read_osm_features
+    from .moments import merge_osm_features, read_osm_features
 
     mc = _cfg(paths)["moments"]
-    t = read_osm_features(paths.pbf, mc["osm_water_min_m2"], mc["pond_floor_m2"],
-                          named_min_m2=mc["water_named_min_m2"])
+    t = merge_osm_features([read_osm_features(p, mc["osm_water_min_m2"], mc["pond_floor_m2"],
+                                              named_min_m2=mc["water_named_min_m2"]) for p in paths.pbfs])
     out = paths.p("out", "osm_features.parquet")
     out.parent.mkdir(parents=True, exist_ok=True)
     pq.write_table(t, out, compression="zstd")
@@ -396,7 +406,8 @@ def st_moments(paths: Paths) -> dict:
 
     from .moments import detect
 
-    tbl, info = detect(Path(paths.graph), Path(paths.out), Path(paths.rasters), _cfg(paths), log=_log)
+    tbl, info = detect(Path(paths.graph), Path(paths.out), Path(paths.rasters), _cfg(paths), log=_log,
+                       boundary=paths.mask)
     pq.write_table(tbl, paths.p("out", "moments.parquet"), compression="zstd")
     return info
 
@@ -449,8 +460,6 @@ class Stage:
 def stages(paths: Paths) -> list[Stage]:
     R = lambda n: paths.p("rasters", n)  # noqa: E731
     O = lambda n: paths.p("out", n)  # noqa: E731
-    from .boundary import boundary_path
-
     cfgd = Path(paths.config).parent
     edges = paths.p("graph", "edges.parquet")
     nlcd_in = sorted(Path(paths.raw, "nlcd").glob("Annual_NLCD_LndCov_*_CU_*.tif"))[-1:]
@@ -464,7 +473,7 @@ def stages(paths: Paths) -> list[Stage]:
         Stage("dem", st_dem, [R("grid.json"), *dem_tiles(paths)], [R("dem30.tif"), R("dem90.tif")],
               ("rasters",), ("grid",)),
         Stage("nlcd", st_nlcd, [R("grid.json"), *nlcd_in], [R("nlcd30.tif")], ("rasters",)),
-        Stage("water", st_water, [R("grid.json"), R("nlcd30.tif"), paths.pbf], water, ("rasters", "water"),
+        Stage("water", st_water, [R("grid.json"), R("nlcd30.tif"), *paths.pbfs], water, ("rasters", "water"),
               ("water", "groups")),
         Stage("water90", st_water90, [R("grid.json"), R("water_area.tif"), R("dem30.tif")], water90, ("rasters",),
               ("grid", "water", "views")),
@@ -472,7 +481,7 @@ def stages(paths: Paths) -> list[Stage]:
               ("grid", "hills", "views")),
         Stage("land90", st_land90, [R("grid.json"), R("nlcd30.tif")], land90, ("rasters",),
               ("grid", "landcover", "groups", "views", "penalty")),
-        Stage("controls", st_controls, [paths.pbf], [O("signal_nodes.npy")], ("water",)),
+        Stage("controls", st_controls, paths.pbfs, [O("signal_nodes.npy")], ("water",)),
         Stage("edges", st_edges, [edges, R("grid.json"), R("dem30.tif"), R("dem90.tif"), R("nlcd30.tif"), *water,
                                   *water90, *terrain90, *land90, O("signal_nodes.npy")],
               [O("edge_signals.parquet"), O("samples.npz")], ("score", "rasters", "graph"),
@@ -481,12 +490,12 @@ def stages(paths: Paths) -> list[Stage]:
               ("combine", "penalty", "smoothing", "curves")),
         Stage("outputs", st_outputs, [O("scores.parquet"), O("samples.npz"), edges], [O("heatmap.png"), O("summary.md")],
               ("report", "score", "graph"), ("output",)),
-        Stage("osm_features", st_osm_features, [paths.pbf], [O("osm_features.parquet")], ("moments", "towns", "water"),
+        Stage("osm_features", st_osm_features, paths.pbfs, [O("osm_features.parquet")], ("moments", "towns", "water"),
               ("moments",)),
         Stage("moments", st_moments,
               [edges, O("edge_signals.parquet"), O("samples.npz"), O("osm_features.parquet"), R("grid.json"),
                R("dem30.tif"), R("dem90.tif"), R("open90.tif"), R("min3k90.tif"), *water, R("bigwater_idx90.tif"),
-               R("wfrac90.tif"), R("nlcd30.tif"), boundary_path()],
+               R("wfrac90.tif"), R("nlcd30.tif"), paths.mask],
               [O("moments.parquet")], ("moments", "towns", "score", "rasters", "graph", "water", "boundary"),
               ("moments", "grid", "water")),
         Stage("validate", st_validate,
@@ -621,15 +630,20 @@ def _child(name: str, paths_d: dict) -> tuple[dict, float, float, list[str]]:
 
 
 def run(graph_dir: Path | None = None, out_dir: Path | None = None, force=None,
-        raw_dir: Path | None = None, rasters_dir: Path | None = None, config: Path | None = None) -> dict:
+        raw_dir: Path | None = None, rasters_dir: Path | None = None, config: Path | None = None,
+        extracts=(), boundary: Path | None = None, skip=()) -> dict:
     """Run every stage that is stale (or forced), then write score_report.json.
-    `force`: None = nothing forced, [] = all stages, else stage names."""
+    `force`: None = nothing forced, [] = all stages, else stage names.
+    `extracts`, `boundary` and `skip` are for areas other than New York (see
+    scenic.region): the OSM files to read, the moment mask and the stages to
+    leave out."""
     from .score import CONFIG_DIR, load_config
 
     d = data_dir()
     paths = Paths(graph=str(graph_dir or d / "graph"), raw=str(raw_dir or d / "raw"),
                   rasters=str(rasters_dir or d / "rasters"), out=str(out_dir or d / "score"),
-                  config=str(config or CONFIG_DIR / "score.toml"))
+                  config=str(config or CONFIG_DIR / "score.toml"),
+                  extracts=tuple(str(p) for p in extracts), boundary=str(boundary or ""))
     Path(paths.out).mkdir(parents=True, exist_ok=True)
     report_path = paths.p("out", "score_report.json")
     prev = json.loads(report_path.read_text()) if report_path.exists() else {}
@@ -640,6 +654,8 @@ def run(graph_dir: Path | None = None, out_dir: Path | None = None, force=None,
     hashes = FileHashes(paths.p("rasters", ".file_hashes.json"))
     t_all = time.monotonic()
     for st in stages(paths):
+        if st.name in skip:
+            continue
         fp = stage_fingerprint(code_hash(st.fn, st.modules), config_hash(cfg, st.sections), st.inputs, hashes)
         stale = force_all or st.name in forced or not is_fresh(st, fp, hashes)
         if not stale:

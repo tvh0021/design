@@ -1,7 +1,7 @@
 from pathlib import Path
 import shutil
 
-from setuptools import setup
+from setuptools import Extension, setup
 from setuptools.command.build_py import build_py
 
 
@@ -18,4 +18,6 @@ class BuildPyWithConfig(build_py):
                 shutil.copy2(toml_file, dst / toml_file.name)
 
 
-setup(cmdclass={"build_py": BuildPyWithConfig})
+# optional: without a C compiler the install still works, and scipy grows the trees
+setup(cmdclass={"build_py": BuildPyWithConfig},
+      ext_modules=[Extension("scenic._trees", ["src/scenic/_trees.c"], extra_compile_args=["-O3"], optional=True)])

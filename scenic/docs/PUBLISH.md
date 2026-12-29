@@ -1,10 +1,11 @@
 # Publishing: the static demo
 
 The interactive planner (`scenic serve`, `docs/WEB.md`) runs only on your own
-machine. For the public site there is a static demo instead: five preset
-point-to-point drives plus 1-, 2-, and 3-hour Drive-around loops starting and
-finishing in Auburn in the Finger Lakes, all computed ahead of time and shown
-by the same page in a read-only demo mode. It has no server code and makes no
+machine. For the public site there is a static demo instead: eight preset
+point-to-point drives, which together pass through all 12 areas from
+Washington, DC to Maine, plus 1-, 2-, and 3-hour Drive-around loops starting
+and finishing in Brattleboro, Vermont, all computed ahead of time and shown by
+the same page in a read-only demo mode. It has no server code and makes no
 outside requests except the visitor's map tiles. Built with `--live-url`, it can
 also plan new drives on a small live router (`docs/PI.md`) and keeps working
 when that is down.
@@ -15,17 +16,21 @@ when that is down.
 scenic demo build [--out DIR] [--presets FILE] [--graph DIR] [--score DIR] [--max-points N] [--live-url URL]
 ```
 
+The presets need the 12-area map (`docs/REGION.md`), so run it with
+`SCENIC_DATA=data/northeast`. The page then names that map's area in its title
+and rates roads on the scale in its `region.json`, New York's.
+
 It reads the presets and optional `[loop]` block from `config/demo_routes.toml`.
 For each `[[preset]]` it runs `/api/route`, and for `[loop]` it runs
 `/api/loop` across every configured duration (`60`, `120`, and `180` minutes
-from Auburn) for `Any way`, all eight compass directions, and up to eight
-nearby scenic features (`Cayuga Lake`, `Owasco Lake`, `Skaneateles Lake`,
-`Seneca Lake`, `Keuka Lake`, `Canandaigua Lake`, `Lake Ontario`, and others).
+from Brattleboro) for `Any way`, all eight compass directions, and up to eight
+nearby scenic features (`Connecticut River`, `Deerfield River`, `West River`,
+`Quabbin Reservoir`, `Lake Sunapee`, and others).
 Every recommended route or loop also gets its Google Maps waypoints
 (`/api/waypoints`), split into editable multi-part links whenever a route
 needs more than 7 waypoints. Identical edge paths share cached waypoint
 reductions during the build. The builder writes the site to `scenic/site/` by
-default in roughly two minutes.
+default in roughly six minutes, most of it spent placing waypoints.
 
 All routes and loops are computed before anything is written. The output folder
 is then cleared and rewritten. The builder only clears a folder that holds its
@@ -76,10 +81,10 @@ with a router is described in `docs/WEB.md`, "The planner on the public page".
 
 `<html data-mode="demo">` switches `app.js` to demo mode:
 
-- The `A to B` tab lists the five point-to-point presets ("Pick a drive"), and
-  the `Drive-around` tab shows Auburn as the fixed start and finish (`S`) with
+- The `A to B` tab lists the eight point-to-point presets ("Pick a drive"), and
+  the `Drive-around` tab shows Brattleboro as the fixed start and finish (`S`) with
   `1 h`, `2 h`, and `3 h` budgets, `Any way`, `A direction` (8-way compass
-  rose), and `Past a place` (clickable Finger Lakes feature chips).
+  rose), and `Past a place` (clickable chips for nearby features).
 - Choosing a preset or loop loads its `data/*.json` file and shows everything
   the live page shows after a search: the routes and their strips, the ribbon
   linked to the map, the reasons, scenic stops grouped by feature, and editable
@@ -90,18 +95,18 @@ with a router is described in `docs/WEB.md`, "The planner on the public page".
   fetches are `data/*.json`.
 - The URL hash keeps the view in both tabs:
   `#preset=finger-lakes&route=%2B30%25&layer=satellite` or
-  `#mode=loop&min=180&steer=anchor&feature=Keuka%20Lake`.
+  `#mode=loop&min=180&steer=anchor&feature=Lake%20Sunapee`.
 - The units switch, route selection, ribbon, and base layers work
   as in the live page.
 
 ## GitHub Pages deployment
 
 `.github/workflows/deploy.yml` copies `scenic/site/.` into `_site/wanderers/`
-and links to it from `site/index.html`. Because CI does not carry the New York
+and links to it from `site/index.html`. Because CI does not carry the
 road graph, rebuild and commit `scenic/site/` locally whenever preset routes,
 loop recommendations, moments, or waypoint logic change:
 
-1. Run `scenic demo build` inside `scenic/`.
+1. Run `SCENIC_DATA=data/northeast scenic demo build` inside `scenic/`.
    Add `--live-url` if the page has a live router; a build without it takes the
    planner off the page.
 2. Commit the updated `scenic/site/` directory.

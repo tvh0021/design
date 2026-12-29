@@ -161,6 +161,14 @@ def test_point_errors_name_the_pin_and_say_what_to_do(app):
     assert st == 422 and out["point"] == "from" and "Drag A" in out["error"]
 
 
+def test_a_drive_over_the_limit_gets_a_warning_not_a_route():
+    ctx = ladder()
+    ctx.cfg["max_minutes"] = 3  # the fastest route takes 4
+    st, out = App(ctx=ctx, geocoder=FakeGeocoder()).api("POST", "/api/route", {"from": A, "to": B})
+    assert st == 422 and out["code"] == "too_long" and (out["fastest_min"], out["limit_min"]) == (4, 3)
+    assert "too long" in out["error"] and "Pick a shorter drive" in out["error"]
+
+
 def test_route_payload_is_compact_json(app):
     status, out = app.api("POST", "/api/route", {"from": A, "to": B})
     assert status == 200
@@ -858,18 +866,13 @@ def test_demo_presets_file_is_valid():
     from scenic.web.demo import load_loop_preset, load_presets
 
     ps = load_presets()
-    assert len(ps) == 5 and len({p["id"] for p in ps}) == 5
-    s, w, n, e = web.NY_BBOX
-    for p in ps:
-        for lat, lon in (p["from"], p["to"]):
-            assert s <= lat <= n and w <= lon <= e
+    ends = " ".join(p["from_label"] + " " + p["to_label"] for p in ps)
+    assert all(st in ends for st in ("CT", "DC", "DE", "MA", "ME", "NJ", "NY", "PA", "VT"))  # MD, NH and RI lie between
 
     lp = load_loop_preset()
-    assert lp is not None and lp["id"] == "auburn" and "Auburn" in lp["name"]
+    assert lp is not None and lp["id"] == "brattleboro" and "Brattleboro" in lp["name"]
     assert lp["budgets"] == [60, 120, 180] and lp["default_min"] == 120
     assert lp["directions"] == ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
-    slat, slon = lp["start"]
-    assert s <= slat <= n and w <= slon <= e
 
 
 
@@ -959,7 +962,8 @@ def test_page_head_has_a_local_icon_a_description_and_a_scripts_off_note():
 def test_demo_html_still_finds_its_markers():
     from scenic.web.demo import demo_html
 
-    out = demo_html((web.STATIC_DIR / "index.html").read_text())
+    out = demo_html((web.STATIC_DIR / "index.html").read_text(), area="the Northeast")
+    assert "across the Northeast</title>" in out and "New York State" not in out
     assert out.count('<html lang="en" data-mode="demo">') == 1
     assert out.count('http-equiv="Content-Security-Policy"') == 1
     assert out.index('<meta charset="utf-8">') < out.index("Content-Security-Policy") < out.index("<title>")

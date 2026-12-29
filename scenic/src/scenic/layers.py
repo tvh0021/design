@@ -132,8 +132,8 @@ def dem_tiles() -> list[str]:
     return [f"n{n}w{w:03d}" for n in DEM_LATS for w in DEM_LONS]
 
 
-def fetch_dem(raw_dir: Path, workers: int = 4) -> list[dict]:
-    """All 54 New York 3DEP tiles; 404s (open water) are recorded as missing."""
+def fetch_dem(raw_dir: Path, workers: int = 4, tiles: list[str] | None = None) -> list[dict]:
+    """3DEP tiles, by default the 54 of New York; 404s (open water) are recorded as missing."""
     out_dir = raw_dir / "dem"
 
     def one(tile: str) -> dict:
@@ -153,7 +153,7 @@ def fetch_dem(raw_dir: Path, workers: int = 4) -> list[dict]:
         return {"tile": tile, **e}
 
     with ThreadPoolExecutor(workers) as ex:
-        return list(ex.map(one, dem_tiles()))
+        return list(ex.map(one, tiles if tiles is not None else dem_tiles()))
 
 
 def nlcd_tif_name(year: int = NLCD_YEAR) -> str:

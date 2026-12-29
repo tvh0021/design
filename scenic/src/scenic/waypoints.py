@@ -42,11 +42,11 @@ from typing import Sequence
 
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 
 from .graph import EARTH_RADIUS_M
 from .route import MIN_COST, road_name
+from .trees import dijkstra
 
 LEG_FOLLOW = 0.98        # a leg follows if this share of it (by length) is on the target
 LEG_SLACK_M = 100.0      # ... or it misses at most this much (keeps short legs from failing on one turn)
@@ -617,8 +617,7 @@ def _corridor(g, target: "_Target", time_margin: float):
     o, d = int(target.nodes[0]), int(target.nodes[-1])
     bound = ((1 + UTURN_MARGIN) * (1 + time_margin) * float(target.cum_time[-1])
              + UTURN_MARGIN_S + 2 * ROW_SLACK_S)
-    d_o = dijkstra(m, directed=True, indices=o, limit=bound)
-    d_d = dijkstra(g.rev_time_matrix(), directed=True, indices=d, limit=bound)
+    d_o, d_d = g.times(o, d, bound)
     region = d_o + d_d <= bound
     region[target.nodes] = True
     rows = np.repeat(np.arange(g.n_nodes, dtype=np.int32), np.diff(m.indptr))
@@ -798,7 +797,7 @@ class _Reducer:
             if reach is None:
                 reach = self.reach(self.origin, self.dest.pos)
             if self._pot_c is None:
-                d, p = dijkstra(self.m_search, directed=True, indices=ci, return_predecessors=True, limit=reach)
+                d, p = dijkstra(self.m_search, ci, reach, True)
                 fin = np.isfinite(d)
                 if int(fin.sum()) * 16 < len(d) * 12:
                     hit = np.flatnonzero(fin).astype(np.int32)
@@ -808,8 +807,7 @@ class _Reducer:
                     entry = (None, d, p, reach)
             else:  # reduced distance d' = d + pi(n) - pi(node)
                 pn = float(self._pot_c[ci])
-                d, p = dijkstra(self.m_search, directed=True, indices=ci, return_predecessors=True,
-                                limit=max(reach - pn, ROW_SLACK_S))
+                d, p = dijkstra(self.m_search, ci, max(reach - pn, ROW_SLACK_S), True)
                 fin = np.isfinite(d)
                 if int(fin.sum()) * 16 < len(d) * 12:
                     hit = np.flatnonzero(fin).astype(np.int32)
@@ -1663,7 +1661,7 @@ def route_via(graph, points: Sequence[tuple[float, float]], edge_cost=None) -> n
 
     def row(x: int):
         if x not in rows:
-            rows[x] = dijkstra(m, directed=True, indices=x, return_predecessors=True)
+            rows[x] = dijkstra(m, x, paths=True)
         return rows[x]
 
     best = [[0.0]]

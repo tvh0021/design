@@ -44,7 +44,7 @@ OPTIONAL = {"graph/edge_delays.parquet", "score/moments.parquet"}  # as in sceni
 
 # RoadGraph / _Index attributes that are not plain arrays or scalars and are
 # rebuilt or re-linked by `load`.
-_GRAPH_SPECIAL = {"edges_table", "_kdtree", "_cache", "_rev_cache"}
+_GRAPH_SPECIAL = {"edges_table", "_kdtree", "_cache", "_rev_cache", "_twins"}
 _INDEX_SPECIAL = {"g", "junction_tree", "_cols"}
 # _Index arrays that are the graph's own arrays (never written twice).
 _INDEX_ALIAS = {"off": "geom_off", "plon": "geom_lon", "plat": "geom_lat"}

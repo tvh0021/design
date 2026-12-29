@@ -7,8 +7,10 @@ install and sign-in, the manual download in step 4 and
 `tailscale set --hostname` were not run. The "Pi 5, measured" figures below
 come from that one machine: take them as a guide, and expect a stock Pi 5 to
 be somewhat slower. Figures marked "M3" come from an Apple M3 laptop running
-the same code and data. The sections "Updating" and "Turning it off" have
-not been run. Read each step before running it.
+the same data. The code was updated on 2026-12-29 as described in "Updating",
+again from a source archive; figures marked with that date are from the new
+code, all others from the first install. "Turning it off" has not been run.
+Read each step before running it.
 
 The public page stays a static site on GitHub Pages (`docs/PUBLISH.md`). This
 recipe adds a live router behind it: the Pi answers the JSON API only, the
@@ -36,7 +38,8 @@ visitor's browser ── https ──> GitHub Pages            (the page, the pr
   one core in a published test), and a search is a sustained single-core
   load. The test Pi never throttled over the searches in the table below
   (`vcgencmd get_throttled` stayed `0x0`). Those searches were spaced 20 s
-  apart, so this says nothing about back-to-back load.
+  apart; with the new code it also ran about a minute of back-to-back
+  requests at 52 to 55 °C without throttling.
 
 ## What to expect
 
@@ -65,6 +68,8 @@ uses for the limits in step 6:
 | Idle after a start at boot | 267 MiB | not recorded |
 | After 3 A-to-B searches and one 2-hour loop, each asked twice | 340 MiB | 161 MiB |
 | Peak over those searches | 515 MiB | |
+| 2026-12-29: peak over 8 A-to-B searches, 7 loops and 2 Google Maps links, without pauses | 407 MiB | |
+| 2026-12-29: the same code in a trial copy next to the service, over a longer run of such requests | 563 MiB | |
 
 The service never reached `MemoryHigh` (1,200 MiB); `memory.events` counted
 no `high`, `max` or `oom` event. A restart of the service alone reads lower
@@ -78,16 +83,20 @@ about 3,080 against 770) to 4.5 times (PassMark single thread: 4,705 against
 both machines, Rochester to Watkins Glen, came out at 2.5 to 3.6 times the
 M3 on the test Pi.
 
-| Request | M3, measured | Pi 5, estimated | Pi 5, measured (server time) |
-|---|---|---|---|
-| Start-up to ready | 0.8 s | 3 to 5 s | 1.6 to 1.9 s |
-| Rochester to Watkins Glen (130 km) | 1.7 s | | 4.3 and 4.5 s; 6.2 s as the first search after a reboot |
-| Lake George to Lake Placid (129 km) | | | 2.1 s |
-| Albany to Rochester (364 km) | | | 11.9 s |
-| Preset drives (25 to 320 km) | 0.6 to 5.7 s | 2.5 to 34 s | not run |
-| 1- to 3-hour loops | 0.5 to 3.6 s | 2 to 22 s | 3.9 s (2-hour loop from Auburn) |
-| Google Maps waypoints for one route | 0.25 to 3.4 s | 1 to 20 s | not run |
-| A repeated search (answered from the cache) | under 5 ms | under 20 ms | under 1 ms |
+The last column is the code of 2026-12-29, which searches faster; the columns
+before it are the first install.
+
+| Request | M3, measured | Pi 5, estimated | Pi 5, measured (server time) | Pi 5, 2026-12-29 |
+|---|---|---|---|---|
+| Start-up to ready | 0.8 s | 3 to 5 s | 1.6 to 1.9 s | not timed |
+| Rochester to Watkins Glen (130 km) | 1.7 s | | 4.3 and 4.5 s; 6.2 s as the first search after a reboot | 0.7 s; 1.2 s as the first search after an update |
+| Lake George to Lake Placid (129 km) | | | 2.1 s | 0.4 s |
+| New York to Albany | | | 16.7 s | 2.0 s |
+| Albany to Rochester (364 km) | | | 11.9 s | 1.3 and 1.4 s |
+| Preset drives (25 to 320 km) | 0.6 to 5.7 s | 2.5 to 34 s | not run | not run |
+| 1- to 3-hour loops | 0.5 to 3.6 s | 2 to 22 s | 3.9 s (2-hour loop from Auburn); 7.4 s (2 hours, New York City); 8.8 s (3 hours, Albany) | 1.2 to 1.3 s; 2.4 s; 2.7 s |
+| Google Maps waypoints for one route | 0.25 to 3.4 s | 1 to 20 s | 11 and 14 s | 10 and 13 s |
+| A repeated search (answered from the cache) | under 5 ms | under 20 ms | under 1 ms | under 1 ms |
 
 Server time is what the service log reports. Through the tunnel each request
 took 0.2 to 0.5 s longer, including the repeated ones, because every `curl`
@@ -97,8 +106,9 @@ Two limits keep a slow search from holding the Pi. After 30 s an A-to-B
 search stops building candidates and answers with the best routes so far
 (marked `"partial": true`). At 60 s any search is killed. Drives over 400 km
 in a straight line are refused before they start; on the M3 the longest
-statewide drive takes 15 s and its waypoints 16 s, which a Pi cannot finish
-inside the limit.
+statewide drive took 15 s and its waypoints 16 s, which a Pi cannot finish
+inside the limit. Drives whose fastest route takes 6 hours or more are refused
+on any machine, after one quick search on travel time.
 
 ## 1. Check the system
 
@@ -181,6 +191,10 @@ Notes from the test run:
   the two `apt` lines were skipped there.
 - All five wheels installed without compiling. pip also pulled in `certifi`,
   which pyproj requires.
+- The last `pip install` also compiles `_trees.c`, the part of the search that
+  grows shortest-path trees, with `gcc` (already there on the test Pi).
+  Without a C compiler the install still works and the routes are the same,
+  but searches take longer.
 - The last `pip install` builds the `scenic` wheel on the Pi and leaves a
   `build/` folder in `/opt/wanderers/src/scenic`. The virtual environment
   has no setuptools of its own, so pip needs the network for this step
@@ -243,8 +257,9 @@ Must print JSON with `"status":"ready"` (or `"loading"` for the first seconds).
 time curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8765/api/route -H 'Origin: https://tvh0021.github.io' -H 'Content-Type: application/json' -d '{"from":[43.1566,-77.6088],"to":[42.3806,-76.8733]}'
 ```
 Must print `200`. The time is Rochester to Watkins Glen on your Pi (1.7 s on
-the M3, 4.5 s on the test Pi); scale the table above accordingly. If it is
-far over 10 s, see "Tuning".
+the M3 and 4.5 s on the test Pi with the first install, 0.7 to 1.2 s on the
+test Pi since 2026-12-29); scale the table above accordingly. If it is
+far over 5 s, see "Tuning".
 
 To read a search answer instead of discarding it, add `--compressed` to
 `curl`. In public mode the server gzips every successful search answer,
@@ -474,16 +489,16 @@ The page learns the address when it is built. On the machine that holds the
 route data and the checkout, in `scenic/`:
 
 ```
-scenic demo build --live-url https://MACHINE.TAILNET.ts.net
+SCENIC_DATA=data/northeast scenic demo build --live-url https://MACHINE.TAILNET.ts.net
 ```
 Use the address from `tailscale funnel status`, with `https://` and without a
-path. The build takes roughly two minutes and changes only `site/index.html`
+path. The build takes roughly six minutes and changes only `site/index.html`
 against a build without the option: a `<meta name="wanderers-live">` tag, and
 the address in the page's `connect-src`. Look at it, then commit and push
 `site/` as for any other rebuild (`docs/PUBLISH.md`).
 
-Check on the public page: under the tabs it says "Live planning runs on a small
-home server: one search at a time.", and **Plan my own** opens the planner. If
+Check on the public page: under the tabs it says "Live planning for New
+York State runs on a small home server: one search at a time.", and **Plan my own** opens the planner. If
 it says "Live planning is offline", open the health address of step 7. If that
 works, compare the page's origin with `--allow-origin`: the server must allow
 `https://tvh0021.github.io` exactly (the default).
@@ -563,14 +578,16 @@ Code:
 ```
 sudo git -C /opt/wanderers/src pull --ff-only
 sudo /opt/wanderers/venv/bin/pip install --only-binary :all: -r /opt/wanderers/src/scenic/requirements-serve.txt
-sudo /opt/wanderers/venv/bin/pip install --no-deps --upgrade /opt/wanderers/src/scenic
 sudo systemctl stop wanderers
+sudo /opt/wanderers/venv/bin/pip install --no-deps --upgrade /opt/wanderers/src/scenic
 sudo -u wanderers env SCENIC_DATA=/var/lib/wanderers/data /opt/wanderers/venv/bin/scenic runtime build
 sudo systemctl start wanderers
 curl -s http://127.0.0.1:8765/api/health
 ```
 The runtime files are tied to the code that built them, so they are rebuilt
-here. (If you forget, the server notices and rebuilds them at start.)
+here. (If you forget, the server notices and rebuilds them at start.) On the
+test Pi the service was down for 18 s, from the `stop` to its first answer.
+The new `src` came from an archive there, so the `git pull` was not run.
 
 Data, when a new bundle is released: run the two commands of step 4 again
 between the `stop` and the `start`.
@@ -625,14 +642,14 @@ no limits. With `--public` (still listening on 127.0.0.1 only):
 
 ## Not tested
 
-- On the Pi: the preset drives, the waypoint requests, loops other than two
-  short ones, a search long enough to be marked partial or to hit the 60 s
-  limit, and load without pauses between searches.
-- The memory ceiling doing its work: the service peaked at 515 MiB, so
+- On the Pi: the preset drives, a search long enough to be marked partial or
+  to hit the 60 s limit, more than a minute or so of load without pauses, and
+  a system without a C compiler.
+- The memory ceiling doing its work: the service stayed far below it, so
   nothing showed what happens at `MemoryHigh` or `MemoryMax`, or when the
   server replaces its search process at 900 MB.
 - Whether Funnel comes back by itself after a reboot, and the commands under
-  "Updating" and "Turning it off".
+  "Turning it off".
 - The lines the test run skipped: `apt`, `git clone`, the manual download
   in step 4, the Tailscale install and sign-in, and
   `tailscale set --hostname`.

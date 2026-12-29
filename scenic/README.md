@@ -83,6 +83,10 @@ Where `scenic` stores data:
 - `~/.local/share/scenic`, or `$XDG_DATA_HOME/scenic`, when installed as a
   standalone tool via `uv tool` or `pipx`.
 
+To plan drives from Washington, DC to Maine as well, add the eleven areas around
+New York with `scenic region build` (`docs/REGION.md`). It needs a full New York
+build, not the prebuilt download.
+
 ### 3. Open the map
 
 ```sh
@@ -100,8 +104,8 @@ scenic serve --open
   directories.
 
 To browse preset routes without running a Python server, `scenic demo build`
-writes a static site with five A-to-B drives and Finger Lakes drive-around
-loops, documented in `docs/PUBLISH.md`. With `--live-url` that page can also plan
+writes a static site with eight A-to-B drives between Washington, DC and Maine
+and drive-around loops from Brattleboro, Vermont, documented in `docs/PUBLISH.md`. With `--live-url` that page can also plan
 new drives on a small server of your own (`scenic serve --public`,
 `docs/PI.md`); when the server is busy or down it offers the ready-made drives.
 
@@ -118,7 +122,9 @@ HTTP API and security model.
    drag either marker to adjust, paste `lat, lon` coordinates, or type a New
    York town or landmark and press **Search**. Before your first search, the
    starter buttons **Rochester to Watkins Glen**, **Kingston to Oneonta**, and
-   **Lake George to Lake Placid** run a sample drive in one click.
+   **Lake George to Lake Placid** run a sample drive in one click. On the
+   12-area map they are **Burlington to Portland**, **Kingston to Hawley**, and
+   **Washington to Lancaster**.
 2. **Compare time budgets.** Click **Find routes**, or press `Cmd+Enter` on
    macOS or `Ctrl+Enter` on Windows and Linux. In about 3 seconds, the page
    compares the **fastest** route with the most scenic route within `+15%`,
@@ -144,7 +150,8 @@ finish at pin `S` without retracing their own roads, documented in
      place or scenic feature by name, or click the map to place anchor pin `P`.
      Clicking open water snaps `P` to the nearest mapped lake or river shore.
 3. **Run Find loops.** The starter buttons **Auburn**, **Ithaca**, and
-   **Lake Placid** run a 2-hour sample loop in one click. Switching between
+   **Lake Placid** (**Bar Harbor**, **Brattleboro**, and **Port Jervis** on the
+   12-area map) run a 2-hour sample loop in one click. Switching between
    **A to B** and **Drive-around** preserves each tab's pins and results.
 
 ### Reading results and opening Google Maps
@@ -205,7 +212,8 @@ scenic demo build [--out DIR] [--presets FILE] [--graph DIR] [--score DIR]
 ```
 
 Runs the preset drives and loops in `config/demo_routes.toml` and writes a
-static demo site, documented in `docs/PUBLISH.md`.
+static demo site, documented in `docs/PUBLISH.md`. These drives need the
+12-area map (`SCENIC_DATA=data/northeast`).
 
 ```
 scenic fetch [--url URL] [--force]
@@ -237,7 +245,9 @@ scenic route --from 43.15729,-77.61521 --to 43.04812,-76.14742 \
 ```
 
 Finds the fastest route and the most scenic route under +15 %, +30 % and
-+50 % of its time (`docs/SCORE_V02.md` section 4). It needs `scenic score`
++50 % of its time (`docs/SCORE_V02.md` section 4). No route is longer than
+6 hours (`max_minutes`); when even the fastest one takes that long, the
+command says so and asks for a shorter drive. It needs `scenic score`
 to have run, for `scores.parquet` and `moments.parquet`. For each of the four
 routes it prints minutes, ratio to the fastest, km, scenic minutes, the
 moments credited (type, value, name and place) and the main roads.
@@ -251,7 +261,8 @@ How it searches (`scenic.search`):
 
 1. One forward Dijkstra from A and one reverse Dijkstra from B, both on
    travel time, give the fastest time t0. They also give the nodes some
-   route under 1.5 t0 can reach; all later searches run on those nodes only.
+   route under the cap can reach; all later searches run on those nodes only.
+   The cap is 1.5 t0 or 6 hours, whichever is shorter.
 2. A λ sweep, cost = t (1 + λ (1 − S)) for λ from 0.5 to 20. Each distinct
    route under the cap is kept.
 3. Alternatives. The sweep runs again for λ 1, 3 and 8, with edges of routes
@@ -262,7 +273,8 @@ How it searches (`scenic.search`):
    in each budget band, seed routes A → M → B. Each is built twice, with
    λ = 1 legs and with fastest legs. A second and a third moment are then
    added greedily at their best insertion point while the time stays under
-   1.5 t0.
+   the cap. Small detours are searched first, and the search widens only
+   while a moment further off could still rank higher.
 5. Every kept route is scored as `scenic_min + 5 · moment_pts`:
    - `scenic_min` is Σ t·max(0, S − S_fast) / 60, where S_fast is the
      fastest route's time-weighted mean S.
@@ -287,7 +299,8 @@ scenic loop --from 43.1566,-77.6088 [--minutes 120] \
 ```
 
 Finds up to three scenic drive-around loops starting and ending at `--from`
-within `--minutes` (30 to 360, default 120; `docs/LOOP_SPEC.md`). Without a
+within `--minutes` (30 to 360, default 120; `docs/LOOP_SPEC.md`). A loop may
+run 5 % over that, but never over 6 hours. Without a
 steer flag it spreads loops across compass directions (`any`); `--direction`
 steers into an 8-point compass cone, `--feature` anchors the trip on a named
 lake, river or scenic feature, and `--anchor` passes a coordinate pin (a pin on

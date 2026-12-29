@@ -2,6 +2,7 @@
 /data/
 __pycache__/
 *.egg-info/
+*.so
 .pytest_cache/
 *.db
 *.db-journal

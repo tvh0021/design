@@ -64,11 +64,18 @@
     "finger-lakes": { from: [43.1566, -77.6088], fromLabel: "Rochester", to: [42.3806, -76.8733], toLabel: "Watkins Glen" },
     catskills: { from: [41.9270, -73.9974], fromLabel: "Kingston", to: [42.4529, -75.0638], toLabel: "Oneonta" },
     adirondacks: { from: [43.4262, -73.7123], fromLabel: "Lake George", to: [44.2795, -73.9799], toLabel: "Lake Placid" },
+    // shown when the map reaches beyond New York (showArea)
+    "white-mountains": { from: [44.4759, -73.2121], fromLabel: "Burlington, VT", to: [43.6591, -70.2568], toLabel: "Portland, ME" },
+    "hudson-poconos": { from: [41.9270, -73.9974], fromLabel: "Kingston, NY", to: [41.4759, -75.1821], toLabel: "Hawley, PA" },
+    "washington-lancaster": { from: [38.9072, -77.0369], fromLabel: "Washington, DC", to: [40.0379, -76.3055], toLabel: "Lancaster, PA" },
   };
   const SAMPLES_LOOP = {
     auburn: { start: [42.9318, -76.5661], label: "Auburn", minutes: 120 },
     ithaca: { start: [42.4440, -76.5019], label: "Ithaca", minutes: 120 },
     "lake-placid": { start: [44.2795, -73.9799], label: "Lake Placid", minutes: 120 },
+    "bar-harbor": { start: [44.3876, -68.2039], label: "Bar Harbor, ME", minutes: 120 },
+    brattleboro: { start: [42.8509, -72.5579], label: "Brattleboro, VT", minutes: 120 },
+    "port-jervis": { start: [41.3751, -74.6927], label: "Port Jervis, NY", minutes: 120 },
   };
 
   function emptySlot() {
@@ -525,12 +532,28 @@
 
   // ---- health ------------------------------------------------------------------
 
+  // The area the route data covers: "New York State", or "the Northeast" on the 12-area map.
+  const area = () => (state.health && state.health.region) || "New York State";
+  const NEW_YORK = "New York State";
+
+  // On a larger map than the page was written for: name it and show all of it.
+  function showArea(h) {
+    if (!h.region || h.region === NEW_YORK || showArea.done === h.region) return;
+    showArea.done = h.region;
+    document.title = `Maps for Wanderers: scenic drives across ${h.region}`;
+    document.querySelector(".page-head .kind").textContent = `Scenic drives across ${h.region}`;
+    for (const c of document.querySelectorAll(".starter .chip")) c.hidden = !c.hidden; // the examples beyond New York
+    const placed = state.a || state.b || state.h || state.search || location.hash.length > 1;
+    if (!placed) map.fitBounds([[h.bbox[0], h.bbox[1]], [h.bbox[2], h.bbox[3]]], { animate: false });
+  }
+
   async function pollHealth() {
     try {
       const h = await api("/api/health");
       state.health = h;
       if (h.status === "ready") {
         state.ready = true;
+        showArea(h);
         if (h.loop) {
           $("min-custom").min = String(h.loop.min_minutes || 30);
           $("min-custom").max = String(h.loop.max_minutes || 360);
@@ -607,8 +630,8 @@
         list.replaceChildren();
         if (!data.results.length) {
           list.appendChild(el("li", "none", LIVE && geocoder() === "local"
-            ? "No town by that name. This search knows New York's cities, towns, villages and hamlets; for a lake or a park, click the map."
-            : "No places in New York State match that name. Try a town or county name."));
+            ? `No town by that name. This search knows ${area() === NEW_YORK ? "New York" : area()}'s cities, towns, villages and hamlets; for a lake or a park, click the map.`
+            : `No places in ${area()} match that name. Try a town or county name.`));
           return;
         }
         for (const r of data.results) {
@@ -842,7 +865,7 @@
           showError(gr.reason);
           return;
         }
-        list.appendChild(el("li", "none", "No scenic features or New York places match that name."));
+        list.appendChild(el("li", "none", `No scenic features or places in ${area()} match that name.`));
         return;
       }
       if (feats.length) {
@@ -1604,22 +1627,21 @@
   async function getWaypoints(key, renewed) {
     const s = state.search;
     if (!s || DEMO) return;
-    const sid = s.id; // the answer belongs to this search only
-    const cur = state.waypoints[key];
+    const sid = s.id, links = state.waypoints; // the answer belongs to this search only, also while another tab or view is open
+    const cur = links[key];
     if (cur && (cur.pending || cur.data)) return;
-    state.waypoints[key] = { pending: true };
+    links[key] = { pending: true };
     renderDetail();
     let result;
     try {
       result = { data: await (LIVE ? askRouter("/api/waypoints", { id: sid, key }) : api("/api/waypoints", { id: sid, key })) };
     } catch (e) {
-      if (LIVE && e.code === "expired" && !renewed) { renewWaypoints(s, key); return; }
+      if (LIVE && e.code === "expired" && !renewed && state.waypoints === links) { renewWaypoints(s, key); return; }
       result = { error: LIVE ? errorText(e) : e.message };
       if (LIVE && e.code === "rate_limited") coolDown(e.data.retry_after);
     }
-    if (!state.search || state.search.id !== sid) return; // a newer search (or Clear) replaced it
-    state.waypoints[key] = result;
-    if (state.selected === key) renderDetail();
+    links[key] = result;
+    if (state.waypoints === links && state.selected === key) renderDetail();
   }
 
   function select(key) {
@@ -2032,7 +2054,7 @@
     const line = $("live-line"), b = $("plan-toggle");
     b.textContent = !DEMO ? "Ready-made drives" : live.asked && live.status === "checking" ? "Checking…" : "Plan my own";
     b.setAttribute("aria-busy", String(DEMO && live.asked && live.status === "checking"));
-    line.textContent = live.status === "live" ? "Live planning runs on a small home server: one search at a time."
+    line.textContent = live.status === "live" ? `Live planning for ${area()} runs on a small home server: one search at a time.`
       : live.status === "checking" ? (DEMO ? "These drives are ready-made." : "Checking whether live planning is up…")
       : DEMO ? "Live planning is offline. These drives are ready-made." : "Live planning is offline.";
     if (DEMO && live.asked && live.status === "offline" && live.again > Date.now()) {
@@ -2238,12 +2260,13 @@
 
   // the router forgets old searches; plan the same drive once more, then ask for its link
   async function renewWaypoints(old, key) {
-    const label = old.routes.find((r) => r.key === key).labels[0], token = searchToken;
+    const label = old.routes.find((r) => r.key === key).labels[0], token = searchToken, links = state.waypoints;
     const stale = () => state.search !== old || token !== searchToken;
+    const drop = () => { delete links[key]; if (state.waypoints === links) renderDetail(); }; // the button is there again
     let error = null;
     try {
       const data = await askRouter(old.mode === "loop" ? "/api/loop" : "/api/route", old.request);
-      if (stale()) return;
+      if (stale()) { drop(); return; }
       const r = data.routes.find((x) => x.labels.includes(label));
       if (r) {
         data.request = old.request;
@@ -2257,7 +2280,7 @@
       }
       error = "That search has expired. Search again.";
     } catch (e) {
-      if (stale() || e.code === "cancelled") return;
+      if (stale() || e.code === "cancelled") { drop(); return; }
       error = errorText(e);
     }
     state.waypoints[key] = { error };
@@ -2323,6 +2346,10 @@
       return;
     }
     renderAll(!!state.search);
+    if (plan && !fromLink && !(state.a || state.b || state.h || state.search)) { // the ready-made drives reach further than the planner
+      const [s, w, n, e] = state.health.bbox, b = L.latLngBounds([[s, w], [n, e]]);
+      if (!b.contains(map.getBounds())) fitTo(b, false);
+    }
     hashDone = !fromLink;
     if (!fromLink) writeHash();
   }

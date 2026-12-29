@@ -30,13 +30,13 @@ REQUESTS = [
         "from": [42.6526, -73.7562],
         "to": [43.1566, -77.6088],
     }),
-    ("route_man_buf", "Manhattan -> Buffalo", "/api/route", {
+    ("route_man_syr", "Manhattan -> Syracuse", "/api/route", {
         "from": [40.7580, -73.9855],
-        "to": [42.8864, -78.8784],
+        "to": [43.0481, -76.1474],
     }),
-    ("wp_man_buf_r3", "Waypoints Manhattan -> Buffalo (r3)", "/api/waypoints", {
-        "id": "$route_man_buf",
-        "key": "r3",
+    ("wp_man_syr_r2", "Waypoints Manhattan -> Syracuse (r2)", "/api/waypoints", {
+        "id": "$route_man_syr",
+        "key": "r2",
     }),
     ("loop_roc_120_n", "Loop Rochester 120m N", "/api/loop", {
         "start": [43.1566, -77.6088],

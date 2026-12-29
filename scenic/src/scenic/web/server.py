@@ -48,6 +48,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 # before snapping; the snap limit catches points inside the box but off the
 # graph (Pennsylvania, Vermont, Ontario, open water).
 NY_BBOX = (40.4961, -79.7624, 45.0159, -71.8562)
+NEW_YORK = {"name": "New York State", "bbox": NY_BBOX}
 MAX_SNAP_M = 2000.0
 MAX_POINTS = 5000  # per route, after simplification
 BASE_TOL_DEG = 5e-6  # ~0.5 m: drops collinear points without visible change
@@ -94,10 +95,22 @@ def default_cache_dir() -> Path:
     return Path.home() / ".cache" / "scenic-web"
 
 
-def _nominatim_fetch(query: str) -> list:
-    """One Nominatim search. Sends the query, the NY box and the project's
+def load_region(graph_dir: Path | None = None) -> dict:
+    """The area the route data covers: region.json beside the graph folder
+    (written by scenic.region), else New York."""
+    from .. import data_dir
+
+    path = (Path(graph_dir).parent if graph_dir else data_dir()) / "region.json"
+    if not path.is_file():
+        return NEW_YORK
+    r = json.loads(path.read_text(encoding="utf-8"))
+    return {k: r[k] for k in ("name", "bbox", "states", "s_breaks", "s_grid")}
+
+
+def _nominatim_fetch(query: str, bbox=NY_BBOX) -> list:
+    """One Nominatim search. Sends the query, the map's box and the project's
     User-Agent; nothing that identifies a person."""
-    s, w, n, e = NY_BBOX
+    s, w, n, e = bbox
     params = {"q": query, "format": "jsonv2", "countrycodes": "us", "limit": "5",
               "viewbox": f"{w},{n},{e},{s}", "bounded": "1"}
     req = urllib.request.Request(f"{NOMINATIM_URL}?{urllib.parse.urlencode(params)}",
@@ -109,10 +122,10 @@ def _nominatim_fetch(query: str) -> list:
 _NAME_TAILS = (", New York, United States", ", United States")
 
 
-def clean_place_name(name: str) -> str:
+def clean_place_name(name: str, tails=_NAME_TAILS) -> str:
     """Drop the trailing ", New York, United States" (or ", United States")
     that Nominatim puts on every name inside the search box."""
-    for tail in _NAME_TAILS:
+    for tail in tails:
         if name.endswith(tail) and len(name) > len(tail):
             return name[: -len(tail)]
     return name
@@ -124,11 +137,15 @@ class Geocoder:
     by normalised query. `fetch`, `clock` and `sleep` are injectable for
     tests."""
 
-    def __init__(self, cache_dir: Path | None = None, fetch: Callable[[str], list] = _nominatim_fetch,
+    def __init__(self, cache_dir: Path | None = None, fetch: Callable[[str], list] | None = None,
                  clock: Callable[[], float] = time.monotonic, sleep: Callable[[float], None] = time.sleep,
-                 min_interval: float = GEOCODE_INTERVAL_S):
-        self.cache_dir = Path(cache_dir or default_cache_dir()) / "geocode"
-        self.fetch = fetch
+                 min_interval: float = GEOCODE_INTERVAL_S, region: dict = NEW_YORK):
+        # On a map of several states names keep their state, and answers have their own
+        # cache: the same query has other answers inside another box.
+        many = "states" in region
+        self.cache_dir = Path(cache_dir or default_cache_dir()) / ("geocode-states" if many else "geocode")
+        self.tails = (", United States",) if many else _NAME_TAILS
+        self.fetch = fetch or (lambda q: _nominatim_fetch(q, region["bbox"]))
         self.clock = clock
         self.sleep = sleep
         self.min_interval = min_interval
@@ -160,7 +177,7 @@ class Geocoder:
             if not all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x)
                        for x in (lat, lon)):
                 return None
-            out.append({"name": clean_place_name(r["name"]), "lat": float(lat), "lon": float(lon),
+            out.append({"name": clean_place_name(r["name"], self.tails), "lat": float(lat), "lon": float(lon),
                         "type": r.get("type", "")})
         return out
 
@@ -208,7 +225,7 @@ class Geocoder:
             results = []
             for r in raw if isinstance(raw, list) else []:
                 try:
-                    results.append({"name": clean_place_name(str(r.get("display_name", ""))),
+                    results.append({"name": clean_place_name(str(r.get("display_name", "")), self.tails),
                                     "lat": round(float(r["lat"]), 5), "lon": round(float(r["lon"]), 5),
                                     "type": str(r.get("type", ""))})
                 except (AttributeError, KeyError, TypeError, ValueError):
@@ -494,17 +511,20 @@ class App:
 
     def __init__(self, ctx=None, loader: Callable[[], object] | None = None, geocoder: Geocoder | None = None,
                  search_fn=None, loops_fn=None, waypoints_fn=None, max_points: int = MAX_POINTS,
-                 loop_cfg: dict | None = None, search_budget_s: float | None = None):
+                 loop_cfg: dict | None = None, search_budget_s: float | None = None, region: dict = NEW_YORK):
         from ..loop import loop_config
 
         self.ctx = ctx
         self.loader = loader
-        self.geocoder = geocoder or Geocoder()
+        self.region = region  # see load_region
+        self.geocoder = geocoder or Geocoder(region=region)
         self.status = "ready" if ctx is not None else ("loading" if loader else "error")
         self.error: str | None = None if (ctx is not None or loader) else "no context"
         self.load_s: float | None = None
-        self.breaks: list[float] | None = s_breaks(ctx.g, ctx.S) if ctx is not None else None
-        self.grid: np.ndarray | None = s_grid(ctx.g, ctx.S) if ctx is not None else None
+        self.breaks: list[float] | None = None
+        self.grid: np.ndarray | None = None
+        if ctx is not None:
+            self.breaks, self.grid = self._scale(ctx)
         self.lock = threading.Lock()  # one search or waypoint reduction at a time
         self.results: OrderedDict[str, dict] = OrderedDict()
         self._rlock = threading.Lock()  # guards `results`
@@ -519,12 +539,18 @@ class App:
 
     # ---- loading -----------------------------------------------------------
 
+    def _scale(self, ctx) -> tuple[list[float], np.ndarray]:
+        """Colour classes and percentiles of S. On a map of several states both
+        are New York's, whose roads set the scale, and come from region.json."""
+        if "s_grid" in self.region:
+            return self.region["s_breaks"], np.asarray(self.region["s_grid"], dtype=np.float64)
+        return s_breaks(ctx.g, ctx.S), s_grid(ctx.g, ctx.S)
+
     def load(self) -> None:
         t0 = time.monotonic()
         try:
             ctx = self.loader()
-            breaks = s_breaks(ctx.g, ctx.S)
-            grid = s_grid(ctx.g, ctx.S)
+            breaks, grid = self._scale(ctx)
         except Exception as exc:  # reported through /api/health
             self.error = f"{type(exc).__name__}: {exc}"
             self.status = "error"
@@ -539,9 +565,7 @@ class App:
         instead of on the first request."""
         with self.lock:
             try:
-                from ..loop import _rev_time_matrix
-
-                _rev_time_matrix(self.ctx.g)
+                self.ctx.g.rev_time_matrix()
             except Exception:
                 pass
             try:
@@ -569,7 +593,8 @@ class App:
     def health(self) -> dict:
         from ..loop import DIRECTIONS
 
-        out = {"status": self.status, "bbox": list(NY_BBOX), "max_snap_m": MAX_SNAP_M}
+        out = {"status": self.status, "region": self.region["name"], "bbox": list(self.region["bbox"]),
+               "max_snap_m": MAX_SNAP_M}
         if self.status == "ready":
             lc = self.loop_cfg
             out.update({
@@ -598,7 +623,7 @@ class App:
         return {"results": self.geocoder.search(q)}
 
     @staticmethod
-    def _point(body: dict, name: str) -> tuple[float, float]:
+    def _point(body: dict, name: str, region: dict = NEW_YORK) -> tuple[float, float]:
         p = body.get(name)
         if not isinstance(p, (list, tuple)) or len(p) != 2 or isinstance(p[0], bool) or isinstance(p[1], bool):
             raise ApiError(400, f"'{name}' must be [lat, lon].", name)
@@ -608,11 +633,11 @@ class App:
             raise ApiError(400, f"'{name}' must be [lat, lon].", name)
         if not (math.isfinite(lat) and math.isfinite(lon)):
             raise ApiError(400, f"'{name}' must be finite numbers.", name)
-        s, w, n, e = NY_BBOX
+        s, w, n, e = region["bbox"]
         if not (s <= lat <= n and w <= lon <= e):
             which, pin = _POINT_WORDS.get(name, (name, name))
-            raise ApiError(422, f"The {which} point ({lat:.4f}, {lon:.4f}) is outside New York State. "
-                                f"Drag {pin} into New York.", name)
+            raise ApiError(422, f"The {which} point ({lat:.4f}, {lon:.4f}) is outside {region['name']}. "
+                                f"Drag {pin} into {region['name'].removesuffix(' State')}.", name)
         return lat, lon
 
     def _minutes(self, body: dict) -> float:
@@ -634,9 +659,9 @@ class App:
     def route(self, body: dict) -> dict:
         if not isinstance(body, dict):
             raise ApiError(400, "Expected a JSON object.")
-        a, b = self._point(body, "from"), self._point(body, "to")
+        a, b = self._point(body, "from", self.region), self._point(body, "to", self.region)
         ctx = self._ready()
-        from ..search import search
+        from ..search import DriveTooLong, search
 
         search_fn = self._search or search
         with self.lock:
@@ -648,10 +673,14 @@ class App:
                                         f"Drag {pin} onto a road.", name, code="snap_far",
                                    snap_m=round(d), limit_m=round(MAX_SNAP_M))
             t0 = time.monotonic()
-            if self.search_budget_s:
-                res = search_fn(ctx, a, b, time_budget_s=self.search_budget_s)
-            else:
-                res = search_fn(ctx, a, b)
+            try:
+                if self.search_budget_s:
+                    res = search_fn(ctx, a, b, time_budget_s=self.search_budget_s)
+                else:
+                    res = search_fn(ctx, a, b)
+            except DriveTooLong as exc:
+                raise ApiError(422, str(exc), code="too_long", fastest_min=round(exc.fastest_min),
+                               limit_min=round(exc.limit_min))
             search_s = time.monotonic() - t0
         if res is None:
             raise ApiError(404, "No route found between these points: they may snap to the same junction "
@@ -674,7 +703,7 @@ class App:
     def loop(self, body: dict) -> dict:
         if not isinstance(body, dict):
             raise ApiError(400, "Expected a JSON object.")
-        start = self._point(body, "start")
+        start = self._point(body, "start", self.region)
         minutes = self._minutes(body)
         from ..loop import DIRECTIONS, LoopError, Steer, loops, steer_json
 
@@ -695,7 +724,7 @@ class App:
             if has_anc == has_feat:
                 raise ApiError(400, "Anchor steer requires either 'anchor' or 'feature' (not both).")
             if has_anc:
-                anc_pt = self._point(body, "anchor")
+                anc_pt = self._point(body, "anchor", self.region)
                 st_obj = Steer(mode="anchor", point=anc_pt)
             else:
                 st_obj = Steer(mode="anchor", feature=raw_feat.strip())
@@ -755,7 +784,7 @@ class App:
     def loop_features(self, body: dict) -> dict:
         if not isinstance(body, dict):
             raise ApiError(400, "Expected a JSON object.")
-        start = self._point(body, "start")
+        start = self._point(body, "start", self.region)
         minutes = self._minutes(body)
         q = body.get("q")
         if q is not None and not isinstance(q, str):
@@ -1040,7 +1069,7 @@ def serve(port: int = DEFAULT_PORT, graph_dir: Path | None = None, score_dir: Pa
         print(format_missing_data_message(gdir, sdir, missing, cmd_name="scenic serve"), file=sys.stderr)
         return 1
 
-    app = App(loader=context_loader(graph_dir, score_dir, runtime_dir))
+    app = App(loader=context_loader(graph_dir, score_dir, runtime_dir), region=load_region(graph_dir))
     httpd = make_server(app, port, verbose)
     app.start_loading()
     host, p = httpd.server_address[:2]

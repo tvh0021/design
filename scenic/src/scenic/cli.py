@@ -192,7 +192,7 @@ def _prepare_history_handle(args):
 
 
 def cmd_route(args) -> int:
-    from .search import Context, format_table, geojson, plot_routes, result_json, search
+    from .search import Context, DriveTooLong, format_table, geojson, plot_routes, result_json, search
     from .setup_data import format_missing_data_message, missing_serve_files
 
     hist_handle = None
@@ -220,7 +220,11 @@ def cmd_route(args) -> int:
             print(str(exc), file=sys.stderr)
             return 1
 
-    res = search(ctx, args.from_, args.to, history=history_bias)
+    try:
+        res = search(ctx, args.from_, args.to, history=history_bias)
+    except DriveTooLong as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
     if res is None:
         print("no route found")
         return 1
@@ -425,6 +429,14 @@ def cmd_fetch_layers(args) -> int:
     return 0
 
 
+def cmd_region(args) -> int:
+    from . import data_dir
+    from .region import STEPS, build
+
+    base = args.base or data_dir()
+    return build(base, args.out or base / "northeast", args.steps or STEPS, args.only, args.jobs)
+
+
 def cmd_score(args) -> int:
     from .score import run
 
@@ -607,6 +619,17 @@ def main(argv: list[str] | None = None) -> int:
                     help="address of a live router (scenic serve --public, docs/PI.md) the page may plan new drives on, "
                          "e.g. https://MACHINE.TAILNET.ts.net; without it the page is ready-made drives only")
     db.set_defaults(func=cmd_demo_build)
+
+    rg = sub.add_parser("region", help="the 12-area map, Washington, DC to Maine (docs/REGION.md)")
+    rgsub = rg.add_subparsers(dest="region_cmd", required=True)
+    rgb = rgsub.add_parser("build", help="add the states around New York to a finished New York build")
+    rgb.add_argument("--base", type=Path, help="New York data folder, read only (default $SCENIC_DATA or data/)")
+    rgb.add_argument("--out", type=Path, help="data folder to write (default BASE/northeast)")
+    rgb.add_argument("--steps", nargs="+", choices=("fetch", "graph", "split", "score", "merge"),
+                     help="run only these steps (default all)")
+    rgb.add_argument("--only", nargs="+", metavar="STATE", help="limit split and score to these states, e.g. VT CT")
+    rgb.add_argument("--jobs", type=int, default=3, help="states scored at once, up to ~10 GB each (default 3)")
+    rgb.set_defaults(func=cmd_region)
 
     c = sub.add_parser("calibrate", help="write edge_delays.parquet (signal, stop and junction delays)")
     c.add_argument("--features", action="store_true", help="recount delay features from the PBF")
