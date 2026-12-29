@@ -936,6 +936,15 @@ def _history_active(history: HistoryBias | None, ctx: Context) -> bool:
     return is_history_active(history, n_edges=ctx.g.n_edges, n_moments=len(ctx.moments.id))
 
 
+def history_factors(history: HistoryBias | None, ctx: Context) -> tuple[np.ndarray | None, np.ndarray | None]:
+    """What the drives already made multiply each edge's cost and each
+    moment's points by; (None, None) without an active history."""
+    if not _history_active(history, ctx):
+        return None, None
+    return (1.0 + float(history.edge_penalty) * np.asarray(history.edge_strength, dtype=np.float64),
+            1.0 / (1.0 + float(history.moment_penalty) * np.asarray(history.moment_strength, dtype=np.float64)))
+
+
 def score_route(
     sr: ScenicRoute,
     ctx: Context,
@@ -951,19 +960,14 @@ def score_route(
     sr.scenic_min = float(np.sum(t * np.maximum(0.0, ctx.S[e] - s_fast)) / 60)
     sr.mean_S = float(np.sum(t * ctx.S[e]) / max(t.sum(), 1e-9))
     ids, pos = passed_moments(sr.route, ctx.g, ctx.moments, cfg)
+    cred = credit_passed(ids, pos, ctx.moments.m[ids], ctx.moments, cfg, t0)
+    sr.passed = [int(i) for i in ids]
+    sr.moments = [int(i) for i in cred]
+    sr.moment_pts = raw_moment_pts = moment_points(ctx.moments.m[cred], cfg)
+    sr.score = raw_score = sr.scenic_min + cfg["moment_minutes"] * raw_moment_pts
+    sr.history = None
     if not _history_active(history, ctx):
-        cred = credit_passed(ids, pos, ctx.moments.m[ids], ctx.moments, cfg, t0)
-        sr.passed = [int(i) for i in ids]
-        sr.moments = [int(i) for i in cred]
-        sr.moment_pts = moment_points(ctx.moments.m[cred], cfg)
-        sr.score = sr.scenic_min + cfg["moment_minutes"] * sr.moment_pts
-        sr.history = None
         return sr
-
-    assert history is not None
-    raw_cred = credit_passed(ids, pos, ctx.moments.m[ids], ctx.moments, cfg, t0)
-    raw_moment_pts = moment_points(ctx.moments.m[raw_cred], cfg)
-    raw_score = sr.scenic_min + cfg["moment_minutes"] * raw_moment_pts
 
     p = float(cfg.get("moment_power", 1.0))
     P = float(history.edge_penalty)
@@ -971,16 +975,10 @@ def score_route(
     H_e = np.asarray(history.edge_strength, dtype=np.float64)
     H_m = np.asarray(history.moment_strength, dtype=np.float64)
 
-    q_ids = 1.0 / (1.0 + M * H_m[ids]) if len(ids) else np.zeros(0, dtype=np.float64)
-    eff_m = ctx.moments.m[ids] * (q_ids ** (1.0 / p)) if (len(ids) and p > 0.0) else ctx.moments.m[ids]
+    eff_m = ctx.moments.m[ids] * (1.0 / (1.0 + M * H_m[ids])) ** (1.0 / p) if p > 0.0 else ctx.moments.m[ids]
     cred = credit_passed(ids, pos, eff_m, ctx.moments, cfg, t0)
-    sr.passed = [int(i) for i in ids]
     sr.moments = [int(i) for i in cred]
-    if len(cred):
-        q_cred = 1.0 / (1.0 + M * H_m[cred])
-        sr.moment_pts = float(np.sum((ctx.moments.m[cred] ** p) * q_cred))
-    else:
-        sr.moment_pts = 0.0
+    sr.moment_pts = float(np.sum((ctx.moments.m[cred] ** p) * (1.0 / (1.0 + M * H_m[cred]))))
     tot_t = float(t.sum())
     R = float(np.sum(t * H_e[e]) / tot_t) if tot_t > 0.0 else 0.0
     sr.score = (sr.scenic_min + cfg["moment_minutes"] * sr.moment_pts) / (1.0 + P * R)
@@ -1220,17 +1218,8 @@ def search(
     No route longer than cfg["max_minutes"] is built or returned. Raises
     DriveTooLong when the fastest route already takes that long."""
     g, S, mom, cfg = ctx.g, ctx.S, ctx.moments, ctx.cfg
-    hist_active = _history_active(history, ctx)
-    edge_mult = (
-        1.0 + float(history.edge_penalty) * np.asarray(history.edge_strength, dtype=np.float64)
-        if hist_active
-        else None
-    )
-    q_mom = (
-        1.0 / (1.0 + float(history.moment_penalty) * np.asarray(history.moment_strength, dtype=np.float64))
-        if hist_active
-        else None
-    )
+    edge_mult, q_mom = history_factors(history, ctx)
+    hist_active = edge_mult is not None
     secs: dict[str, float] = {}
     t_start = time.monotonic()
     truncated = False
@@ -1557,35 +1546,50 @@ def result_json(ctx: Context, res: SearchResult) -> dict:
     return out
 
 
+def point_feature(lat, lon, props: dict) -> dict:
+    return {"type": "Feature", "properties": props,
+            "geometry": {"type": "Point", "coordinates": [float(lon), float(lat)]}}
+
+
+def moment_features(ctx: Context, ids) -> list[dict]:
+    mom = ctx.moments
+    return [point_feature(mom.lat[i], mom.lon[i], {"role": "moment", "id": int(i), "type": str(mom.type[i]),
+                                                   "m": round(float(mom.m[i]), 2), "label": str(mom.label[i])})
+            for i in sorted(ids)]
+
+
+def route_feature(ctx: Context, sr: ScenicRoute, props: dict, meta=None) -> dict:
+    """The route as a LineString with `props` and its ordered edge and node
+    index paths, plus the trip history record when `meta` describes the trip."""
+    props = {**props, "edge_path": [int(e) for e in sr.edges], "node_path": [int(n) for n in sr.nodes]}
+    props["roads"] = [list(r) for r in props["roads"]]
+    if meta is not None:
+        from .history import build_history_v1_payload
+
+        props["history_v1"] = build_history_v1_payload(ctx, sr, metadata=meta)
+    return {"type": "Feature", "properties": props,
+            "geometry": {"type": "LineString", "coordinates": [list(p) for p in sr.route.geometry]}}
+
+
 def geojson(ctx: Context, res: SearchResult, *, include_history: bool = False) -> dict:
     """Fastest route and the budget picks as LineStrings (with the ordered
     edge and node index paths), and the credited moments as Points."""
     emit_history = bool(include_history or res.history is not None)
     if emit_history:
-        from .history import TripMetadata, build_history_v1_payload
+        from .history import TripMetadata
     feats = []
     rows = [("fastest", None, res.fastest)] + [(f"+{round((b - 1) * 100)}%", float(b), sr) for b, sr in res.picks.items()]
-    shown = set()
     for role, budget_ratio, sr in rows:
-        props = {"role": role, **describe(ctx, sr), "edge_path": [int(e) for e in sr.edges],
-                 "node_path": [int(n) for n in sr.nodes]}
-        props["roads"] = [list(r) for r in props["roads"]]
+        props = {"role": role, **describe(ctx, sr)}
+        meta = None
         if emit_history:
             meta = TripMetadata(
                 mode="route",
                 budget_ratio=budget_ratio,
                 metadata={"role": role, "origin": sr.origin},
             )
-            props["history_v1"] = build_history_v1_payload(ctx, sr, metadata=meta)
-        feats.append({"type": "Feature", "properties": props,
-                      "geometry": {"type": "LineString", "coordinates": [list(p) for p in sr.route.geometry]}})
-        shown |= set(sr.moments)
-    mom = ctx.moments
-    for i in sorted(shown):
-        feats.append({"type": "Feature",
-                      "properties": {"role": "moment", "id": int(i), "type": str(mom.type[i]),
-                                     "m": round(float(mom.m[i]), 2), "label": str(mom.label[i])},
-                      "geometry": {"type": "Point", "coordinates": [float(mom.lon[i]), float(mom.lat[i])]}})
+        feats.append(route_feature(ctx, sr, props, meta))
+    feats += moment_features(ctx, {i for _, _, sr in rows for i in sr.moments})
     return {"type": "FeatureCollection", "features": feats}
 
 
@@ -1615,6 +1619,26 @@ def plot_routes(ctx: Context, res: SearchResult, path: Path, title: str | None =
     """PNG map: context roads (motorway to secondary) in grey, the fastest
     route in dark grey, the budget picks in colour, and the moments the
     picks are credited with as numbered markers listed on the right."""
+    rows = [("fastest", res.fastest)] + [(f"+{round((b - 1) * 100)}%", sr) for b, sr in res.picks.items()]
+    # nested widths so shared stretches show every route: the fastest is a
+    # wide grey band underneath, then +50 %, +30 %, +15 % narrower on top
+    widths = [7.0, 1.6, 3.0, 4.6]  # fastest, +15, +30, +50
+    lines = [(sr, _MUTED if k == 0 else _PICK_COLOURS[(k - 1) % 3], widths[min(k, 3)], 3 + (len(rows) - k) if k else 2,
+              f"{role:8s}{sr.minutes:4.0f} min  {sr.ratio:.2f}x  {sr.km:4.0f} km  {sr.scenic_min:3.0f} scenic min")
+             for k, (role, sr) in enumerate(rows)]
+    ends = res.fastest.route.geometry
+    return plot_map(ctx, path, lines, rows[1:], {"A": ends[0], "B": ends[-1]},
+                    title=title or f"{res.t0 / 60:.0f}-minute fastest route and the best route under each budget",
+                    heading="Moments credited to the picks",
+                    foot="Thin grey: motorway to secondary roads. Wide grey band: fastest route. "
+                         "Dots: credited moments (water, vista, gorge, OSM viewpoint, town center).")
+
+
+def plot_map(ctx: Context, path: Path, lines: list[tuple], picks: list[tuple[str, ScenicRoute]], marks: dict,
+             *, title: str, heading: str, foot: str, pin=None, in_view=()) -> Path:
+    """PNG map of `lines` (route, colour, width, z-order, legend text) over the
+    context roads, with lettered `marks` and the `pin` at (lon, lat), and the
+    moments of the named `picks` as numbered markers listed on the right."""
     import matplotlib
 
     matplotlib.use("Agg")
@@ -1623,15 +1647,14 @@ def plot_routes(ctx: Context, res: SearchResult, path: Path, title: str | None =
     from matplotlib.collections import LineCollection
 
     g = ctx.g
-    rows = [("fastest", res.fastest)] + [(f"+{round((b - 1) * 100)}%", sr) for b, sr in res.picks.items()]
-    pts = np.concatenate([np.asarray(sr.route.geometry) for _, sr in rows])
+    pts = np.concatenate([np.asarray(sr.route.geometry) for sr, *_ in lines] + [np.asarray([p]) for p in in_view])
     lo0, la0 = pts.min(0)
     lo1, la1 = pts.max(0)
     pad_lo, pad_la = 0.06 * (lo1 - lo0) + 0.02, 0.06 * (la1 - la0) + 0.02
     lo0, lo1, la0, la1 = lo0 - pad_lo, lo1 + pad_lo, la0 - pad_la, la1 + pad_la
     aspect = 1 / np.cos(np.radians(0.5 * (la0 + la1)))
     map_w = 8.4  # inches
-    map_h = float(np.clip(map_w * aspect * (la1 - la0) / (lo1 - lo0), 3.5, 10.0))
+    map_h = float(np.clip(map_w * aspect * (la1 - la0) / max(lo1 - lo0, 1e-6), 3.5, 10.0))
     fig_w, fig_h = map_w + 4.6, max(map_h, 5.5) + 1.0
     fig = plt.figure(figsize=(fig_w, fig_h), dpi=150, facecolor=_SURFACE)
     ax = fig.add_axes([0.25 / fig_w, (fig_h - 0.6 - map_h) / fig_h, map_w / fig_w, map_h / fig_h],
@@ -1652,32 +1675,23 @@ def plot_routes(ctx: Context, res: SearchResult, path: Path, title: str | None =
             segs.append(np.column_stack([g.geom_lon[a:b], g.geom_lat[a:b]]))
         ax.add_collection(LineCollection(segs, colors=_MUTED, linewidths=0.4, zorder=1))
 
-    # nested widths so shared stretches show every route: the fastest is a
-    # wide grey band underneath, then +50 %, +30 %, +15 % narrower on top
-    handles = [None] * len(rows)
-    widths = [7.0, 1.6, 3.0, 4.6]  # fastest, +15, +30, +50
-    for k in [0] + list(range(len(rows) - 1, 0, -1)):
-        role, sr = rows[k]
+    handles = []
+    for sr, colour, width, zorder, label in lines:
         xy = np.asarray(sr.route.geometry)
-        colour = _MUTED if k == 0 else _PICK_COLOURS[(k - 1) % 3]
-        (h,) = ax.plot(xy[:, 0], xy[:, 1], color=colour, lw=widths[min(k, 3)], zorder=3 + (len(rows) - k) if k else 2,
-                       solid_capstyle="round", solid_joinstyle="round",
-                       label=f"{role:8s}{sr.minutes:4.0f} min  {sr.ratio:.2f}x  {sr.km:4.0f} km  "
-                             f"{sr.scenic_min:3.0f} scenic min")
-        handles[k] = h
-    a, b = res.fastest.route.geometry[0], res.fastest.route.geometry[-1]
-    for (x, y), lab in ((a, "A"), (b, "B")):
+        handles += ax.plot(xy[:, 0], xy[:, 1], color=colour, lw=width, zorder=zorder,
+                           solid_capstyle="round", solid_joinstyle="round", label=label)
+    for lab, (x, y) in marks.items():
         ax.plot(x, y, "o", ms=9, color=_INK, mec=_SURFACE, mew=2, zorder=10)
         ax.annotate(lab, (x, y), xytext=(7, 7), textcoords="offset points", fontsize=11, weight="bold",
                     color=_INK, zorder=11)
+    if pin is not None:
+        ax.plot(*pin, "D", ms=8, color="#b8421f", mec=_SURFACE, mew=1.5, zorder=10)
+        ax.annotate("P", pin, xytext=(7, -11), textcoords="offset points", fontsize=10, weight="bold",
+                    color="#b8421f", zorder=11)
 
     # credited moments of the picks, numbered
     mom = ctx.moments
-    shown: list[int] = []
-    for _, sr in rows[1:]:
-        for i in sr.moments:
-            if i not in shown:
-                shown.append(i)
+    shown = list(dict.fromkeys(i for _, sr in picks for i in sr.moments))
     for n, i in enumerate(shown, 1):
         ax.plot(mom.lon[i], mom.lat[i], "o", ms=7, color=_INK, mec=_SURFACE, mew=1.5, zorder=12)
         off = ((6, 4), (6, -11), (-14, 4), (-14, -11))[n % 4]
@@ -1691,23 +1705,20 @@ def plot_routes(ctx: Context, res: SearchResult, path: Path, title: str | None =
     ax.set_yticks([])
     for s in ax.spines.values():
         s.set_color(_MUTED)
-    fig.text(0.25 / fig_w, 1 - 0.35 / fig_h,
-             title or f"{res.t0 / 60:.0f}-minute fastest route and the best route under each budget",
-             fontsize=13, color=_INK, weight="bold", va="center")
+    fig.text(0.25 / fig_w, 1 - 0.35 / fig_h, title, fontsize=13, color=_INK, weight="bold", va="center")
     leg = side.legend(handles=handles, loc="upper left", bbox_to_anchor=(0, 1), fontsize=8, frameon=False,
                       labelcolor=_INK, prop={"family": "monospace", "size": 7.5}, handlelength=2.2)
     leg._legend_box.align = "left"
 
-    lines = ["Moments credited to the picks", ""]
+    text = [heading, ""]
     for n, i in enumerate(shown, 1):
-        who = ",".join(role for role, sr in rows[1:] if i in sr.moments)
+        who = ",".join(role for role, sr in picks if i in sr.moments)
         lab = str(mom.label[i])
         lab = lab if len(lab) <= 46 else lab[:45] + "..."
-        lines.append(f"{n:2d}  {lab}")
-        lines.append(f"    {mom.type[i]} {mom.m[i]:.2f}  ({who})")
-    side.text(0, 0.80, "\n".join(lines[:60]), va="top", ha="left", fontsize=7.5, family="monospace", color=_INK)
-    fig.text(0.25 / fig_w, 0.15 / fig_h, "Thin grey: motorway to secondary roads. Wide grey band: fastest route. "
-             "Dots: credited moments (water, vista, gorge, OSM viewpoint, town center).", fontsize=8, color=_INK2)
+        text.append(f"{n:2d}  {lab}")
+        text.append(f"    {mom.type[i]} {mom.m[i]:.2f}  ({who})")
+    side.text(0, 0.80, "\n".join(text[:60]), va="top", ha="left", fontsize=7.5, family="monospace", color=_INK)
+    fig.text(0.25 / fig_w, 0.15 / fig_h, foot, fontsize=8, color=_INK2)
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path, facecolor=_SURFACE)

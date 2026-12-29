@@ -28,16 +28,17 @@ from .search import (
     ScenicRoute,
     _densify,
     _history_active,
-    _INK,
-    _INK2,
-    _MUTED,
     _PICK_COLOURS,
-    _SURFACE,
     _to5070,
     describe,
     edge_arcs,
+    history_factors,
     main_roads,
+    moment_features,
     moment_stops,
+    plot_map,
+    point_feature,
+    route_feature,
     route_overlap,
     score_route,
 )
@@ -327,6 +328,16 @@ def _moment_rts(g: RoadGraph, mom, m_ids: np.ndarray, dH: np.ndarray, dR: np.nda
     return best
 
 
+def _check_snap(snap_m: float) -> None:
+    if snap_m > MAX_SNAP_M:
+        raise LoopError(
+            "snap_far",
+            "The start point is too far from the nearest road in the graph.",
+            snap_m=round(snap_m),
+            limit_m=round(MAX_SNAP_M),
+        )
+
+
 def _needed_minutes(rt_s: float, cfg: dict) -> int:
     raw = 5 * int(math.ceil(rt_s / float(cfg["target_max_rt_frac"]) / 300.0))
     return max(int(cfg["min_minutes"]), min(int(cfg["max_minutes"]), raw))
@@ -481,13 +492,7 @@ def features_in_reach(
     B = 60.0 * float(minutes)
     g, mom = ctx.g, ctx.moments
     H, snap_m = g.snap(float(start[0]), float(start[1]))
-    if snap_m > MAX_SNAP_M:
-        raise LoopError(
-            "snap_far",
-            "The start point is too far from the nearest road in the graph.",
-            snap_m=round(snap_m),
-            limit_m=round(MAX_SNAP_M),
-        )
+    _check_snap(snap_m)
     if len(mom.id) == 0:
         return []
 
@@ -631,17 +636,7 @@ def _build_candidates(
 ) -> tuple[list[_Via], np.ndarray, cKDTree, np.ndarray, np.ndarray]:
     """Return (candidates, reg_edges, reg_mid_tree, node_x5070, node_y5070)."""
     g, S, mom = ctx.g, ctx.S, ctx.moments
-    hist_active = _history_active(history, ctx)
-    q_mom = (
-        1.0 / (1.0 + float(history.moment_penalty) * np.asarray(history.moment_strength, dtype=np.float64))
-        if hist_active
-        else None
-    )
-    edge_disc_all = (
-        1.0 / (1.0 + float(history.edge_penalty) * np.asarray(history.edge_strength, dtype=np.float64))
-        if hist_active
-        else None
-    )
+    edge_mult, q_mom = history_factors(history, ctx)
     region = reach.region
     dH, dR = reach.dH, reach.dR
 
@@ -679,7 +674,7 @@ def _build_candidates(
     if len(reg_edges):
         s_reg = S[reg_edges]
         l_reg = g.length_m[reg_edges]
-        disc_reg = edge_disc_all[reg_edges] if edge_disc_all is not None else None
+        disc_reg = 1.0 / edge_mult[reg_edges] if edge_mult is not None else None
         qual = (
             (s_reg >= float(cfg["seed_min_S"]))
             & (l_reg >= float(cfg["seed_min_length_m"]))
@@ -851,12 +846,7 @@ class _LoopBuilder:
         self.dijkstras = 0
         self.built = 0
 
-        hist_active = _history_active(history, ctx)
-        edge_mult = (
-            1.0 + float(history.edge_penalty) * np.asarray(history.edge_strength, dtype=np.float64)
-            if hist_active
-            else None
-        )
+        edge_mult, _ = history_factors(history, ctx)
 
         self.nodes = np.flatnonzero(reach.region)
         self.rows = np.zeros(self.g.n_nodes, dtype=np.int32)  # node id -> row of the graphs (region only)
@@ -871,7 +861,7 @@ class _LoopBuilder:
                 if edge_mult is not None:
                     cost = cost * edge_mult[aset.edge]
                 self.graphs[lam] = aset.graph(cost)
-        if hist_active:
+        if edge_mult is not None:
             self.G0 = aset.graph(time_e)
         else:
             if 0.0 not in self.graphs:
@@ -1318,6 +1308,17 @@ def loop_bearing(g: RoadGraph, route: Route, node: int) -> tuple[float | None, f
 # Pairing, work cap, selection, and main `loops()` entry point
 
 
+def _pairings(vias: list[_Via], key: int, estimate) -> list[tuple[float, int]]:
+    """(loop time, index) of every via but `key` that `estimate` gives a loop
+    time: its faster direction, best value first."""
+    by_key: dict[int, tuple[float, int]] = {}
+    for idx, v in enumerate(vias):
+        est = estimate(v) if v.key != key else None
+        if est is not None and (v.key not in by_key or est < by_key[v.key][0]):
+            by_key[v.key] = (est, idx)
+    return sorted(by_key.values(), key=lambda pair: (-vias[pair[1]].value, pair[1]))
+
+
 def _pick_partners(
     vias: list[_Via],
     a1: _Via,
@@ -1331,46 +1332,19 @@ def _pick_partners(
     t_lo, t_hi = float(cfg["partner_tight"][0]) * B, float(cfg["partner_tight"][1]) * B
     w_lo, w_hi = float(cfg["partner_wide"][0]) * B, float(cfg["partner_wide"][1]) * B
     u_lo, u_hi = min(t_lo, w_lo), max(t_hi, w_hi)
-    tight_k = int(cfg["partner_tight_k"])
-    total_k = int(cfg["partner_k"])
 
-    by_key: dict[int, tuple[float, int]] = {}
-    for idx, a2 in enumerate(vias):
-        if a2.key == a1.key:
-            continue
+    def estimate(a2: _Via) -> float | None:
         if extra_pred is not None and not extra_pred(a2):
-            continue
-        sep = float(angdiff(a2.bearing, a1.bearing))
-        if not (sep_lo <= sep <= sep_hi):
-            continue
-        d_mid = float(d1[a2.tail])
-        if not np.isfinite(d_mid):
-            continue
-        est = a1.t_out + d_mid + a2.t_arc + a2.t_back
-        if not (u_lo <= est <= u_hi):
-            continue
-        if est < gain * max(a1.rt, a2.rt):
-            continue
-        prev = by_key.get(a2.key)
-        if prev is None or est < prev[0]:
-            by_key[a2.key] = (est, idx)
+            return None
+        if not (sep_lo <= float(angdiff(a2.bearing, a1.bearing)) <= sep_hi):
+            return None
+        est = a1.t_out + float(d1[a2.tail]) + a2.t_arc + a2.t_back
+        return est if u_lo <= est <= u_hi and est >= gain * max(a1.rt, a2.rt) else None
 
-    ordered = sorted(by_key.values(), key=lambda pair: (-vias[pair[1]].value, pair[1]))
-    chosen_idx: list[int] = []
-    chosen_set: set[int] = set()
-    for est, idx in ordered:
-        if len(chosen_idx) >= tight_k:
-            break
-        if t_lo <= est <= t_hi:
-            chosen_idx.append(idx)
-            chosen_set.add(idx)
-    for est, idx in ordered:
-        if len(chosen_idx) >= total_k:
-            break
-        if idx not in chosen_set and (w_lo <= est <= w_hi):
-            chosen_idx.append(idx)
-            chosen_set.add(idx)
-    return [vias[i] for i in chosen_idx]
+    ordered = _pairings(vias, a1.key, estimate)
+    tight = [idx for est, idx in ordered if t_lo <= est <= t_hi][: int(cfg["partner_tight_k"])]
+    wide = [idx for est, idx in ordered if w_lo <= est <= w_hi and idx not in tight]
+    return [vias[i] for i in tight + wide[: max(0, int(cfg["partner_k"]) - len(tight))]]
 
 
 def _pick_straddle_rights(
@@ -1385,32 +1359,16 @@ def _pick_straddle_rights(
     max_skew = float(cfg["straddle_max_skew_deg"])
     gain = float(cfg["partner_min_gain"])
     w_lo, w_hi = float(cfg["partner_wide"][0]) * B, float(cfg["partner_wide"][1]) * B
-    right_k = int(cfg["straddle_right_k"])
     sd_left = float(sdiff(a_left.bearing, theta))
 
-    by_key: dict[int, tuple[float, int]] = {}
-    for idx, ar in enumerate(vias):
-        if ar.key == a_left.key:
-            continue
+    def estimate(ar: _Via) -> float | None:
         sd_r = float(sdiff(ar.bearing, theta))
-        if not (off_lo <= sd_r <= off_hi):
-            continue
-        if abs(sd_left + sd_r) > max_skew:
-            continue
-        d_mid = float(d1[ar.tail])
-        if not np.isfinite(d_mid):
-            continue
-        est = a_left.t_out + d_mid + ar.t_arc + ar.t_back
-        if not (w_lo <= est <= w_hi):
-            continue
-        if est < gain * max(a_left.rt, ar.rt):
-            continue
-        prev = by_key.get(ar.key)
-        if prev is None or est < prev[0]:
-            by_key[ar.key] = (est, idx)
+        if not (off_lo <= sd_r <= off_hi) or abs(sd_left + sd_r) > max_skew:
+            return None
+        est = a_left.t_out + float(d1[ar.tail]) + ar.t_arc + ar.t_back
+        return est if w_lo <= est <= w_hi and est >= gain * max(a_left.rt, ar.rt) else None
 
-    ordered = sorted(by_key.values(), key=lambda pair: (-vias[pair[1]].value, pair[1]))
-    return [vias[idx] for _, idx in ordered[:right_k]]
+    return [vias[idx] for _, idx in _pairings(vias, a_left.key, estimate)[: int(cfg["straddle_right_k"])]]
 
 
 def _pick_anchor_partners(
@@ -1425,30 +1383,16 @@ def _pick_anchor_partners(
     sec_deg = float(cfg["anchor_partner_sector_deg"])
     want_k = int(cfg["anchor_partner_k"])
 
-    by_key: dict[int, tuple[float, int]] = {}
-    for idx, cand in enumerate(vias):
-        if cand.key == target.key:
-            continue
+    def estimate(cand: _Via) -> float | None:
         if forward:
-            d_mid = float(dists[cand.tail])
-            if not np.isfinite(d_mid):
-                continue
-            est = target.t_out + d_mid + cand.t_arc + cand.t_back
+            est = target.t_out + float(dists[cand.tail]) + cand.t_arc + cand.t_back
         else:
-            d_mid = float(dists[cand.head])
-            if not np.isfinite(d_mid):
-                continue
-            est = cand.t_out + d_mid + target.t_arc + target.t_back
-        if not (w_lo <= est <= w_hi):
-            continue
-        prev = by_key.get(cand.key)
-        if prev is None or est < prev[0]:
-            by_key[cand.key] = (est, idx)
+            est = cand.t_out + float(dists[cand.head]) + target.t_arc + target.t_back
+        return est if w_lo <= est <= w_hi else None
 
-    ordered = sorted(by_key.values(), key=lambda pair: (-vias[pair[1]].value, pair[1]))
     used_sectors: set[int] = set()
     chosen: list[_Via] = []
-    for _, idx in ordered:
+    for _, idx in _pairings(vias, target.key, estimate):
         if len(chosen) >= want_k:
             break
         sec = int(vias[idx].bearing // max(sec_deg, 1e-6))
@@ -1556,6 +1500,16 @@ def _build_note(picks: list[LoopRoute], steer: Steer, anchor: Anchor | None, cfg
     return " ".join(notes) if notes else None
 
 
+def _no_loop(minutes: int, req_dir: str | None) -> LoopError:
+    if req_dir is None:
+        return LoopError("no_loop", f"No loop fits in {minutes} min from here. Try a longer drive.")
+    return LoopError(
+        "no_loop_that_way",
+        f"No loop fits to the {DIRECTION_WORDS[req_dir].lower()} in {minutes} min. "
+        "Try a longer drive or another direction.",
+    )
+
+
 def _run_loop_pass(
     ctx: Context,
     reach: Reach,
@@ -1624,11 +1578,7 @@ def _run_loop_pass(
             if float(angdiff(v.bearing, theta)) <= cone_deg and v.rt <= rt_hi
         ]
         if not cone_idx:
-            dir_word = DIRECTION_WORDS[req_dir].lower()
-            raise LoopError(
-                "no_loop_that_way",
-                f"No loop fits to the {dir_word} in {min_disp} min. Try a longer drive or another direction.",
-            )
+            raise _no_loop(min_disp, req_dir)
         rad = math.radians(theta)
         sin_t, cos_t = math.sin(rad), math.cos(rad)
         along = np.asarray([vias[i].east * sin_t + vias[i].north * cos_t for i in cone_idx], dtype=np.float64)
@@ -1814,18 +1764,11 @@ def _run_loop_pass(
         if not acc:
             acc = [lr for lr in valid_loops if lr.off_deg is not None and lr.off_deg <= tol2 + 1e-9]
         if not acc:
-            dir_word = DIRECTION_WORDS[req_dir].lower()
-            raise LoopError(
-                "no_loop_that_way",
-                f"No loop fits to the {dir_word} in {min_disp} min. Try a longer drive or another direction.",
-            )
+            raise _no_loop(min_disp, req_dir)
         valid_loops = acc
         kept_count = len(valid_loops)
     elif not valid_loops:
-        raise LoopError(
-            "no_loop",
-            f"No loop fits in {min_disp} min from here. Try a longer drive.",
-        )
+        raise _no_loop(min_disp, None)
 
     if scoring_history is not None:
         sort_key = lambda lr: (  # noqa: E731
@@ -1841,16 +1784,7 @@ def _run_loop_pass(
     tier2 = sorted((lr for lr in valid_loops if lr.tier == 2), key=sort_key)
     picks = _select_loops(tier1 + tier2, ctx.g.length_m, norm_steer, cfg)
     if not picks:
-        if mode == "compass" and req_dir:
-            dir_word = DIRECTION_WORDS[req_dir].lower()
-            raise LoopError(
-                "no_loop_that_way",
-                f"No loop fits to the {dir_word} in {min_disp} min. Try a longer drive or another direction.",
-            )
-        raise LoopError(
-            "no_loop",
-            f"No loop fits in {min_disp} min from here. Try a longer drive.",
-        )
+        raise _no_loop(min_disp, req_dir)
 
     secs["select"] = round(time.monotonic() - t0, 3)
 
@@ -1913,19 +1847,14 @@ def loops(
     # 4.1 & 4.2 Reach cut
     t0 = time.monotonic()
     reach = compute_reach(ctx.g, (float(start[0]), float(start[1])), B, cfg)
-    if reach.snap_m > MAX_SNAP_M:
-        raise LoopError(
-            "snap_far",
-            "The start point is too far from the nearest road in the graph.",
-            snap_m=round(reach.snap_m),
-            limit_m=round(MAX_SNAP_M),
-        )
+    _check_snap(reach.snap_m)
     anchor = resolve_anchor(ctx, reach, norm_steer, cfg) if mode == "anchor" else None
     secs["reach"] = round(time.monotonic() - t0, 3)
 
     history_fallback = False
-    try:
-        picks, kept_count, built_count, dijkstra_count, pass_secs = _run_loop_pass(
+
+    def run(routing_history):
+        return _run_loop_pass(
             ctx,
             reach,
             anchor,
@@ -1935,26 +1864,17 @@ def loops(
             B,
             min_disp,
             cfg,
-            routing_history=active_history,
+            routing_history=routing_history,
             scoring_history=active_history,
         )
+
+    try:
+        picks, kept_count, built_count, dijkstra_count, pass_secs = run(active_history)
     except LoopError as exc:
         if not hist_active or exc.code not in ("no_loop", "no_loop_that_way"):
             raise
         history_fallback = True
-        picks, kept_count, built_count, dijkstra_count, pass_secs = _run_loop_pass(
-            ctx,
-            reach,
-            anchor,
-            norm_steer,
-            req_dir,
-            theta,
-            B,
-            min_disp,
-            cfg,
-            routing_history=None,
-            scoring_history=active_history,
-        )
+        picks, kept_count, built_count, dijkstra_count, pass_secs = run(None)
     secs.update(pass_secs)
 
     _label_picks(picks)
@@ -2101,18 +2021,12 @@ def result_json(ctx: Context, res: LoopResult) -> dict:
 def geojson(ctx: Context, res: LoopResult, *, include_history: bool = False) -> dict:
     emit_history = bool(include_history or res.history is not None)
     if emit_history:
-        from .history import TripMetadata, build_history_v1_payload
+        from .history import TripMetadata
     feats = []
-    shown: set[int] = set()
     steer_meta = steer_json(res.steer, res.anchor) if emit_history else None
     for rank_i, lr in enumerate(res.picks, 1):
-        props = {
-            "role": f"loop_{rank_i}",
-            **_describe_loop(ctx, lr),
-            "edge_path": [int(e) for e in lr.edges],
-            "node_path": [int(n) for n in lr.nodes],
-        }
-        props["roads"] = [list(r) for r in props["roads"]]
+        props = {"role": f"loop_{rank_i}", **_describe_loop(ctx, lr)}
+        meta = None
         if emit_history:
             meta = TripMetadata(
                 mode="loop",
@@ -2126,47 +2040,16 @@ def geojson(ctx: Context, res: LoopResult, *, include_history: bool = False) -> 
                     "steer": steer_meta,
                 },
             )
-            props["history_v1"] = build_history_v1_payload(ctx, lr, metadata=meta)
-        feats.append({
-            "type": "Feature",
-            "properties": props,
-            "geometry": {"type": "LineString", "coordinates": [list(p) for p in lr.route.geometry]},
-        })
-        shown |= set(lr.moments)
-
-    mom = ctx.moments
-    for i in sorted(shown):
-        feats.append({
-            "type": "Feature",
-            "properties": {
-                "role": "moment",
-                "id": int(i),
-                "type": str(mom.type[i]),
-                "m": round(float(mom.m[i]), 2),
-                "label": str(mom.label[i]),
-            },
-            "geometry": {"type": "Point", "coordinates": [float(mom.lon[i]), float(mom.lat[i])]},
-        })
-
-    feats.append({
-        "type": "Feature",
-        "properties": {"role": "start", "snap_m": round(res.snap_m)},
-        "geometry": {"type": "Point", "coordinates": [float(res.start[1]), float(res.start[0])]},
-    })
+        feats.append(route_feature(ctx, lr, props, meta))
+    feats += moment_features(ctx, {i for lr in res.picks for i in lr.moments})
+    feats.append(point_feature(*res.start, {"role": "start", "snap_m": round(res.snap_m)}))
     if res.anchor is not None:
-        feats.append({
-            "type": "Feature",
-            "properties": {
-                "role": "anchor",
-                "kind": res.anchor.kind,
-                "name": res.anchor.name,
-                "moved_m": round(res.anchor.moved_m),
-            },
-            "geometry": {
-                "type": "Point",
-                "coordinates": [float(res.anchor.point[1]), float(res.anchor.point[0])],
-            },
-        })
+        feats.append(point_feature(*res.anchor.point, {
+            "role": "anchor",
+            "kind": res.anchor.kind,
+            "name": res.anchor.name,
+            "moved_m": round(res.anchor.moved_m),
+        }))
     return {"type": "FeatureCollection", "features": feats}
 
 
@@ -2196,141 +2079,14 @@ def format_table(ctx: Context, res: LoopResult) -> str:
 
 def plot_loops(ctx: Context, res: LoopResult, path: Path, title: str | None = None) -> Path:
     """PNG map of the picked loops, start marker, optional anchor, and credited moments."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.patheffects as pe
-    import matplotlib.pyplot as plt
-    from matplotlib.collections import LineCollection
-
-    g = ctx.g
-    pts_list = [np.asarray(lr.route.geometry) for lr in res.picks]
-    pts_list.append(np.asarray([[res.start[1], res.start[0]]]))
-    if res.anchor is not None:
-        pts_list.append(np.asarray([[res.anchor.point[1], res.anchor.point[0]]]))
-    pts = np.concatenate(pts_list)
-    lo0, la0 = pts.min(0)
-    lo1, la1 = pts.max(0)
-    pad_lo, pad_la = 0.06 * (lo1 - lo0) + 0.02, 0.06 * (la1 - la0) + 0.02
-    lo0, lo1, la0, la1 = lo0 - pad_lo, lo1 + pad_lo, la0 - pad_la, la1 + pad_la
-    aspect = 1 / np.cos(np.radians(0.5 * (la0 + la1)))
-    map_w = 8.4
-    map_h = float(np.clip(map_w * aspect * (la1 - la0) / max(lo1 - lo0, 1e-6), 3.5, 10.0))
-    fig_w, fig_h = map_w + 4.6, max(map_h, 5.5) + 1.0
-    fig = plt.figure(figsize=(fig_w, fig_h), dpi=150, facecolor=_SURFACE)
-    ax = fig.add_axes(
-        [0.25 / fig_w, (fig_h - 0.6 - map_h) / fig_h, map_w / fig_w, map_h / fig_h],
-        facecolor=_SURFACE,
-    )
-    side = fig.add_axes(
-        [(map_w + 0.45) / fig_w, 0.4 / fig_h, 4.0 / fig_w, (fig_h - 1.0) / fig_h],
-        facecolor=_SURFACE,
-    )
-    side.axis("off")
-
-    if g.edges_table is not None and g.geom_off is not None:
-        hw = np.asarray(g.edges_table.column("highway").to_pylist(), dtype=object)
-        keep = np.isin(hw, ["motorway", "trunk", "primary", "secondary"])
-        ulo, ula = g.node_lon[g.u], g.node_lat[g.u]
-        keep &= (ulo > lo0) & (ulo < lo1) & (ula > la0) & (ula < la1)
-        segs = []
-        for e in np.flatnonzero(keep):
-            a, b = g.geom_off[e], g.geom_off[e + 1]
-            segs.append(np.column_stack([g.geom_lon[a:b], g.geom_lat[a:b]]))
-        ax.add_collection(LineCollection(segs, colors=_MUTED, linewidths=0.4, zorder=1))
-
-    handles = [None] * len(res.picks)
     widths = [4.6, 3.0, 1.8]
-    for k in range(len(res.picks) - 1, -1, -1):
-        lr = res.picks[k]
-        xy = np.asarray(lr.route.geometry)
-        colour = _PICK_COLOURS[k % len(_PICK_COLOURS)]
-        (h,) = ax.plot(
-            xy[:, 0],
-            xy[:, 1],
-            color=colour,
-            lw=widths[min(k, len(widths) - 1)],
-            zorder=3 + (len(res.picks) - k),
-            solid_capstyle="round",
-            solid_joinstyle="round",
-            label=f"{lr.label:16s}{lr.minutes:4.0f} min  {lr.km:4.0f} km  {lr.scenic_min:3.0f} scenic min",
-        )
-        handles[k] = h
-
-    sx, sy = g.node_lon[res.node], g.node_lat[res.node]
-    ax.plot(sx, sy, "o", ms=9, color=_INK, mec=_SURFACE, mew=2, zorder=10)
-    ax.annotate("S", (sx, sy), xytext=(7, 7), textcoords="offset points", fontsize=11, weight="bold", color=_INK, zorder=11)
-
-    if res.anchor is not None:
-        ax_lon, ax_lat = res.anchor.point[1], res.anchor.point[0]
-        ax.plot(ax_lon, ax_lat, "D", ms=8, color="#b8421f", mec=_SURFACE, mew=1.5, zorder=10)
-        ax.annotate("P", (ax_lon, ax_lat), xytext=(7, -11), textcoords="offset points", fontsize=10, weight="bold", color="#b8421f", zorder=11)
-
-    mom = ctx.moments
-    shown: list[int] = []
-    for lr in res.picks:
-        for i in lr.moments:
-            if i not in shown:
-                shown.append(i)
-    for n, i in enumerate(shown, 1):
-        ax.plot(mom.lon[i], mom.lat[i], "o", ms=7, color=_INK, mec=_SURFACE, mew=1.5, zorder=12)
-        off = ((6, 4), (6, -11), (-14, 4), (-14, -11))[n % 4]
-        ax.annotate(
-            str(n),
-            (mom.lon[i], mom.lat[i]),
-            xytext=off,
-            textcoords="offset points",
-            fontsize=8,
-            color=_INK,
-            zorder=13,
-            path_effects=[pe.withStroke(linewidth=2.5, foreground=_SURFACE)],
-        )
-
-    ax.set_xlim(lo0, lo1)
-    ax.set_ylim(la0, la1)
-    ax.set_aspect(aspect)
-    ax.set_xticks([])
-    ax.set_yticks([])
-    for s in ax.spines.values():
-        s.set_color(_MUTED)
-    fig.text(
-        0.25 / fig_w,
-        1 - 0.35 / fig_h,
-        title or f"{res.budget_s / 60:.0f}-minute scenic loops ({res.steer.mode})",
-        fontsize=13,
-        color=_INK,
-        weight="bold",
-        va="center",
-    )
-    leg = side.legend(
-        handles=handles,
-        loc="upper left",
-        bbox_to_anchor=(0, 1),
-        fontsize=8,
-        frameon=False,
-        labelcolor=_INK,
-        prop={"family": "monospace", "size": 7.5},
-        handlelength=2.2,
-    )
-    leg._legend_box.align = "left"
-
-    lines = ["Moments credited to the loops", ""]
-    for n, i in enumerate(shown, 1):
-        who = ",".join(lr.label for lr in res.picks if i in lr.moments)
-        lab = str(mom.label[i])
-        lab = lab if len(lab) <= 46 else lab[:45] + "..."
-        lines.append(f"{n:2d}  {lab}")
-        lines.append(f"    {mom.type[i]} {mom.m[i]:.2f}  ({who})")
-    side.text(0, 0.80, "\n".join(lines[:60]), va="top", ha="left", fontsize=7.5, family="monospace", color=_INK)
-    fig.text(
-        0.25 / fig_w,
-        0.15 / fig_h,
-        "Thin grey: motorway to secondary roads. S: start/finish. Dots: credited moments.",
-        fontsize=8,
-        color=_INK2,
-    )
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, facecolor=_SURFACE)
-    plt.close(fig)
-    return path
+    lines = [(lr, _PICK_COLOURS[k % len(_PICK_COLOURS)], widths[min(k, len(widths) - 1)], 3 + (len(res.picks) - k),
+              f"{lr.label:16s}{lr.minutes:4.0f} min  {lr.km:4.0f} km  {lr.scenic_min:3.0f} scenic min")
+             for k, lr in enumerate(res.picks)]
+    pin = (res.anchor.point[1], res.anchor.point[0]) if res.anchor is not None else None
+    return plot_map(ctx, path, lines, [(lr.label, lr) for lr in res.picks],
+                    {"S": (ctx.g.node_lon[res.node], ctx.g.node_lat[res.node])}, pin=pin,
+                    in_view=[(res.start[1], res.start[0])] + ([pin] if pin else []),
+                    title=title or f"{res.budget_s / 60:.0f}-minute scenic loops ({res.steer.mode})",
+                    heading="Moments credited to the loops",
+                    foot="Thin grey: motorway to secondary roads. S: start/finish. Dots: credited moments.")
