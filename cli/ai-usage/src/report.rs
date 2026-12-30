@@ -32,6 +32,10 @@ pub struct Window {
     /// Only for windows of a day or longer whose reset time is known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pace: Option<f64>,
+    /// Remaining quota % divided by remaining window time %, for windows of a
+    /// day or longer. Higher values mean more quota left per unit time left.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_ratio: Option<f64>,
 }
 
 impl Window {
@@ -51,6 +55,7 @@ impl Window {
             blocked: false,
             runs_out_at: None,
             pace: None,
+            remaining_ratio: None,
         }
     }
 
@@ -77,6 +82,26 @@ impl Window {
         }
         let left = (reset - now).num_seconds().clamp(0, length);
         Some(self.used_percent - 100.0 * (length - left) as f64 / length as f64)
+    }
+
+    /// See `remaining_ratio`. A window with `0%` used and no reset time, or
+    /// whose reset has already passed (e.g. a cached reading after a 429),
+    /// returns `1.0` so under-spent active windows (`> 1.0`) beat it while
+    /// over-spent ones (`< 1.0`) lose.
+    pub fn remaining_ratio_at(&self, now: DateTime<Utc>) -> Option<f64> {
+        let length = self.window_secs?;
+        if length < 24 * 3600 {
+            return None;
+        }
+        let Some(reset) = self.resets_at else {
+            return (self.used_percent == 0.0).then_some(1.0);
+        };
+        let left = (reset - now).num_seconds();
+        if left <= 0 {
+            return Some(1.0);
+        }
+        let time_left_pct = 100.0 * left.min(length) as f64 / length as f64;
+        Some(self.remaining() / time_left_pct)
     }
 
     /// Linear projection from the usage so far in this window. Skipped early
@@ -175,6 +200,7 @@ impl Report {
             w.blocked = w.remaining() < BLOCKED_BELOW_REMAINING;
             w.runs_out_at = w.project_run_out(now);
             w.pace = w.pace_at(now);
+            w.remaining_ratio = w.remaining_ratio_at(now);
         }
         self
     }
@@ -288,6 +314,26 @@ mod tests {
         assert!((r.windows[2].pace.unwrap() + 40.0).abs() < 0.1);
         // No reset time (an untouched window): no pace.
         assert!(Window::new("Weekly", 0.0, None, Some(168 * HOUR)).pace_at(Utc::now()).is_none());
+    }
+
+    #[test]
+    fn remaining_ratio_ranks_expiring_headroom_above_low_raw_usage() {
+        let now = Utc::now();
+        let at = |used: f64, left_secs: i64| {
+            Window::new("Weekly", used, Some(now + Duration::seconds(left_secs)), Some(168 * HOUR))
+                .remaining_ratio_at(now)
+        };
+        // 95% used with 2% of the week left (2.5x) beats 8% used with 83% left (1.11x).
+        let end_of_week = at(95.0, 168 * HOUR * 2 / 100).unwrap();
+        let fresh_week = at(8.0, 168 * HOUR * 83 / 100).unwrap();
+        assert!((end_of_week - 2.5).abs() < 0.01, "{end_of_week}");
+        assert!((fresh_week - 1.108).abs() < 0.01, "{fresh_week}");
+        assert!(end_of_week > fresh_week);
+        // 0% with no reset time and expired windows score 1.0; partial without reset and short windows are None.
+        assert_eq!(Window::new("Weekly", 0.0, None, Some(168 * HOUR)).remaining_ratio_at(now), Some(1.0));
+        assert_eq!(at(10.0, -1), Some(1.0));
+        assert!(Window::new("Weekly", 10.0, None, Some(168 * HOUR)).remaining_ratio_at(now).is_none());
+        assert!(Window::new("Session", 20.0, Some(now + Duration::hours(2)), Some(5 * HOUR)).remaining_ratio_at(now).is_none());
     }
 
     #[test]

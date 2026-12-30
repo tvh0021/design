@@ -1,7 +1,7 @@
 //! Terminal rendering: the summary, the per-provider detail and the compact form.
 
 use crate::hosts::tag;
-use crate::report::{HOST_PROVIDER, Report, Window, status, until};
+use crate::report::{BLOCKED_BELOW_REMAINING, HOST_PROVIDER, Report, Window, status, until};
 use chrono::{DateTime, Utc};
 
 pub struct Painter {
@@ -75,11 +75,13 @@ pub fn print_report(r: &Report, reachable: &[String], p: &Painter) {
         if let Some(t) = w.resets_at {
             line.push_str(&p.paint("2", &format!("  resets in {}", until(t))));
         }
-        if let Some(pace) = w.pace_at(Utc::now()) {
+        let now = Utc::now();
+        if let Some(pace) = w.pace_at(now) {
             let pts = pace.round() as i64;
             let side = if pts > 0 { "ahead of" } else { "behind" };
             let text = if pts == 0 { "on pace".to_string() } else { format!("{} pts {side} pace", pts.abs()) };
-            line.push_str(&p.paint("2", &format!("  {text}")));
+            let ratio = w.remaining_ratio_at(now).map(|r| format!(" ({r:.2}x left/time)")).unwrap_or_default();
+            line.push_str(&p.paint("2", &format!("  {text}{ratio}")));
         }
         if let Some(t) = w.runs_out_at {
             line.push_str(&format!("  {}", p.paint("33", &format!("runs out in ~{} at this pace", until(t)))));
@@ -95,12 +97,14 @@ pub fn print_report(r: &Report, reachable: &[String], p: &Painter) {
 }
 
 /// One line per provider with every window's usage and time to reset, as
-/// `98% - 1h11m`. A window of a day or longer also shows its pace, as
-/// `41% (+10) - 4d20h32m`: used % minus the % of the window that has passed.
+/// `98% - 1h11m`. A window of a day or longer also shows its remaining-to-time
+/// ratio, as `73% (2.42x) - 18h44m` (remaining % / time-left %).
 /// Provider-wide windows come first, then each pool with several
 /// windows as `Pool: a% - 3h2m, b% - 4d1h0m`, then single-window model caps as
-/// `Model: c% - 2d3h4m`. `Provider: ?` when it could not be read, and
-/// `host: why` for a host that could not be read.
+/// `Model: c% - 2d3h4m`. When a provider has several accounts, `Pick` lines
+/// at the end name the highest-ratio usable account for each scope.
+/// `Provider: ?` when it could not be read, and `host: why` for a host that
+/// could not be read.
 pub fn print_compact(reports: &[Report], reachable: &[String], p: &Painter) {
     for line in compact_lines(reports, reachable, p) {
         println!("{line}");
@@ -108,6 +112,10 @@ pub fn print_compact(reports: &[Report], reachable: &[String], p: &Painter) {
 }
 
 fn compact_lines(reports: &[Report], reachable: &[String], p: &Painter) -> Vec<String> {
+    compact_lines_at(reports, reachable, p, Utc::now())
+}
+
+fn compact_lines_at(reports: &[Report], reachable: &[String], p: &Painter, now: DateTime<Utc>) -> Vec<String> {
     let mut lines = Vec::new();
     for r in reports {
         let name = name(r, reachable);
@@ -121,10 +129,10 @@ fn compact_lines(reports: &[Report], reachable: &[String], p: &Painter) -> Vec<S
         }
         let cell = |w: &Window| {
             let pct = p.level(w.used_percent, &format!("{:.0}%", w.used_percent));
-            let pace = w.pace_at(Utc::now()).map(|x| format!(" ({:+})", x.round() as i64)).unwrap_or_default();
+            let ratio = w.remaining_ratio_at(now).map(|x| format!(" ({x:.2}x)")).unwrap_or_default();
             match w.resets_at {
-                Some(t) => format!("{pct}{pace} - {}", countdown(t)),
-                None => pct,
+                Some(t) => format!("{pct}{ratio} - {}", countdown_from(t, now)),
+                None => format!("{pct}{ratio}"),
             }
         };
         let mut parts: Vec<String> = r.windows.iter().filter(|w| w.pool.is_none()).map(cell).collect();
@@ -144,12 +152,132 @@ fn compact_lines(reports: &[Report], reachable: &[String], p: &Painter) -> Vec<S
         parts.extend(singles);
         lines.push(format!("{}: {}", p.paint("1", &name), parts.join(", ")));
     }
+    lines.extend(pick_lines(reports, reachable, p, now));
+    lines
+}
+
+fn short_name(r: &Report, reachable: &[String]) -> String {
+    let full = name(r, reachable);
+    let prefix = format!("{} · ", r.provider);
+    if r.account_label.is_some() {
+        full.strip_prefix(&prefix).unwrap_or(&full).to_string()
+    } else {
+        full
+    }
+}
+
+fn is_long_window(w: &Window) -> bool {
+    w.window_secs.is_some_and(|s| s >= 24 * 3600)
+}
+
+fn is_blocked(w: &Window, now: DateTime<Utc>) -> bool {
+    if w.resets_at.is_some_and(|t| t <= now) {
+        return false;
+    }
+    w.blocked || w.remaining() < BLOCKED_BELOW_REMAINING
+}
+
+/// Rank usable accounts for each provider with more than one account by their
+/// lowest `remaining_ratio` across the windows limiting each scope.
+fn pick_lines(reports: &[Report], reachable: &[String], p: &Painter, now: DateTime<Utc>) -> Vec<String> {
+    let mut providers: Vec<&str> = Vec::new();
+    for r in reports {
+        if r.provider != HOST_PROVIDER && !providers.contains(&r.provider.as_str()) {
+            providers.push(&r.provider);
+        }
+    }
+    let mut lines = Vec::new();
+    for provider in providers {
+        let group: Vec<&Report> = reports.iter().filter(|r| r.provider == provider).collect();
+        if group.len() < 2 {
+            continue;
+        }
+        let has_wide = group.iter().any(|r| r.windows.iter().any(|w| w.pool.is_none() && is_long_window(w)));
+        let mut scopes: Vec<Option<&str>> = Vec::new();
+        if has_wide {
+            scopes.push(None);
+        }
+        for w in group.iter().flat_map(|r| &r.windows) {
+            if let Some(pool) = w.pool.as_deref()
+                && is_long_window(w)
+                && !scopes.contains(&Some(pool))
+            {
+                scopes.push(Some(pool));
+            }
+        }
+        for scope in scopes {
+            let mut ranked: Vec<(String, f64)> = Vec::new();
+            let mut unread: Vec<String> = Vec::new();
+            for r in &group {
+                if r.error.is_some() {
+                    unread.push(short_name(r, reachable));
+                    continue;
+                }
+                if r.windows.is_empty() {
+                    continue;
+                }
+                if r.windows.iter().any(|w| w.pool.is_none() && is_blocked(w, now)) {
+                    continue;
+                }
+                let scoped_windows: Vec<&Window> =
+                    r.windows.iter().filter(|w| scope.is_some_and(|s| w.pool.as_deref() == Some(s))).collect();
+                if scope.is_some() && !has_wide && scoped_windows.is_empty() {
+                    continue;
+                }
+                if scoped_windows.iter().any(|w| is_blocked(w, now)) {
+                    continue;
+                }
+                let ratio = r
+                    .windows
+                    .iter()
+                    .filter(|w| w.pool.is_none() || scope.is_some_and(|s| w.pool.as_deref() == Some(s)))
+                    .filter_map(|w| w.remaining_ratio_at(now))
+                    .reduce(f64::min);
+                if let Some(score) = ratio {
+                    ranked.push((short_name(r, reachable), score));
+                }
+            }
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let label = match scope {
+                None => format!("Pick {provider}:"),
+                Some(pool) => format!("Pick {provider} ({pool}):"),
+            };
+            let unread_note = if unread.is_empty() {
+                String::new()
+            } else {
+                format!("; {} unread", unread.join(", "))
+            };
+            let body = match ranked.as_slice() {
+                [] if unread.is_empty() => "none usable".to_string(),
+                [] => format!("none readable ({} unread)", unread.join(", ")),
+                [(only, score)] if unread.is_empty() => format!("{only} ({score:.2}x, only usable)"),
+                [(only, score)] => format!("{only} ({score:.2}x, only readable{unread_note})"),
+                [(first, top), rest @ ..] => {
+                    let tied_count = 1 + rest.iter().take_while(|(_, s)| (top - s).abs() < 0.005).count();
+                    if tied_count >= 2 {
+                        let tied = ranked[..tied_count].iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
+                        let trailing = &ranked[tied_count..];
+                        if trailing.is_empty() {
+                            format!("tie at {top:.2}x ({tied}{unread_note})")
+                        } else {
+                            let others = trailing.iter().map(|(n, s)| format!("{n} {s:.2}x")).collect::<Vec<_>>().join(", ");
+                            format!("tie at {top:.2}x ({tied}) vs {others}{unread_note}")
+                        }
+                    } else {
+                        let others = rest.iter().map(|(n, s)| format!("{n} {s:.2}x")).collect::<Vec<_>>().join(", ");
+                        format!("{first} ({top:.2}x vs {others}{unread_note})")
+                    }
+                }
+            };
+            lines.push(format!("{} {body}", p.paint("1", &label)));
+        }
+    }
     lines
 }
 
 /// Time until `t` with no spaces and every unit down to minutes: "11m", "1h11m", "5d1h3m".
-fn countdown(t: DateTime<Utc>) -> String {
-    let mins = ((t - Utc::now()).num_seconds().max(0) + 59) / 60;
+fn countdown_from(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let mins = ((t - now).num_seconds().max(0) + 59) / 60;
     let (d, h, m) = (mins / 1440, mins % 1440 / 60, mins % 60);
     match (d, h) {
         (0, 0) => format!("{m}m"),
@@ -191,22 +319,101 @@ mod tests {
     }
 
     #[test]
-    fn compact_shows_pace_on_long_windows() {
+    fn compact_shows_ratio_and_picks_highest_headroom_per_scope() {
         let now = Utc::now();
         let hours = |h| Some(now + chrono::Duration::hours(h));
-        let r = Report {
+        let team = Report {
             provider: "Claude".into(),
+            account_label: Some("Team".into()),
             windows: vec![
-                Window::new("Session (5h)", 80.0, hours(4), Some(5 * 3600)),
-                Window::new("Weekly", 41.0, hours(126), Some(168 * 3600)),
-                Window::new("Weekly · Fable", 5.0, hours(126), Some(168 * 3600)).pool("Fable"),
+                Window::new("Session (5h)", 8.0, hours(1), Some(5 * 3600)),
+                Window::new("Weekly", 8.0, hours(140), Some(168 * 3600)),
+                Window::new("Weekly · Fable", 3.0, hours(140), Some(168 * 3600)).pool("Fable"),
             ],
             ..Default::default()
         };
-        assert_eq!(
-            compact_lines(&[r], &[], &Painter { color: false }),
-            ["Claude: 80% - 4h0m, 41% (+16) - 5d6h0m, Fable: 5% (-20) - 5d6h0m"]
-        );
+        let personal = Report {
+            provider: "Claude".into(),
+            account_label: Some("Personal".into()),
+            windows: vec![
+                Window::new("Session (5h)", 13.0, hours(1), Some(5 * 3600)),
+                Window::new("Weekly", 73.0, hours(18), Some(168 * 3600)),
+                Window::new("Weekly · Fable", 84.0, hours(18), Some(168 * 3600)).pool("Fable"),
+            ],
+            ..Default::default()
+        };
+        let blocked_fable = Report {
+            provider: "Claude".into(),
+            account_label: Some("Backup".into()),
+            windows: vec![
+                Window::new("Weekly", 98.0, hours(10), Some(168 * 3600)),
+                Window::new("Weekly · Fable", 10.0, hours(10), Some(168 * 3600)).pool("Fable"),
+            ],
+            ..Default::default()
+        };
+        let lines = compact_lines_at(&[team, personal, blocked_fable], &[], &Painter { color: false }, now);
+        assert_eq!(lines[0], "Claude · Team: 8% - 1h0m, 8% (1.10x) - 5d20h0m, Fable: 3% (1.16x) - 5d20h0m");
+        assert_eq!(lines[1], "Claude · Personal: 13% - 1h0m, 73% (2.52x) - 18h0m, Fable: 84% (1.49x) - 18h0m");
+        assert_eq!(lines[3], "Pick Claude: Personal (2.52x vs Team 1.10x)");
+        assert_eq!(lines[4], "Pick Claude (Fable): Personal (1.49x vs Team 1.10x)");
+    }
+
+    #[test]
+    fn pick_handles_independent_pools_and_untouched_ties() {
+        let now = Utc::now();
+        let agy = |host: &str, gemini_used: f64| Report {
+            provider: "Antigravity".into(),
+            windows: vec![
+                Window::new("Claude & GPT · Weekly", 0.0, None, Some(168 * 3600)).pool("Claude & GPT"),
+                Window::new("Gemini · Weekly", gemini_used, Some(now + chrono::Duration::hours(84)), Some(168 * 3600))
+                    .pool("Gemini"),
+            ],
+            hosts: vec![HostRef { name: host.to_string(), t3_environment: None }],
+            ..Default::default()
+        };
+        let both = ["mac".to_string(), "rpi5".to_string()];
+        let lines = compact_lines_at(&[agy("mac", 12.0), agy("rpi5", 1.0)], &both, &Painter { color: false }, now);
+        assert_eq!(lines[2], "Pick Antigravity (Claude & GPT): tie at 1.00x (Antigravity @mac, Antigravity @rpi5)");
+        assert_eq!(lines[3], "Pick Antigravity (Gemini): Antigravity @rpi5 (1.98x vs Antigravity @mac 1.76x)");
+    }
+
+    #[test]
+    fn pick_treats_expired_windows_as_reset_and_labels_unread_accounts() {
+        let now = Utc::now();
+        let past = Some(now - chrono::Duration::minutes(6));
+        let later = Some(now + chrono::Duration::hours(84));
+        let expired = Report {
+            provider: "Claude".into(),
+            account_label: Some("A".into()),
+            windows: vec![
+                Window::new("Session (5h)", 98.0, past, Some(5 * 3600)),
+                Window::new("Weekly", 50.0, past, Some(168 * 3600)),
+            ],
+            ..Default::default()
+        };
+        let active = Report {
+            provider: "Claude".into(),
+            account_label: Some("B".into()),
+            windows: vec![Window::new("Weekly", 60.0, later, Some(168 * 3600))],
+            ..Default::default()
+        };
+        let lines = compact_lines_at(&[expired, active], &[], &Painter { color: false }, now);
+        assert_eq!(lines[2], "Pick Claude: A (1.00x vs B 0.80x)");
+
+        let codex_ok = Report {
+            provider: "Codex".into(),
+            account_label: Some("Personal".into()),
+            windows: vec![Window::new("Weekly", 10.0, later, Some(168 * 3600))],
+            ..Default::default()
+        };
+        let codex_err = Report {
+            provider: "Codex".into(),
+            account_label: Some("RIT".into()),
+            error: Some("token expired".into()),
+            ..Default::default()
+        };
+        let codex_lines = compact_lines_at(&[codex_ok, codex_err], &[], &Painter { color: false }, now);
+        assert_eq!(codex_lines[2], "Pick Codex: Personal (1.80x, only readable; RIT unread)");
     }
 
     #[test]
