@@ -840,7 +840,7 @@ ${TILE_GLSL}
   function render(w, h, currentDpr, cx, cy, r, rot, atmosphere = 1) {
     if (!isLoaded) return;
     redraw = () => render(w, h, currentDpr, cx, cy, r, rot, atmosphere);
-    const view = `globe ${w} ${h} ${currentDpr} ${cx} ${cy} ${r} ${rot} ${atmosphere}`;
+    const view = `globe ${w} ${h} ${currentDpr} ${cx} ${cy} ${r} ${rot} ${atmosphere} ${tiles && tiles.fineOnly()}`;
     if (view === shown) return;
     shown = view;
     gl.viewport(0, 0, glCanvas.width, glCanvas.height);
@@ -874,7 +874,7 @@ ${TILE_GLSL}
   function renderRobinson(w, h, currentDpr, originX, originY, scale, centerLngDeg) {
     if (!isLoaded || !rob) return false;
     redraw = () => renderRobinson(w, h, currentDpr, originX, originY, scale, centerLngDeg);
-    const view = `map ${w} ${h} ${currentDpr} ${originX} ${originY} ${scale} ${centerLngDeg}`;
+    const view = `map ${w} ${h} ${currentDpr} ${originX} ${originY} ${scale} ${centerLngDeg} ${tiles && tiles.fineOnly()}`;
     if (view === shown) return true;
     shown = view;
     gl.viewport(0, 0, glCanvas.width, glCanvas.height);
