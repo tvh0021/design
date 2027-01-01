@@ -15,6 +15,7 @@ import {
 } from './rotation.js';
 import { createWindLayer, windTint } from './wind.js';
 import { prepareLines, traceGlobe, traceFlat } from './lines.js';
+import { createTileLayer, tilesInView, TILE_GLSL } from './tiles.js';
 
 /**
  * Resolves D3 and TopoJSON from options, global scope, or window.
@@ -234,6 +235,8 @@ export const SHORT_ROUTE_SPAN = 0.22;
 export const RESELECT_EVERY = 6;
 /** ...and only the most populous MOVING_CANDIDATES cities are considered. */
 export const MOVING_CANDIDATES = 1500;
+/** While the view moves, the terrain tiles it needs are worked out once in this many frames. */
+const TILES_EVERY = 6;
 
 const EARTH_RADIUS_KM = 6371.0088;
 
@@ -368,7 +371,7 @@ export function decodeLut16(hiNorm, loNorm) {
 
 const ROBINSON_FS_BODY = `
     varying vec2 v_uv;
-
+${TILE_GLSL}
     uniform sampler2D u_texture;
     uniform sampler2D u_lut;
     uniform vec2 u_resolution;
@@ -416,7 +419,9 @@ const ROBINSON_FS_BODY = `
       // where the GPU picks its smallest mipmap, drawing a dashed seam.
       float texU = lambda / (2.0 * PI) + 0.5;
       float texV = clamp(0.5 - phi / PI, 0.001, 0.999);
-      vec3 color = texture2D(u_texture, vec2(texU, texV)).rgb * 0.92;
+      vec2 uv = vec2(fract(texU), texV);
+      vec3 color = (u_fineOnly ? fineDetail(u_texture, uv)
+        : detail(texture2D(u_texture, vec2(texU, texV)).rgb, uv, u_scale * lh.y)) * 0.92;
 
       float alpha = clamp(min(edgeX, edgeY) + 0.5, 0.0, 1.0) * 0.9;
       gl_FragColor = vec4(color * alpha, alpha); // premultiplied
@@ -428,23 +433,11 @@ export function getRobinsonFragmentSource() {
   return ROBINSON_FS_BODY;
 }
 
-/** Pixels uploaded per frame while a large terrain texture is brought in. */
-const TEXTURE_STRIP_PIXELS = 16384 * 128;
-
-/**
- * True when the view is close enough for the 16k terrain to add detail: the 8k
- * texture has 8192 / 2 pi texels per radian, and the switch comes at 70% of
- * that, in device pixels per radian at the centre, so it is in before it shows.
- */
-export function needsUltra(pxPerRadian) {
-  return pxPerRadian > 0.7 * 8192 / (2 * Math.PI);
-}
-
 /**
  * WebGL Physical Terrain Layer
  * Raymarches NOAA ETOPO1 relief on a true sphere beneath vector borders.
  */
-function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUrl, onLoaded, robinsonLut, hiResUrl, ultraUrl, robinsonRow) {
+function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUrl, onLoaded, robinsonLut, tilesUrl, robinsonRow) {
   if (typeof document === 'undefined') return null;
 
   const glCanvas = document.createElement('canvas');
@@ -466,7 +459,9 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
   // Every shader here writes colour already multiplied by alpha. iOS Safari
   // composites the canvas that way even when asked for premultipliedAlpha:
   // false, which turned the faint atmosphere into a solid blue ring.
-  const gl = glCanvas.getContext('webgl', { alpha: true, antialias: true, premultipliedAlpha: true });
+  // No antialiasing: the shaders soften their own edges, and it would hold a
+  // second, four times larger copy of the canvas.
+  const gl = glCanvas.getContext('webgl', { alpha: true, antialias: false, premultipliedAlpha: true });
   if (!gl) {
     if (glCanvas.parentElement) glCanvas.parentElement.removeChild(glCanvas);
     return null;
@@ -491,7 +486,7 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
 
   const fsSource = precisionHeader + `
     varying vec2 v_uv;
-
+${TILE_GLSL}
     uniform sampler2D u_texture;
     uniform vec2 u_resolution;
     uniform vec2 u_center;
@@ -533,19 +528,23 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
       float phi = asin(clamp(geo.z, -1.0, 1.0));
       float lambda = atan(geo.y, geo.x);
 
+      float uA = lambda / (2.0 * PI) + 0.5;
+      float texV = clamp(0.5 - phi / PI, 0.001, 0.999);
+      #ifdef FINE_ONLY
+      vec3 ground = fineDetail(u_texture, vec2(uA, texV));
+      #else
       // atan() jumps by 2*pi at the antimeridian. Sampling across that jump
       // makes the GPU pick its smallest mipmap for the pixels on it, which drew
       // a dashed seam down the Pacific. uB is the same longitude with its jump
       // moved to the prime meridian. Each is sampled where it is smooth and the
       // two are cross-faded around 90 degrees east and west, where both are.
-      float uA = lambda / (2.0 * PI) + 0.5;
       float uB = fract(uA + 0.5) - 0.5;
-      float texV = clamp(0.5 - phi / PI, 0.001, 0.999);
       float nearSeam = smoothstep(0.4, 0.6, abs(lambda) / PI);
-      vec4 texColor = mix(
-        texture2D(u_texture, vec2(uA, texV)),
-        texture2D(u_texture, vec2(uB, texV)),
-        nearSeam);
+      vec3 ground = detail(mix(
+        texture2D(u_texture, vec2(uA, texV)).rgb,
+        texture2D(u_texture, vec2(uB, texV)).rgb,
+        nearSeam), vec2(uA, texV), u_radius * z * cos(phi));
+      #endif
 
       float diff = clamp(dot(sphereNorm, lightDir), 0.0, 1.0) * 0.45 + 0.55;
 
@@ -557,7 +556,7 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
       float edge = smoothstep(1.0, 1.0 - 1.5 / u_radius, sqrt(r2));
       float rimLit = clamp(dot(normalize(p + 1e-6), normalize(lightDir.xy)) * 0.5 + 0.5, 0.0, 1.0);
       float rimA = (0.10 + 0.50 * rimLit * rimLit) * u_atmosphere;
-      vec3 color = mix(texColor.rgb * diff, AIR, haze);
+      vec3 color = mix(ground * diff, AIR, haze);
       gl_FragColor = mix(vec4(AIR * rimA, rimA), vec4(color * 0.88, 0.88), edge); // premultiplied
     }
   `;
@@ -591,11 +590,19 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
     return prog;
   }
 
-  const program = createProgram(fsSource);
-  if (!program) return null;
+  // The globe has a second program for views that level 2 tiles fill. Branching
+  // in one shader would cost the texture reads of both sides.
+  const globe = [fsSource, `#define FINE_ONLY\n${fsSource}`].map((src) => {
+    const prog = createProgram(src);
+    if (!prog) return null;
+    const u = (name) => gl.getUniformLocation(prog, name);
+    return {
+      prog, posLoc: gl.getAttribLocation(prog, 'a_position'), uRes: u('u_resolution'), uCenter: u('u_center'),
+      uRadius: u('u_radius'), uGeoFromCamera: u('u_geoFromCamera'), uAtmosphere: u('u_atmosphere'), uLoaded: u('u_loaded')
+    };
+  });
+  if (!globe[0]) return null;
   const robinsonProgram = robinsonLut ? createProgram(fsRobinsonSource) : null;
-
-  gl.useProgram(program);
 
   const quad = new Float32Array([
     -1, -1,
@@ -609,16 +616,12 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
   gl.bindBuffer(gl.ARRAY_BUFFER, buf);
   gl.bufferData(gl.ARRAY_BUFFER, quad, gl.STATIC_DRAW);
 
-  const posLoc = gl.getAttribLocation(program, 'a_position');
-  gl.enableVertexAttribArray(posLoc);
-  gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
-
-  const uRes = gl.getUniformLocation(program, 'u_resolution');
-  const uCenter = gl.getUniformLocation(program, 'u_center');
-  const uRadius = gl.getUniformLocation(program, 'u_radius');
-  const uGeoFromCamera = gl.getUniformLocation(program, 'u_geoFromCamera');
-  const uAtmosphere = gl.getUniformLocation(program, 'u_atmosphere');
-  const uLoaded = gl.getUniformLocation(program, 'u_loaded');
+  for (const prog of [globe[0].prog, globe[1] && globe[1].prog, robinsonProgram]) {
+    if (!prog) continue;
+    gl.useProgram(prog);
+    gl.uniform1i(gl.getUniformLocation(prog, 'u_page'), 2);
+    gl.uniform1i(gl.getUniformLocation(prog, 'u_atlas'), 3);
+  }
 
   let rob = null;
   let lutTexture = null;
@@ -628,7 +631,7 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
       posLoc: gl.getAttribLocation(robinsonProgram, 'a_position'),
       uTexture: u('u_texture'), uLut: u('u_lut'), uRes: u('u_resolution'), uOrigin: u('u_origin'),
       uScale: u('u_scale'), uCenterLng: u('u_centerLng'), uYMax: u('u_yMax'), uXMax: u('u_xMax'),
-      uLutSize: u('u_lutSize'), uLoaded: u('u_loaded')
+      uLutSize: u('u_lutSize'), uLoaded: u('u_loaded'), uFineOnly: u('u_fineOnly')
     };
     lutTexture = gl.createTexture();
     gl.activeTexture(gl.TEXTURE1);
@@ -737,14 +740,14 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
     }
   }
 
-  let texture = gl.createTexture();
+  const texture = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, texture);
   gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([13, 20, 36, 255]));
 
   let isLoaded = false;
-  let hiResActive = false;
-  let ultraActive = false;
   let destroyed = false;
+  let tiles = null;
+  let redraw = null; // repeats the last globe or map frame
   // What the canvas shows now; an identical request is not drawn again.
   let shown = '';
 
@@ -759,13 +762,9 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
     if (isPot(texW) && isPot(texH)) {
       gl.generateMipmap(gl.TEXTURE_2D);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
-      // Anisotropic filtering on the 16k texture is pathological on ANGLE's
-      // Metal backend (one frame took tens of seconds on an M1 Max; the same
-      // texture with plain trilinear mipmaps drew at full speed), so it is
-      // only enabled up to 8k.
       const aniso = gl.getExtension('EXT_texture_filter_anisotropic')
         || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
-      if (aniso && texW <= 8192) {
+      if (aniso) {
         const maxAniso = gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) || 1;
         gl.texParameterf(gl.TEXTURE_2D, aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(4, maxAniso));
       }
@@ -775,66 +774,18 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   }
 
-  // Uploads an image into a new texture and swaps it in when it is complete.
-  // A large image goes up a strip per frame, because one 16k upload holds the
-  // main thread for over half a second. The texture in use stays until then,
-  // so running out of memory only means the upgrade does not happen.
-  function uploadTexture(img, onDone) {
-    const texW = img.width;
-    const texH = img.height;
-    const next = gl.createTexture();
-    const bindNext = () => {
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, next);
-      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
-    };
-    const finish = (ok) => {
-      if (img.close) img.close();
-      if (!ok || destroyed) {
-        gl.deleteTexture(next);
-        if (!destroyed) onDone(false);
-        return;
-      }
-      bindNext();
-      finishTexture(texW, texH);
-      gl.deleteTexture(texture);
-      texture = next;
-      shown = '';
-      onDone(true);
-    };
-    // Drain stale errors so the check below reflects this upload. Bounded: a
-    // lost context reports CONTEXT_LOST_WEBGL forever.
-    for (let n = 0; n < 8 && gl.getError() !== gl.NO_ERROR; n++) { /* drain */ }
-    bindNext();
-    const inStrips = texW > 4096 && !!img.close && typeof requestAnimationFrame === 'function';
-    if (!inStrips) {
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
-      finish(gl.getError() !== gl.OUT_OF_MEMORY);
-      return;
-    }
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, texW, texH, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-    if (gl.getError() === gl.OUT_OF_MEMORY) { finish(false); return; }
-    const rows = Math.max(1, Math.floor(TEXTURE_STRIP_PIXELS / texW));
-    const strip = (y) => {
-      if (destroyed) { finish(false); return; }
-      if (y >= texH) { finish(true); return; }
-      createImageBitmap(img, 0, y, texW, Math.min(rows, texH - y)).then((part) => {
-        requestAnimationFrame(() => {
-          if (!destroyed) {
-            bindNext();
-            gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, y, gl.RGBA, gl.UNSIGNED_BYTE, part);
-          }
-          part.close();
-          strip(y + rows);
-        });
-      }, () => finish(false));
-    };
-    strip(0);
+  function uploadTexture(img) {
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    finishTexture(img.width, img.height);
+    if (img.close) img.close();
   }
 
   // Decodes away from the main thread. An ImageBitmap keeps its pixels, where
   // an <img> is decoded a second time, on the main thread, when it is uploaded.
-  function loadImage(url, onReady, onFail, inWorker = false) {
+  function loadImage(url, onReady, onFail) {
     const viaElement = () => {
       const img = new Image();
       img.crossOrigin = 'anonymous';
@@ -846,84 +797,34 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
       img.src = url;
     };
     if (typeof createImageBitmap !== 'function' || typeof fetch !== 'function') { viaElement(); return; }
-    const viaBitmap = () => {
-      fetch(url)
-        .then((r) => { if (!r.ok) throw new Error(`HTTP error ${r.status}`); return r.blob(); })
-        .then((blob) => createImageBitmap(blob))
-        .then(onReady, viaElement);
-    };
-    if (!inWorker || typeof Worker !== 'function') { viaBitmap(); return; }
-    let worker = null;
-    try {
-      worker = new Worker(new URL('./image-worker.js', import.meta.url));
-    } catch (e) {
-      viaBitmap();
-      return;
-    }
-    worker.onmessage = (e) => {
-      worker.terminate();
-      if (e.data && e.data.image) onReady(e.data.image); else viaBitmap();
-    };
-    worker.onerror = () => { worker.terminate(); viaBitmap(); };
-    worker.postMessage(new URL(url, document.baseURI).href);
+    fetch(url)
+      .then((r) => { if (!r.ok) throw new Error(`HTTP error ${r.status}`); return r.blob(); })
+      .then((blob) => createImageBitmap(blob))
+      .then(onReady, viaElement);
   }
 
-  // The high-res texture is a progressive upgrade: only fetched once the base
-  // texture is showing, and only on GPUs that can hold it. Devices that report
-  // low memory (Chrome's navigator.deviceMemory) keep the base texture.
-  function canUseHiRes() {
-    if (!hiResUrl) return false;
-    const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0;
-    if (maxTex < 8192) return false;
-    const mem = typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined;
-    if (typeof mem === 'number' && mem < 4) return false;
-    return true;
+  // Finest tile level this device may use: none on GPUs that cannot hold the
+  // atlas or with little memory (Chrome's navigator.deviceMemory), the 8k map's
+  // on touch devices, the 16k map's elsewhere.
+  function finestLevel() {
+    const mem = (typeof navigator !== 'undefined' && navigator.deviceMemory) || 8;
+    if (!tilesUrl || (gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0) < 8192 || mem < 4) return 0;
+    const touch = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+      && window.matchMedia('(hover: none)').matches;
+    return touch || mem < 8 ? 1 : 2;
   }
+  const maxLevel = finestLevel();
 
-  // The 16k ultra-res texture is a progressive upgrade: only fetched once the 8k
-  // texture is uploaded, and only on desktop GPUs with ample VRAM. A 16384x8192 RGBA
-  // texture with mipmaps consumes ~680 MB of GPU memory, so gates are strict:
-  // - MAX_TEXTURE_SIZE must be at least 16384
-  // - navigator.deviceMemory must be undefined or >= 8
-  // - Must not be a touch device (window.matchMedia('(hover: none)').matches is false)
-  function canUseUltra() {
-    if (!ultraUrl) return false;
-    const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE) || 0;
-    if (maxTex < 16384) return false;
-    const mem = typeof navigator !== 'undefined' ? navigator.deviceMemory : undefined;
-    if (typeof mem === 'number' && mem < 8) return false;
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      if (window.matchMedia('(hover: none)').matches) return false;
-    }
-    return true;
-  }
-
-  const loaded = () => { if (typeof onLoaded === 'function') onLoaded(); };
-  loadImage(textureUrl, (img) => uploadTexture(img, (ok) => {
-    if (!ok) return;
+  loadImage(textureUrl, (img) => {
+    if (destroyed) return;
+    uploadTexture(img);
     isLoaded = true;
-    loaded();
-    if (!canUseHiRes()) return;
-    loadImage(hiResUrl, (hi) => uploadTexture(hi, (hiOk) => {
-      if (!hiOk) return;
-      hiResActive = true;
-      loaded(); // draws, and so asks for the 16k tier if the view is close enough
-    }), null, true);
-  }), () => {
+    // Made even where no tiles are allowed: the shaders need its empty page table, or they would draw black.
+    tiles = createTileLayer(gl, { url: tilesUrl, onTile: () => { shown = ''; if (redraw) redraw(); } });
+    if (typeof onLoaded === 'function') onLoaded();
+  }, () => {
     isLoaded = false;
   });
-
-  // Fetches the 16k texture the first time the view is close enough to show it.
-  let ultraAsked = false;
-  function wantDetail(pxPerRadian) {
-    if (ultraAsked || !hiResActive || !needsUltra(pxPerRadian) || !canUseUltra()) return;
-    ultraAsked = true;
-    loadImage(ultraUrl, (ultra) => uploadTexture(ultra, (ok) => {
-      if (!ok) return;
-      ultraActive = true;
-      loaded();
-    }), null, true);
-  }
 
   function resize(newW, newH, newDpr) {
     glCanvas.width = Math.round(newW * newDpr);
@@ -938,29 +839,30 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
 
   function render(w, h, currentDpr, cx, cy, r, rot, atmosphere = 1) {
     if (!isLoaded) return;
-    wantDetail(r * currentDpr);
-    const view = `globe ${w} ${h} ${currentDpr} ${cx} ${cy} ${r} ${rot} ${atmosphere}`;
+    redraw = () => render(w, h, currentDpr, cx, cy, r, rot, atmosphere);
+    const view = `globe ${w} ${h} ${currentDpr} ${cx} ${cy} ${r} ${rot} ${atmosphere} ${tiles && tiles.fineOnly()}`;
     if (view === shown) return;
     shown = view;
     gl.viewport(0, 0, glCanvas.width, glCanvas.height);
     gl.clearColor(0, 0, 0, 0);
     gl.clear(gl.COLOR_BUFFER_BIT);
 
-    gl.useProgram(program);
+    const p = (tiles && tiles.fineOnly() && globe[1]) || globe[0];
+    gl.useProgram(p.prog);
     gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.enableVertexAttribArray(posLoc);
-    gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+    gl.enableVertexAttribArray(p.posLoc);
+    gl.vertexAttribPointer(p.posLoc, 2, gl.FLOAT, false, 0, 0);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, texture);
-    gl.uniform2f(uRes, w * currentDpr, h * currentDpr);
-    gl.uniform2f(uCenter, cx * currentDpr, cy * currentDpr);
-    gl.uniform1f(uRadius, r * currentDpr);
-    gl.uniform1f(uLoaded, isLoaded ? 1.0 : 0.0);
+    gl.uniform2f(p.uRes, w * currentDpr, h * currentDpr);
+    gl.uniform2f(p.uCenter, cx * currentDpr, cy * currentDpr);
+    gl.uniform1f(p.uRadius, r * currentDpr);
+    gl.uniform1f(p.uLoaded, isLoaded ? 1.0 : 0.0);
 
     // Row-major M (geographic -> camera) read as column-major is its transpose,
     // which is the camera -> geographic matrix the shader wants.
-    gl.uniformMatrix3fv(uGeoFromCamera, false, new Float32Array(eulerToMatrix(rot)));
-    gl.uniform1f(uAtmosphere, atmosphere);
+    gl.uniformMatrix3fv(p.uGeoFromCamera, false, new Float32Array(eulerToMatrix(rot)));
+    gl.uniform1f(p.uAtmosphere, atmosphere);
 
     gl.drawArrays(gl.TRIANGLES, 0, 6);
   }
@@ -971,8 +873,8 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
    */
   function renderRobinson(w, h, currentDpr, originX, originY, scale, centerLngDeg) {
     if (!isLoaded || !rob) return false;
-    wantDetail(scale * currentDpr);
-    const view = `map ${w} ${h} ${currentDpr} ${originX} ${originY} ${scale} ${centerLngDeg}`;
+    redraw = () => renderRobinson(w, h, currentDpr, originX, originY, scale, centerLngDeg);
+    const view = `map ${w} ${h} ${currentDpr} ${originX} ${originY} ${scale} ${centerLngDeg} ${tiles && tiles.fineOnly()}`;
     if (view === shown) return true;
     shown = view;
     gl.viewport(0, 0, glCanvas.width, glCanvas.height);
@@ -997,6 +899,7 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
     gl.uniform1f(rob.uXMax, robinsonLut.xMax);
     gl.uniform1f(rob.uLutSize, robinsonLut.size);
     gl.uniform1f(rob.uLoaded, 1.0);
+    gl.uniform1i(rob.uFineOnly, tiles && tiles.fineOnly() ? 1 : 0);
     gl.drawArrays(gl.TRIANGLES, 0, 6);
     gl.activeTexture(gl.TEXTURE0);
     return true;
@@ -1010,6 +913,7 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
   function renderMorph(w, h, unroll, cx, cy, r, rot, originX, originY, scale, centerLngDeg) {
     if (!isLoaded || !mesh) return false;
     shown = '';
+    redraw = null;
     gl.viewport(0, 0, glCanvas.width, glCanvas.height);
     gl.clearColor(0, 0, 0, 0);
     gl.clearDepth(1);
@@ -1041,6 +945,7 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
 
   function destroy() {
     destroyed = true;
+    if (tiles) tiles.destroy();
     if (glCanvas.parentElement) {
       glCanvas.parentElement.removeChild(glCanvas);
     }
@@ -1058,9 +963,10 @@ function initWebGLTerrain(container, parentCanvas, width, height, dpr, textureUr
     hasRobinson: () => !!rob,
     destroy,
     isLoaded: () => isLoaded,
-    isHiRes: () => hiResActive,
-    isUltra: () => ultraActive,
-    canUseUltra
+    // Fetches the close-up tiles a view needs; arguments as for tilesInView.
+    wantTiles: (invert, w, h, density) => { if (tiles) tiles.want(tilesInView(invert, w, h, density, maxLevel)); },
+    pendingTiles: () => (tiles ? tiles.pending() : 0),
+    tileLevel: () => (tiles ? tiles.level() : 0)
   };
 }
 
@@ -1444,10 +1350,8 @@ export function createGlobeRenderer(containerElement, worldTopology, options = {
   // Initialize WebGL ETOPO terrain layer if enabled
   const terrainEnabled = options.terrain !== false;
   const terrainUrl = options.terrainTextureUrl || 'data/etopo.jpg';
-  // Progressive 8k upgrade; pass terrainHiResUrl: null to disable.
-  const terrainHiResUrl = options.terrainHiResUrl === undefined ? 'data/etopo-8k.jpg' : options.terrainHiResUrl;
-  // Progressive 16k upgrade; pass terrainUltraUrl: null to disable.
-  const terrainUltraUrl = options.terrainUltraUrl === undefined ? 'data/etopo-16k.jpg' : options.terrainUltraUrl;
+  // Close-up tiles; pass terrainTilesUrl: null to do without.
+  const terrainTilesUrl = options.terrainTilesUrl === undefined ? 'data/tiles' : options.terrainTilesUrl;
   let webglTerrain = null;
 
   if (terrainEnabled) {
@@ -1456,7 +1360,7 @@ export function createGlobeRenderer(containerElement, worldTopology, options = {
     try { robinsonLut = buildRobinsonLut(d3); } catch (e) { robinsonLut = null; }
     webglTerrain = initWebGLTerrain(containerElement, canvas, width, height, initDpr, terrainUrl, () => {
       render();
-    }, robinsonLut, terrainHiResUrl, terrainUltraUrl, robinsonRow);
+    }, robinsonLut, terrainTilesUrl, robinsonRow);
   }
 
   // Interaction/animation state (read by render() to pick the detail level)
@@ -1621,6 +1525,7 @@ export function createGlobeRenderer(containerElement, worldTopology, options = {
   // Asks for a redraw in the next frame. Any redraw before then serves it, so
   // an overlay animating while the camera moves does not double the work.
   let pendingRender = null;
+  let tileFrame = 0;
   function requestRender() {
     if (typeof requestAnimationFrame === 'undefined') { render(); return; }
     if (pendingRender === null) {
@@ -1678,6 +1583,17 @@ export function createGlobeRenderer(containerElement, worldTopology, options = {
     const [cx, cy] = activeProj.translate();
     const r = activeProj.scale();
     const rot = activeProj.rotate();
+
+    // The tiles in view change little from frame to frame, so a moving view asks now and then.
+    tileFrame = moving ? tileFrame + 1 : 0;
+    if (webglTerrain && webglTerrain.isLoaded() && !morph && tileFrame % TILES_EVERY === 0) {
+      webglTerrain.wantTiles(activeProj.invert, width, height, isRobinson && robinsonRow
+        ? (x, y, lat) => { // nothing beyond the map's edge, where invert() wraps to the far side
+          const halfWidth = r * robinsonRow(lat)[0];
+          return Math.abs(x - cx) > halfWidth ? 0 : halfWidth * dpr / Math.PI;
+        }
+        : (x, y, lat) => Math.sqrt(Math.max(0, r * r - (x - cx) ** 2 - (y - cy) ** 2)) * dpr * Math.cos(lat * Math.PI / 180));
+    }
 
     // Render WebGL terrain: raymarched sphere (orthographic) or flat inverse-mapped map (Robinson)
     let hasTerrain = false;
@@ -1906,10 +1822,11 @@ export function createGlobeRenderer(containerElement, worldTopology, options = {
     // 4a. Quiet limb: lines fade to nothing over the outer LIMB_FADE_DEG of the
     // globe, where foreshortening packs them into a tangle. Without terrain
     // the ocean disc lives on this canvas too, so a thin air ring is drawn instead.
-    if (!isRobinson && r > 0 && typeof ctx.createRadialGradient === 'function') {
+    const inner = r * Math.sin((90 - LIMB_FADE_DEG) * Math.PI / 180);
+    const limbShows = Math.hypot(Math.max(cx, width - cx), Math.max(cy, height - cy)) > inner;
+    if (!isRobinson && r > 0 && limbShows && typeof ctx.createRadialGradient === 'function') {
       ctx.save();
       if (hasTerrain) {
-        const inner = r * Math.sin((90 - LIMB_FADE_DEG) * Math.PI / 180);
         const fade = ctx.createRadialGradient(cx, cy, inner, cx, cy, r);
         fade.addColorStop(0, 'rgba(0, 0, 0, 0)');
         fade.addColorStop(1, 'rgba(0, 0, 0, 1)');
@@ -3679,9 +3596,9 @@ export function createGlobeRenderer(containerElement, worldTopology, options = {
     getScale: () => getActiveProjection().scale(),
     getProjection: () => getActiveProjection(),
     getCanvas: () => canvas,
-    // Terrain texture tier currently uploaded: 'none' | 'base' | 'hires' | 'ultra'.
-    getTerrainTier: () => !webglTerrain || !webglTerrain.isLoaded() ? 'none'
-      : webglTerrain.isUltra() ? 'ultra' : webglTerrain.isHiRes() ? 'hires' : 'base',
+    // Finest terrain in the view: 'none' | 'base' | 'hires' (8k) | 'ultra' (16k).
+    getTerrainTier: () => (!webglTerrain || !webglTerrain.isLoaded() ? 'none'
+      : ['base', 'hires', 'ultra'][webglTerrain.tileLevel()]),
     getTerrain: () => webglTerrain,
     getWindLayer: () => windLayer
   };

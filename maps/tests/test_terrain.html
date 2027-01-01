@@ -31,7 +31,7 @@ for (let y = 0; y < texture.height; y++) {
 textureCtx.putImageData(pixels, 0, 0);
 const controller = createGlobeRenderer(document.querySelector('#fixture'), null, {
   d3: window.d3, width: 800, height: 600, initialRotation: [0, 0, 0],
-  terrainTextureUrl: texture.toDataURL()
+  terrainTextureUrl: texture.toDataURL(), terrainTilesUrl: null
 });
 const canvas = controller.getCanvas();
 const glCanvas = document.querySelector('.globe-webgl-terrain');
