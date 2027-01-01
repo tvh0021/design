@@ -126,6 +126,7 @@ export function createTileLayer(gl, { url, onTile }) {
   const landed = []; // decoded, waiting for their frame
   let wanted = [];
   let atlasReady = false;
+  let noRoom = false; // the GPU had no memory for the atlas: stay with the whole-earth texture
   let loading = 0;
   let clock = 0;
   let frame = null;
@@ -150,7 +151,8 @@ export function createTileLayer(gl, { url, onTile }) {
       worker.onerror = () => { // no worker here: give its tiles back to the queue, decoded on this thread
         worker.terminate();
         worker = null;
-        for (const [key, t] of tiles) if (t.state === 'loading') tiles.delete(key);
+        const here = new Set(landed.map(([key]) => key));
+        for (const [key, t] of tiles) if (t.state === 'loading' && !here.has(key)) tiles.delete(key);
         loading = 0;
         pump();
       };
@@ -244,11 +246,14 @@ export function createTileLayer(gl, { url, onTile }) {
   return {
     /** Names the tiles of the current view; missing ones are fetched. */
     want(list) {
-      wanted = list;
+      wanted = noRoom ? [] : list;
       clock++;
-      if (!list.length) return;
+      if (!wanted.length) return;
       if (!atlasReady) {
+        // Clear old errors first. Bounded: a lost context reports one forever.
+        for (let n = 0; n < 8 && gl.getError() !== gl.NO_ERROR; n++) { /* drain */ }
         setup(gl.TEXTURE3, atlas, gl.LINEAR, ATLAS_COLS * SLOT, ATLAS_ROWS * SLOT, null);
+        if (gl.getError() === gl.OUT_OF_MEMORY) { noRoom = true; wanted = []; return; }
         startWorker();
         atlasReady = true;
       }

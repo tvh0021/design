@@ -1588,7 +1588,10 @@ export function createGlobeRenderer(containerElement, worldTopology, options = {
     tileFrame = moving ? tileFrame + 1 : 0;
     if (webglTerrain && webglTerrain.isLoaded() && !morph && tileFrame % TILES_EVERY === 0) {
       webglTerrain.wantTiles(activeProj.invert, width, height, isRobinson && robinsonRow
-        ? (x, y, lat) => r * dpr * robinsonRow(lat)[0] / Math.PI
+        ? (x, y, lat) => { // nothing beyond the map's edge, where invert() wraps to the far side
+          const halfWidth = r * robinsonRow(lat)[0];
+          return Math.abs(x - cx) > halfWidth ? 0 : halfWidth * dpr / Math.PI;
+        }
         : (x, y, lat) => Math.sqrt(Math.max(0, r * r - (x - cx) ** 2 - (y - cy) ** 2)) * dpr * Math.cos(lat * Math.PI / 180));
     }
 
