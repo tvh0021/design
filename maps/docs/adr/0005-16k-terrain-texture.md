@@ -8,6 +8,8 @@ Accepted. Extends the progressive WebGL terrain texture pipeline.
 
 Amended 2026-12-23: the 16k texture is no longer fetched straight after the 8k one. It is fetched the first time the view is close enough to show it (`needsUltra`, 70% of the 8k texture's own resolution). The 8k and 16k images are decoded in a worker and uploaded in strips into a second texture, so the texture in use is still there if memory runs out and nothing has to be uploaded again.
 
+Amended 2026-12-31: the 8k and 16k textures are no longer loaded whole. Safari on a Mac stalled for about 9 seconds at the first zoom-in while it took in the 16k image, and the textures held over 1 GB. Both maps are now cut into 512 px tiles (`data/tiles/1` from the 8k image, `data/tiles/2` from the 16k one; `scripts/build_tiles.sh`, no re-compression). Only the tiles in view are fetched, into one atlas texture of about 126 MB (`src/tiles.js`). Where the sections below describe whole textures, `canUseHiRes`, `canUseUltra`, `terrainHiResUrl`, `terrainUltraUrl`, strips or `?texture=8k`, they describe the earlier scheme. The gates on memory and touch devices still hold, and now choose the finest tile level; level 2 needs a maximum texture size of 8192 rather than 16384. `etopo-16k.jpg` itself was removed; it is in the git history up to this change, and the commands below rebuild it.
+
 ## Context
 
 The globe renderer previously used a progressive two-tier terrain pipeline: a 4096x2048 base texture (`etopo.jpg`, 1.8 MB) loaded on first paint, followed by an 8192x4096 high-resolution texture (`etopo-8k.jpg`, 6.1 MB) on GPUs with `MAX_TEXTURE_SIZE >= 8192` and `deviceMemory >= 4`. At regional zoom on a desktop display the 8k texture (about 2.7 km per texel at the equator) is visibly soft.

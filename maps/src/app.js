@@ -145,9 +145,8 @@ export async function initApp(options = {}) {
       ...(urlParams?.get('neighborhood') ? { placeNeighborhood: urlParams.get('neighborhood') } : {}),
       ...(urlParams?.get('reach') ? { placeDotReach: Number(urlParams.get('reach')) } : {}),
       ...(urlParams?.get('spacing') ? { placeDotSpacing: Number(urlParams.get('spacing')) } : {}),
-      // ?texture=4k|8k caps the progressive terrain upgrade (default: up to 16k).
-      ...(urlParams?.get('texture') === '4k' ? { terrainHiResUrl: null, terrainUltraUrl: null } : {}),
-      ...(urlParams?.get('texture') === '8k' ? { terrainUltraUrl: null } : {}),
+      // ?texture=4k leaves out the close-up terrain tiles.
+      ...(urlParams?.get('texture') === '4k' ? { terrainTilesUrl: null } : {}),
       ...(options.globeOptions || {})
     });
 

@@ -11,7 +11,7 @@
  * 7. Loads and validates the TopoJSON dataset maps/data/world-110m.json.
  */
 
-import { readFileSync, existsSync, statSync } from 'node:fs';
+import { readFileSync, existsSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
@@ -19,8 +19,9 @@ import assert from 'node:assert/strict';
 import {
   createGlobeRenderer, encodeLut16, getRobinsonFragmentSource, selectPlaceDots,
   orthographicFitScale, turnDuration, unrollPoint, straightLineOnMap, buildRobinsonRows,
-  PLACE_LABELS_DESKTOP, PLACE_LABELS_PHONE, LABEL_CUTOFF_DEG, UNROLL_MS, needsUltra
+  PLACE_LABELS_DESKTOP, PLACE_LABELS_PHONE, LABEL_CUTOFF_DEG, UNROLL_MS
 } from '../src/globe.js';
+import { tilesInView } from '../src/tiles.js';
 import {
   geoToVec, vecToGeo, eulerToMatrix, matrixToEuler, applyMatrix, angleBetweenEulers,
   interpolateEulers, pointerToCameraVec, dragEuler, transposeMatrix
@@ -677,50 +678,20 @@ test("maps/data/etopo.jpg exists and is a valid JPEG binary", () => {
 });
 
 
-// 14a. Progressive 8k terrain texture: power-of-two 8192x4096 JPEG within an 8 MB budget
-test('etopo-8k.jpg exists, is an 8192x4096 JPEG and <= 8 MB', () => {
-  const p = resolve(__dirname, '../data/etopo-8k.jpg');
-  assert.ok(existsSync(p), 'etopo-8k.jpg must exist in maps/data/');
-  const buf = readFileSync(p);
-  assert.ok(buf.length <= 8 * 1024 * 1024, `etopo-8k.jpg must stay <= 8 MB, got ${buf.length}`);
-  assert.equal(buf[0], 0xFF);
-  assert.equal(buf[1], 0xD8);
-  // Walk JPEG markers to the SOF segment and read its dimensions.
-  let i = 2, dims = null;
-  while (i < buf.length - 9) {
-    if (buf[i] !== 0xFF) { i++; continue; }
-    const marker = buf[i + 1];
-    const len = buf.readUInt16BE(i + 2);
-    if ((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) || (marker >= 0xC9 && marker <= 0xCB)) {
-      dims = { h: buf.readUInt16BE(i + 5), w: buf.readUInt16BE(i + 7) };
-      break;
+// 14a. Close-up terrain tiles: every tile of both levels is there
+test('terrain tiles cover the whole earth at both levels', () => {
+  for (const [level, across] of [[1, 16], [2, 32]]) {
+    const dir = resolve(__dirname, `../data/tiles/${level}`);
+    for (let y = 0; y < across / 2; y++) {
+      for (let x = 0; x < across; x++) {
+        const fd = openSync(`${dir}/${x}-${y}.jpg`, 'r');
+        const head = Buffer.alloc(2);
+        readSync(fd, head, 0, 2, 0);
+        closeSync(fd);
+        assert.deepEqual([...head], [0xFF, 0xD8], `${level}/${x}-${y}.jpg is a JPEG`);
+      }
     }
-    i += 2 + len;
   }
-  assert.deepEqual(dims, { w: 8192, h: 4096 });
-});
-
-// 14b. Progressive 16k terrain texture: power-of-two 16384x8192 JPEG within a 24 MB budget
-test('etopo-16k.jpg exists, is a 16384x8192 JPEG and <= 24 MB', () => {
-  const p = resolve(__dirname, '../data/etopo-16k.jpg');
-  assert.ok(existsSync(p), 'etopo-16k.jpg must exist in maps/data/');
-  const buf = readFileSync(p);
-  assert.ok(buf.length <= 24 * 1024 * 1024, `etopo-16k.jpg must stay <= 24 MB, got ${buf.length}`);
-  assert.equal(buf[0], 0xFF);
-  assert.equal(buf[1], 0xD8);
-  // Walk JPEG markers to the SOF segment and read its dimensions.
-  let i = 2, dims = null;
-  while (i < buf.length - 9) {
-    if (buf[i] !== 0xFF) { i++; continue; }
-    const marker = buf[i + 1];
-    const len = buf.readUInt16BE(i + 2);
-    if ((marker >= 0xC0 && marker <= 0xC3) || (marker >= 0xC5 && marker <= 0xC7) || (marker >= 0xC9 && marker <= 0xCB)) {
-      dims = { h: buf.readUInt16BE(i + 5), w: buf.readUInt16BE(i + 7) };
-      break;
-    }
-    i += 2 + len;
-  }
-  assert.deepEqual(dims, { w: 16384, h: 8192 });
 });
 
 // 14c. Detail (50m) border asset integrity and payload budget
@@ -1449,9 +1420,15 @@ test('the wind layer stops its clock once it has faded out, and starts again wit
   });
 });
 
-test('needsUltra asks for the 16k terrain only when the view is close enough to show it', () => {
-  assert.equal(needsUltra(760), false, 'a whole globe on a 2x laptop screen');
-  assert.equal(needsUltra(1304), true, 'before the 8k texture is stretched');
+test('tilesInView asks only for tiles in view, and the finer level only when it shows', () => {
+  // A plain map: 1 px is 1 / k radians in both directions, centred on (0, 0).
+  const view = (k) => tilesInView(([x, y]) => [(x - 400) / k * 180 / Math.PI, (300 - y) / k * 180 / Math.PI], 800, 600, () => k);
+  const levels = (k) => new Set(view(k).map((t) => t.level));
+  assert.equal(view(600).length, 0, 'the whole-earth texture is enough');
+  assert.deepEqual([...levels(1000)], [1]);
+  assert.deepEqual([...levels(3000)], [1, 2], 'coarse tiles first');
+  const close = view(3000).filter((t) => t.level === 2).map((t) => t.key).sort();
+  assert.deepEqual(close, ['2/15-7', '2/15-8', '2/16-7', '2/16-8'], 'four tiles meet at (0, 0)');
 });
 
 test('prepared lines land where the camera puts them, stop at the limb and split at the map edge', () => {
