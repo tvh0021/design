@@ -143,18 +143,20 @@ export function createTileLayer(gl, { url, onTile }) {
   setup(gl.TEXTURE2, pageTexture, gl.NEAREST, PAGE_W, PAGE_H, page);
   setup(gl.TEXTURE3, atlas, gl.LINEAR, 1, 1, null); // full size once a tile is wanted
 
-  try {
-    worker = new Worker(new URL('./image-worker.js', import.meta.url));
-    worker.onmessage = (e) => receive(e.data.key, e.data.image);
-    worker.onerror = () => { // no worker here: give its tiles back to the queue, decoded on this thread
-      worker.terminate();
+  function startWorker() {
+    try {
+      worker = new Worker(new URL('./image-worker.js', import.meta.url));
+      worker.onmessage = (e) => receive(e.data.key, e.data.image);
+      worker.onerror = () => { // no worker here: give its tiles back to the queue, decoded on this thread
+        worker.terminate();
+        worker = null;
+        for (const [key, t] of tiles) if (t.state === 'loading') tiles.delete(key);
+        loading = 0;
+        pump();
+      };
+    } catch (e) {
       worker = null;
-      for (const [key, t] of tiles) if (t.state === 'loading') tiles.delete(key);
-      loading = 0;
-      pump();
-    };
-  } catch (e) {
-    worker = null;
+    }
   }
 
   function request({ key, level, x, y }) {
@@ -247,11 +249,13 @@ export function createTileLayer(gl, { url, onTile }) {
       if (!list.length) return;
       if (!atlasReady) {
         setup(gl.TEXTURE3, atlas, gl.LINEAR, ATLAS_COLS * SLOT, ATLAS_ROWS * SLOT, null);
+        startWorker();
         atlasReady = true;
       }
       for (const w of list) {
         const t = tiles.get(w.key);
-        if (t) t.used = clock;
+        if (t && t.state === 'failed' && t.used < clock - 1) tiles.delete(w.key); // back in view: try again
+        else if (t) t.used = clock;
       }
       pump();
     },

@@ -819,7 +819,8 @@ ${TILE_GLSL}
     if (destroyed) return;
     uploadTexture(img);
     isLoaded = true;
-    if (maxLevel) tiles = createTileLayer(gl, { url: tilesUrl, onTile: () => { shown = ''; if (redraw) redraw(); } });
+    // Made even where no tiles are allowed: the shaders need its empty page table, or they would draw black.
+    tiles = createTileLayer(gl, { url: tilesUrl, onTile: () => { shown = ''; if (redraw) redraw(); } });
     if (typeof onLoaded === 'function') onLoaded();
   }, () => {
     isLoaded = false;
